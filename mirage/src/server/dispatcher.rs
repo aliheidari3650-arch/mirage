@@ -431,6 +431,10 @@ mod tests {
             post_down: Vec::new(),
             quic_enabled: false,
             quic_bind_port: 443,
+            websocket: Default::default(),
+            grpc: Default::default(),
+            fallback: Default::default(),
+            cdn_server_names: Vec::new(),
         }
     }
 

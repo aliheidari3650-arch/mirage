@@ -48,6 +48,14 @@ tcp_nodelay = true
 # 使用 UDP (QUIC) 时，每隔指定秒数自动轮换 UDP 端口
 # 可有效对抗 ISP 对长 UDP 连接的阻断 (QoS)
 port_hopping_interval_s = 0
+# WebSocket 传输 (可选，默认禁用)
+# [transport.websocket]
+# path = "/ws"                     # 默认 "/ws"
+# host = "www.microsoft.com"       # 可选，默认使用 SNI / server.host
+# gRPC 传输 (可选，默认禁用)
+# [transport.grpc]
+# path = "/mirage.MirageTunnel/Stream"  # 默认 "/mirage.MirageTunnel/Stream"
+# authority = "www.microsoft.com"       # 可选，默认使用 SNI / server.host
 
 # ========== 伪装层 ==========
 [camouflage]

@@ -6,7 +6,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use super::defaults::*;
-use super::{AuthType, CamouflageConfig, ConnectionConfig, LogConfig, ObfuscationConfig};
+use super::{
+    AuthType, CamouflageConfig, ConnectionConfig, FallbackConfig, GrpcConfig, LogConfig,
+    ObfuscationConfig, WebSocketConfig,
+};
 
 /// Mirage server configuration
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -65,6 +68,18 @@ pub struct ServerConfig {
     /// The port to bind the QUIC tunnel to (default = 443)
     #[serde(default = "default_bind_port")]
     pub quic_bind_port: u16,
+    /// WebSocket transport configuration
+    #[serde(default)]
+    pub websocket: WebSocketConfig,
+    /// gRPC transport configuration
+    #[serde(default)]
+    pub grpc: GrpcConfig,
+    /// HTTP fallback response served inside TLS to non-matching probes
+    #[serde(default)]
+    pub fallback: FallbackConfig,
+    /// SNIs that a CDN uses to reach this origin; ClientHellos with one of these SNIs skip camouflage gating and go to the TLS endpoint, which then serves only WebSocket/gRPC (or the fallback page). Requires websocket or grpc enabled.
+    #[serde(default)]
+    pub cdn_server_names: Vec<String>,
 }
 
 /// Mirage server-side authentication configuration
@@ -124,6 +139,21 @@ impl ServerConfig {
 
         self.camouflage
             .validate(self.obfuscation.inner_encryption, true)?;
+
+        if !self.cdn_server_names.is_empty() && !(self.websocket.enabled || self.grpc.enabled) {
+            return Err(MirageError::config_error(
+                "cdn_server_names requires websocket or grpc to be enabled",
+            ));
+        }
+        if self
+            .cdn_server_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&self.camouflage.target_sni))
+        {
+            return Err(MirageError::config_error(
+                "cdn_server_names must not contain camouflage.target_sni",
+            ));
+        }
 
         Ok(())
     }

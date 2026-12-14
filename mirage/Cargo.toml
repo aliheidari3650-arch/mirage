@@ -44,6 +44,11 @@ libc = { workspace = true }
 bytes = { workspace = true }
 ipnet = { workspace = true }
 
+# WebSocket / gRPC transports (M4)
+tokio-tungstenite = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+
 # Tokio
 tokio = { workspace = true }
 dashmap = { workspace = true }

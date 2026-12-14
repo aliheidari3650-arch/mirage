@@ -138,14 +138,18 @@ impl ClientConfig {
             ));
         }
 
-        let uses_tcp = self
-            .transport
-            .protocols
-            .contains(&super::TransportProtocol::Tcp);
+        let uses_tcp_camouflage = self.transport.protocols.iter().any(|protocol| {
+            matches!(
+                protocol,
+                super::TransportProtocol::Tcp
+                    | super::TransportProtocol::WebSocket
+                    | super::TransportProtocol::Grpc
+            )
+        });
         self.obfuscation.validate()?;
 
         self.camouflage
-            .validate(self.obfuscation.inner_encryption, uses_tcp)?;
+            .validate(self.obfuscation.inner_encryption, uses_tcp_camouflage)?;
 
         // Outer MTU must accommodate inner MTU + protocol overhead
         if self.connection.outer_mtu < self.connection.mtu.saturating_add(80) {

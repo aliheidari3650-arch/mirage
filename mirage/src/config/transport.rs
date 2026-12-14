@@ -13,6 +13,10 @@ pub enum TransportProtocol {
     Tcp,
     /// QUIC (UDP) transport
     Udp,
+    /// WebSocket over TLS transport
+    WebSocket,
+    /// gRPC over HTTP/2 transport
+    Grpc,
 }
 
 impl std::fmt::Display for TransportProtocol {
@@ -20,6 +24,80 @@ impl std::fmt::Display for TransportProtocol {
         match self {
             Self::Tcp => write!(f, "tcp"),
             Self::Udp => write!(f, "udp"),
+            Self::WebSocket => write!(f, "websocket"),
+            Self::Grpc => write!(f, "grpc"),
+        }
+    }
+}
+
+/// WebSocket transport configuration
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WebSocketConfig {
+    /// Whether the WebSocket transport is enabled (default = false)
+    #[serde(default = "default_false_fn")]
+    pub enabled: bool,
+    /// WebSocket request path (default = "/ws")
+    #[serde(default = "default_websocket_path")]
+    pub path: String,
+    /// Optional Host override; defaults to the SNI / server host
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_false_fn(),
+            path: default_websocket_path(),
+            host: None,
+        }
+    }
+}
+
+/// gRPC transport configuration
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct GrpcConfig {
+    /// Whether the gRPC transport is enabled (default = false)
+    #[serde(default = "default_false_fn")]
+    pub enabled: bool,
+    /// gRPC method path (default = "/mirage.MirageTunnel/Stream")
+    #[serde(default = "default_grpc_path")]
+    pub path: String,
+    /// Optional authority override; defaults to the SNI / server host
+    #[serde(default)]
+    pub authority: Option<String>,
+}
+
+impl Default for GrpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_false_fn(),
+            path: default_grpc_path(),
+            authority: None,
+        }
+    }
+}
+
+/// HTTP fallback response served inside TLS to non-matching probes
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct FallbackConfig {
+    /// HTTP status code (default = 200)
+    #[serde(default = "default_fallback_status")]
+    pub status: u16,
+    /// Content-Type header value (default = "text/html; charset=utf-8")
+    #[serde(default = "default_fallback_content_type")]
+    pub content_type: String,
+    /// Response body (default = a minimal HTML page)
+    #[serde(default = "default_fallback_body")]
+    pub body: String,
+}
+
+impl Default for FallbackConfig {
+    fn default() -> Self {
+        Self {
+            status: default_fallback_status(),
+            content_type: default_fallback_content_type(),
+            body: default_fallback_body(),
         }
     }
 }
@@ -51,6 +129,12 @@ pub struct TransportConfig {
     /// Helps avoid UDP blocking or throttling by refreshing the 5-tuple
     #[serde(default = "default_zero_fn")]
     pub port_hopping_interval_s: u64,
+    /// WebSocket transport configuration
+    #[serde(default)]
+    pub websocket: WebSocketConfig,
+    /// gRPC transport configuration
+    #[serde(default)]
+    pub grpc: GrpcConfig,
 }
 
 impl Default for TransportConfig {
@@ -63,6 +147,8 @@ impl Default for TransportConfig {
             insecure: default_false_fn(),
             tcp_nodelay: default_true_fn(),
             port_hopping_interval_s: default_zero_fn(),
+            websocket: WebSocketConfig::default(),
+            grpc: GrpcConfig::default(),
         }
     }
 }

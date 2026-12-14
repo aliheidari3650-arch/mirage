@@ -422,6 +422,16 @@ impl MirageClient {
                         }
                     }
                 }
+                TransportProtocol::WebSocket => {
+                    last_error = Some(MirageError::config_error(
+                        "WebSocket transport is not yet implemented",
+                    ));
+                }
+                TransportProtocol::Grpc => {
+                    last_error = Some(MirageError::config_error(
+                        "gRPC transport is not yet implemented",
+                    ));
+                }
             }
         }
 

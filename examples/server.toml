@@ -16,6 +16,10 @@ quic_bind_port = 443
 tunnel_network = "10.11.12.1/24"
 # IPv6 隧道网络 (可选，启用双栈)
 tunnel_network_v6 = "fd00::1/64"
+# CDN 回源域名列表 (可选): 这些 SNI 的 ClientHello 跳过伪装校验并进入 TLS 端点，
+# 该端点仅提供 WebSocket/gRPC (或 fallback 页面)。要求启用 websocket 或 grpc。
+# 不能包含 camouflage.target_sni。
+# cdn_server_names = ["cdn.example.com"]
 # 申请的 TUN 设备名称（可选）
 # interface_name = "tun0"
 # 是否隔离客户端（客户端之间无法互相访问）
@@ -88,6 +92,18 @@ target_sni = "www.microsoft.com"
 # jls_iv = "your-jls-iv"
 # 应用层加密密钥 (与 inner_encryption 配合使用)
 # inner_key = "<at least 32 bytes, e.g. output of: openssl rand -hex 32>"
+
+# ========== WebSocket / gRPC / Fallback (M4, 可选，默认禁用) ==========
+# [websocket]
+# enabled = false
+# path = "/ws"
+# [grpc]
+# enabled = false
+# path = "/mirage.MirageTunnel/Stream"
+# [fallback]
+# status = 200
+# content_type = "text/html; charset=utf-8"
+# body = "<html><head><title>Welcome</title></head><body>OK</body></html>"
 
 # ========== 日志 ==========
 [log]

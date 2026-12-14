@@ -15,7 +15,9 @@ pub use client::{ClientAuthenticationConfig, ClientConfig, ServerEndpoint};
 pub use connection::{ConnectionConfig, ObfuscationConfig};
 pub use network::{CamouflageConfig, CamouflageMode, LogConfig, NetworkConfig};
 pub use server::{ServerAuthenticationConfig, ServerConfig};
-pub use transport::{TransportConfig, TransportProtocol};
+pub use transport::{
+    FallbackConfig, GrpcConfig, TransportConfig, TransportProtocol, WebSocketConfig,
+};
 
 use crate::error::{ConfigError, Result};
 use figment::{
@@ -218,5 +220,234 @@ mod tests {
     fn camouflage_validate_inner_encryption_requires_key() {
         assert!(camo("none", None, None).validate(true, true).is_err());
         assert!(camo("none", None, None).validate(false, true).is_ok());
+    }
+
+    #[test]
+    fn parse_old_tcp_client_toml_unchanged() {
+        let toml = r#"
+            [server]
+            host = "example.com"
+            port = 443
+
+            [authentication]
+            username = "user"
+            password = "pass"
+
+            [transport]
+            protocols = ["tcp"]
+
+            [log]
+            level = "info"
+        "#;
+        let config: ClientConfig = Figment::new()
+            .merge(Toml::string(toml))
+            .extract()
+            .expect("old TCP client config should parse");
+        assert_eq!(config.transport.protocols, vec![TransportProtocol::Tcp]);
+        assert!(!config.transport.websocket.enabled);
+        assert_eq!(config.transport.websocket.path, "/ws");
+        assert_eq!(config.transport.websocket.host, None);
+        assert!(!config.transport.grpc.enabled);
+        assert_eq!(config.transport.grpc.path, "/mirage.MirageTunnel/Stream");
+        assert_eq!(config.transport.grpc.authority, None);
+    }
+
+    #[test]
+    fn parse_websocket_and_grpc_protocols() {
+        for (name, expected) in [
+            ("websocket", TransportProtocol::WebSocket),
+            ("grpc", TransportProtocol::Grpc),
+        ] {
+            let toml = format!(
+                r#"
+                [server]
+                host = "example.com"
+
+                [authentication]
+                username = "user"
+                password = "pass"
+
+                [transport]
+                protocols = ["{name}"]
+
+                [log]
+                level = "info"
+                "#
+            );
+            let config: ClientConfig = Figment::new()
+                .merge(Toml::string(&toml))
+                .extract()
+                .expect("websocket/grpc protocol should parse");
+            assert_eq!(config.transport.protocols, vec![expected.clone()]);
+            assert_eq!(expected.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn parse_server_toml_without_new_sections_defaults_disabled() {
+        let toml = r#"
+            name = "mirage-server"
+            certificate_file = "/path/to/cert.pem"
+            certificate_key_file = "/path/to/key.pem"
+            bind_address = "192.168.1.1"
+            bind_port = 443
+            tunnel_network = "10.0.0.1/24"
+
+            [authentication]
+            users_file = "/path/to/users"
+
+            [camouflage]
+            mode = "mirage"
+            target_sni = "www.google.com"
+
+            [log]
+            level = "info"
+        "#;
+        let config: ServerConfig = Figment::new()
+            .merge(Toml::string(toml))
+            .extract()
+            .expect("server config without new sections should parse");
+
+        assert!(!config.websocket.enabled);
+        assert_eq!(config.websocket.path, "/ws");
+        assert_eq!(config.websocket.host, None);
+        assert!(!config.grpc.enabled);
+        assert_eq!(config.grpc.path, "/mirage.MirageTunnel/Stream");
+        assert_eq!(config.grpc.authority, None);
+        assert_eq!(config.fallback, FallbackConfig::default());
+        assert_eq!(config.fallback.status, 200);
+        assert_eq!(config.fallback.content_type, "text/html; charset=utf-8");
+        assert_eq!(
+            config.fallback.body,
+            "<html><head><title>Welcome</title></head><body>OK</body></html>"
+        );
+        assert!(config.cdn_server_names.is_empty());
+        assert_eq!(config.websocket, WebSocketConfig::default());
+        assert_eq!(config.grpc, GrpcConfig::default());
+    }
+
+    fn server_config_for_validation(
+        top_level_extra: &str,
+        section_extra: &str,
+    ) -> (tempfile::TempDir, ServerConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        let users = dir.path().join("users");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+        std::fs::write(&users, b"user:hash\n").unwrap();
+        let toml = format!(
+            r#"
+            name = "mirage-server"
+            certificate_file = {cert:?}
+            certificate_key_file = {key:?}
+            bind_address = "192.168.1.1"
+            bind_port = 443
+            tunnel_network = "10.0.0.1/24"
+            {top_level_extra}
+
+            [authentication]
+            users_file = {users:?}
+
+            [camouflage]
+            mode = "mirage"
+            target_sni = "www.google.com"
+            secret = "{GOOD}"
+
+            [log]
+            level = "info"
+            {section_extra}
+            "#
+        );
+        let config: ServerConfig = Figment::new()
+            .merge(Toml::string(&toml))
+            .extract()
+            .expect("server config should parse");
+        (dir, config)
+    }
+
+    #[test]
+    fn cdn_server_names_requires_websocket_or_grpc() {
+        let (_dir, config) =
+            server_config_for_validation(r#"cdn_server_names = ["cdn.example.com"]"#, "");
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("cdn_server_names"), "{err}");
+
+        let (_dir, config) = server_config_for_validation(
+            r#"cdn_server_names = ["cdn.example.com"]"#,
+            "[websocket]\nenabled = true",
+        );
+        assert!(config.validate().is_ok());
+
+        let (_dir, config) = server_config_for_validation(
+            r#"cdn_server_names = ["cdn.example.com"]"#,
+            "[grpc]\nenabled = true",
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn cdn_server_names_must_not_equal_target_sni() {
+        let (_dir, config) = server_config_for_validation(
+            r#"cdn_server_names = ["www.google.com"]"#,
+            "[websocket]\nenabled = true",
+        );
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("cdn_server_names"), "{err}");
+
+        let (_dir, config) = server_config_for_validation(
+            r#"cdn_server_names = ["WWW.GOOGLE.COM"]"#,
+            "[grpc]\nenabled = true",
+        );
+        assert!(config.validate().is_err());
+    }
+
+    fn mirage_client_with_protocol(protocol: &str, secret: Option<&str>) -> ClientConfig {
+        let secret_line = secret
+            .map(|value| format!("secret = \"{value}\""))
+            .unwrap_or_default();
+        let toml = format!(
+            r#"
+            [server]
+            host = "example.com"
+
+            [authentication]
+            username = "user"
+            password = "pass"
+
+            [transport]
+            protocols = ["{protocol}"]
+
+            [camouflage]
+            mode = "mirage"
+            target_sni = "www.google.com"
+            {secret_line}
+
+            [log]
+            level = "info"
+            "#
+        );
+        Figment::new()
+            .merge(Toml::string(&toml))
+            .extract()
+            .expect("client config should parse")
+    }
+
+    #[test]
+    fn client_validate_requires_secret_for_websocket_only_mirage() {
+        let config = mirage_client_with_protocol("websocket", None);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("camouflage.secret"), "{err}");
+
+        assert!(mirage_client_with_protocol("websocket", Some(GOOD))
+            .validate()
+            .is_ok());
+        assert!(mirage_client_with_protocol("grpc", None)
+            .validate()
+            .is_err());
+        assert!(mirage_client_with_protocol("grpc", Some(GOOD))
+            .validate()
+            .is_ok());
     }
 }

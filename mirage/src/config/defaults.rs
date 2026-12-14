@@ -93,6 +93,26 @@ pub fn default_parallel_connections() -> u8 {
     1 // Single connection to stay within iOS 15MB extension memory limit
 }
 
+pub fn default_websocket_path() -> String {
+    "/ws".to_string()
+}
+
+pub fn default_grpc_path() -> String {
+    "/mirage.MirageTunnel/Stream".to_string()
+}
+
+pub fn default_fallback_status() -> u16 {
+    200
+}
+
+pub fn default_fallback_content_type() -> String {
+    "text/html; charset=utf-8".to_string()
+}
+
+pub fn default_fallback_body() -> String {
+    "<html><head><title>Welcome</title></head><body>OK</body></html>".to_string()
+}
+
 pub fn default_zero_fn() -> u64 {
     0
 }
