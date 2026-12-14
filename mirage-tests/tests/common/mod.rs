@@ -57,6 +57,40 @@ pub const fn make_queue_pair() -> LazyLock<(TestSender, TestReceiver)> {
     })
 }
 
+/// Waits until the spawned test server accepts TCP connections on
+/// `127.0.0.1:port`, replacing a fixed `sleep` after `server.run()`.
+///
+/// Polls every 10 ms for up to 10 s and panics with the last connect error if
+/// the listener never comes up, so a server that fails to bind fails the test
+/// immediately instead of surfacing as a confusing client-side error.
+pub async fn wait_for_server_ready(port: u16) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+    loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(_) => return,
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("test server never listened on 127.0.0.1:{port}: {e}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+/// Aborts a task spawned by a test and awaits it.
+///
+/// Awaiting after `abort()` is what surfaces a task that panicked on its own
+/// during the run; cancellation caused by the abort itself is expected and
+/// ignored.
+pub async fn abort_and_join<T>(task: tokio::task::JoinHandle<T>) {
+    task.abort();
+    if let Err(e) = task.await {
+        assert!(!e.is_panic(), "spawned test task panicked: {e}");
+    }
+}
+
 #[macro_export]
 macro_rules! interface_impl_imports {
     () => {

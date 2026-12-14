@@ -1,6 +1,6 @@
 use crate::common::{
-    client_config, dummy_packet, make_queue_pair, server_config, TestInterface, TestReceiver,
-    TestSender,
+    abort_and_join, client_config, dummy_packet, make_queue_pair, server_config,
+    wait_for_server_ready, TestInterface, TestReceiver, TestSender,
 };
 use mirage::client::MirageClient;
 use mirage::config::{ClientConfig, ServerConfig};
@@ -9,6 +9,8 @@ use mirage::Result;
 use rstest::rstest;
 use std::net::Ipv4Addr;
 use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::time::timeout;
 
 mod common;
 
@@ -37,6 +39,7 @@ interface_impl!(
 #[rstest]
 #[tokio::test]
 async fn test_end_to_end_communication(client_config: ClientConfig, server_config: ServerConfig) {
+    let server_bind_port = server_config.bind_port;
     let mut client = MirageClient::new(client_config);
     let server = MirageServer::new(server_config).unwrap();
 
@@ -44,7 +47,7 @@ async fn test_end_to_end_communication(client_config: ClientConfig, server_confi
     let ip_client = Ipv4Addr::new(10, 0, 0, 2);
 
     let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_server_ready(server_bind_port).await;
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let client_task = tokio::spawn(async move {
@@ -65,7 +68,12 @@ async fn test_end_to_end_communication(client_config: ClientConfig, server_confi
         .send(test_packet.clone())
         .unwrap();
 
-    let recv_packet = TEST_QUEUE_SERVER_SEND.1.lock().await.recv().await.unwrap();
+    let recv_packet = timeout(Duration::from_secs(10), async {
+        TEST_QUEUE_SERVER_SEND.1.lock().await.recv().await
+    })
+    .await
+    .expect("timed out waiting for client->server packet")
+    .expect("server queue closed");
 
     assert_eq!(test_packet, recv_packet);
 
@@ -79,10 +87,15 @@ async fn test_end_to_end_communication(client_config: ClientConfig, server_confi
         .send(test_packet.clone())
         .unwrap();
 
-    let recv_packet = TEST_QUEUE_CLIENT_SEND.1.lock().await.recv().await.unwrap();
+    let recv_packet = timeout(Duration::from_secs(10), async {
+        TEST_QUEUE_CLIENT_SEND.1.lock().await.recv().await
+    })
+    .await
+    .expect("timed out waiting for server->client packet")
+    .expect("client queue closed");
 
     assert_eq!(test_packet, recv_packet);
 
-    client_task.abort();
-    server_task.abort();
+    abort_and_join(client_task).await;
+    abort_and_join(server_task).await;
 }

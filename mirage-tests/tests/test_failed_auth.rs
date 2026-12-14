@@ -1,5 +1,6 @@
 use crate::common::{
-    client_config, make_queue_pair, server_config, TestInterface, TestReceiver, TestSender,
+    abort_and_join, client_config, make_queue_pair, server_config, wait_for_server_ready,
+    TestInterface, TestReceiver, TestSender,
 };
 use mirage::client::MirageClient;
 use mirage::config::{ClientConfig, ServerConfig};
@@ -38,11 +39,12 @@ interface_impl!(
 #[traced_test]
 async fn test_failed_auth(mut client_config: ClientConfig, server_config: ServerConfig) {
     client_config.authentication.password = "wrong_password".to_string();
+    let server_bind_port = server_config.bind_port;
     let mut client = MirageClient::new(client_config);
     let server = MirageServer::new(server_config).unwrap();
 
     let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await });
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_server_ready(server_bind_port).await;
 
     assert!(client
         .start::<ClientInterface, std::future::Pending<()>>(None, None)
@@ -50,5 +52,5 @@ async fn test_failed_auth(mut client_config: ClientConfig, server_config: Server
         .is_err());
 
     assert!(logs_contain("Authentication failed"));
-    server_task.abort();
+    abort_and_join(server_task).await;
 }

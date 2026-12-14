@@ -1,6 +1,7 @@
 use crate::common::dummy_packet;
 use common::{
-    client_config, make_queue_pair, server_config, TestInterface, TestReceiver, TestSender,
+    abort_and_join, client_config, make_queue_pair, server_config, wait_for_server_ready,
+    TestInterface, TestReceiver, TestSender,
 };
 use mirage::client::MirageClient;
 use mirage::config::{ClientConfig, ServerConfig};
@@ -9,6 +10,7 @@ use mirage::Result;
 use rstest::rstest;
 use std::net::Ipv4Addr;
 use std::sync::LazyLock;
+use tokio::time::timeout;
 
 mod common;
 
@@ -47,6 +49,7 @@ interface_impl!(
 #[tokio::test]
 async fn test_client_communication(client_config: ClientConfig, mut server_config: ServerConfig) {
     server_config.isolate_clients = false;
+    let server_bind_port = server_config.bind_port;
 
     let mut client_a = MirageClient::new(client_config.clone());
     let mut client_b = MirageClient::new(client_config);
@@ -56,7 +59,7 @@ async fn test_client_communication(client_config: ClientConfig, mut server_confi
     let ip_client_b = Ipv4Addr::new(10, 0, 0, 3);
 
     let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_server_ready(server_bind_port).await;
 
     let (ready_a_tx, ready_a_rx) = tokio::sync::oneshot::channel();
     let client_a_task = tokio::spawn(async move {
@@ -86,17 +89,16 @@ async fn test_client_communication(client_config: ClientConfig, mut server_confi
         .send(test_packet.clone())
         .unwrap();
 
-    let recv_packet = TEST_QUEUE_CLIENT_B_SEND
-        .1
-        .lock()
-        .await
-        .recv()
-        .await
-        .unwrap();
+    let recv_packet = timeout(std::time::Duration::from_secs(10), async {
+        TEST_QUEUE_CLIENT_B_SEND.1.lock().await.recv().await
+    })
+    .await
+    .expect("timed out waiting for client A -> client B packet")
+    .expect("client B queue closed");
 
     assert_eq!(recv_packet, test_packet);
 
-    client_a_task.abort();
-    client_b_task.abort();
-    server_task.abort();
+    abort_and_join(client_a_task).await;
+    abort_and_join(client_b_task).await;
+    abort_and_join(server_task).await;
 }

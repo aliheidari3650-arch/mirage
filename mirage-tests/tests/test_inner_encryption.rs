@@ -1,0 +1,241 @@
+//! End-to-end tests for application-layer (inner) encryption.
+//!
+//! With `obfuscation.inner_encryption = true` and a shared
+//! `camouflage.inner_key`, DATA frames are additionally protected with
+//! ChaCha20-Poly1305 on top of the outer TLS layer. A client and a server
+//! configured with different keys must not be able to exchange any packet.
+
+use crate::common::{
+    abort_and_join, client_config, dummy_packet, make_queue_pair, server_config,
+    wait_for_server_ready, TestInterface, TestReceiver, TestSender,
+};
+use mirage::client::MirageClient;
+use mirage::config::{ClientConfig, ServerConfig};
+use mirage::server::MirageServer;
+use mirage::Result;
+use rstest::rstest;
+use std::net::Ipv4Addr;
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::time::timeout;
+
+mod common;
+
+/// TCP port used by the matching-key roundtrip test.
+const MATCH_KEY_PORT: u16 = 55161;
+/// TCP port used by the mismatched-key test.
+const MISMATCH_KEY_PORT: u16 = 55162;
+
+/// 64 hex characters (64 bytes), identical on client and server.
+const SHARED_INNER_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// 64 hex characters configured on the client only.
+const CLIENT_ONLY_INNER_KEY: &str =
+    "aaaabbbbccccdddd0000111122223333444455556666777788889999eeeeffff";
+/// 64 hex characters configured on the server only.
+const SERVER_ONLY_INNER_KEY: &str =
+    "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+// ── Interfaces/queues for the matching-key test ─────────────────────────────
+struct MatchClient;
+type MatchClientInterface = TestInterface<MatchClient>;
+struct MatchServer;
+type MatchServerInterface = TestInterface<MatchServer>;
+
+pub static MATCH_QUEUE_CLIENT_SEND: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MATCH_QUEUE_CLIENT_RECV: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MATCH_QUEUE_SERVER_SEND: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MATCH_QUEUE_SERVER_RECV: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+
+// ── Interfaces/queues for the mismatched-key test ───────────────────────────
+struct MismatchClient;
+type MismatchClientInterface = TestInterface<MismatchClient>;
+struct MismatchServer;
+type MismatchServerInterface = TestInterface<MismatchServer>;
+
+pub static MISMATCH_QUEUE_CLIENT_SEND: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MISMATCH_QUEUE_CLIENT_RECV: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MISMATCH_QUEUE_SERVER_SEND: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+pub static MISMATCH_QUEUE_SERVER_RECV: LazyLock<(TestSender, TestReceiver)> = make_queue_pair();
+
+interface_impl_imports!();
+interface_impl!(
+    MatchClientInterface,
+    MATCH_QUEUE_CLIENT_SEND,
+    MATCH_QUEUE_CLIENT_RECV
+);
+interface_impl!(
+    MatchServerInterface,
+    MATCH_QUEUE_SERVER_SEND,
+    MATCH_QUEUE_SERVER_RECV
+);
+interface_impl!(
+    MismatchClientInterface,
+    MISMATCH_QUEUE_CLIENT_SEND,
+    MISMATCH_QUEUE_CLIENT_RECV
+);
+interface_impl!(
+    MismatchServerInterface,
+    MISMATCH_QUEUE_SERVER_SEND,
+    MISMATCH_QUEUE_SERVER_RECV
+);
+
+/// Client and server share the same 64-hex-character `inner_key`: packets must
+/// roundtrip in both directions through the encrypted tunnel.
+#[rstest]
+#[tokio::test]
+async fn test_inner_encryption_roundtrip(
+    mut client_config: ClientConfig,
+    mut server_config: ServerConfig,
+) {
+    client_config.server.port = MATCH_KEY_PORT;
+    server_config.bind_port = MATCH_KEY_PORT;
+
+    client_config.obfuscation.inner_encryption = true;
+    server_config.obfuscation.inner_encryption = true;
+    client_config.camouflage.inner_key = Some(SHARED_INNER_KEY.to_string());
+    server_config.camouflage.inner_key = Some(SHARED_INNER_KEY.to_string());
+    let server_bind_port = server_config.bind_port;
+
+    client_config
+        .validate()
+        .expect("mutated client config must validate");
+    server_config
+        .validate()
+        .expect("mutated server config must validate");
+
+    let mut client = MirageClient::new(client_config);
+    let server = MirageServer::new(server_config).unwrap();
+
+    let ip_server = Ipv4Addr::new(10, 0, 0, 1);
+    let ip_client = Ipv4Addr::new(10, 0, 0, 2);
+
+    let server_task =
+        tokio::spawn(async move { server.run::<MatchServerInterface>().await.unwrap() });
+    wait_for_server_ready(server_bind_port).await;
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let client_task = tokio::spawn(async move {
+        client
+            .start::<MatchClientInterface, std::future::Pending<()>>(None, Some(ready_tx))
+            .await
+            .unwrap();
+    });
+    ready_rx.await.unwrap();
+
+    // Test client -> server
+    let test_packet = dummy_packet(ip_client, ip_server);
+
+    MATCH_QUEUE_CLIENT_RECV
+        .0
+        .lock()
+        .await
+        .send(test_packet.clone())
+        .unwrap();
+
+    let recv_packet = timeout(Duration::from_secs(10), async {
+        MATCH_QUEUE_SERVER_SEND.1.lock().await.recv().await
+    })
+    .await
+    .expect("timed out waiting for client->server packet")
+    .expect("server queue closed");
+
+    assert_eq!(test_packet, recv_packet);
+
+    // Test server -> client
+    let test_packet = dummy_packet(ip_server, ip_client);
+
+    MATCH_QUEUE_SERVER_RECV
+        .0
+        .lock()
+        .await
+        .send(test_packet.clone())
+        .unwrap();
+
+    let recv_packet = timeout(Duration::from_secs(10), async {
+        MATCH_QUEUE_CLIENT_SEND.1.lock().await.recv().await
+    })
+    .await
+    .expect("timed out waiting for server->client packet")
+    .expect("client queue closed");
+
+    assert_eq!(test_packet, recv_packet);
+
+    abort_and_join(client_task).await;
+    abort_and_join(server_task).await;
+}
+
+/// Client and server use different 32+ byte keys: no packet may reach the
+/// server, and neither side may panic while dropping undecryptable frames.
+#[rstest]
+#[tokio::test]
+async fn test_inner_encryption_key_mismatch_delivers_nothing(
+    mut client_config: ClientConfig,
+    mut server_config: ServerConfig,
+) {
+    client_config.server.port = MISMATCH_KEY_PORT;
+    server_config.bind_port = MISMATCH_KEY_PORT;
+
+    client_config.obfuscation.inner_encryption = true;
+    server_config.obfuscation.inner_encryption = true;
+    client_config.camouflage.inner_key = Some(CLIENT_ONLY_INNER_KEY.to_string());
+    server_config.camouflage.inner_key = Some(SERVER_ONLY_INNER_KEY.to_string());
+    let server_bind_port = server_config.bind_port;
+
+    client_config
+        .validate()
+        .expect("mutated client config must validate");
+    server_config
+        .validate()
+        .expect("mutated server config must validate");
+
+    let mut client = MirageClient::new(client_config);
+    let server = MirageServer::new(server_config).unwrap();
+
+    let ip_server = Ipv4Addr::new(10, 0, 0, 1);
+    let ip_client = Ipv4Addr::new(10, 0, 0, 2);
+
+    let server_task =
+        tokio::spawn(async move { server.run::<MismatchServerInterface>().await.unwrap() });
+    wait_for_server_ready(server_bind_port).await;
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    // No unwrap inside the task: with mismatched keys the tunnel is expected to
+    // tear the connection down, so `start` may legitimately return an error.
+    let client_task = tokio::spawn(async move {
+        let _ = client
+            .start::<MismatchClientInterface, std::future::Pending<()>>(None, Some(ready_tx))
+            .await;
+    });
+    ready_rx.await.unwrap();
+
+    // Push a packet into the client interface: it must never surface on the
+    // server because the AEAD tag cannot be verified with the server's key.
+    let test_packet = dummy_packet(ip_client, ip_server);
+    MISMATCH_QUEUE_CLIENT_RECV
+        .0
+        .lock()
+        .await
+        .send(test_packet)
+        .unwrap();
+
+    let delivered = timeout(Duration::from_secs(2), async {
+        MISMATCH_QUEUE_SERVER_SEND.1.lock().await.recv().await
+    })
+    .await;
+
+    assert!(
+        delivered.is_err(),
+        "no packet may reach the server when the inner keys differ"
+    );
+
+    // Neither side may panic or exit while dropping undecryptable frames.
+    assert!(
+        !server_task.is_finished(),
+        "server task exited unexpectedly (panic or fatal error)"
+    );
+
+    // Aborting and then joining surfaces a task that panicked on its own
+    // during the run (cancellation caused by the abort itself is ignored).
+    abort_and_join(client_task).await;
+    abort_and_join(server_task).await;
+}
