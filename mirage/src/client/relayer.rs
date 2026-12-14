@@ -4,6 +4,7 @@
 //! and the TCP/TLS tunnel using FramedReader/FramedWriter.
 
 use crate::network::interface::{Interface, InterfaceIO};
+use crate::transport::crypto::ConnectionNonces;
 use crate::utils::tasks::abort_all;
 use crate::Result;
 use futures::stream::FuturesUnordered;
@@ -26,12 +27,17 @@ pub struct ClientRelayer {
 impl ClientRelayer {
     /// Creates a new instance of the client relayer and starts relaying packets between
     /// the TUN interface and the TCP/TLS connection.
+    ///
+    /// `inner_nonces` carries the per-connection nonce pair negotiated during
+    /// THIS connection's authentication; it is required (fail closed) when
+    /// `obfuscation.inner_encryption` is enabled.
     pub fn start<R, W>(
         interface: Interface<impl InterfaceIO>,
         reader: R,
         writer: W,
         obfuscation: crate::config::ObfuscationConfig,
         inner_key: Option<String>,
+        inner_nonces: Option<ConnectionNonces>,
     ) -> Result<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -47,6 +53,7 @@ impl ClientRelayer {
             shutdown_rx,
             obfuscation,
             inner_key,
+            inner_nonces,
         ));
 
         Ok(Self {
@@ -70,6 +77,7 @@ impl ClientRelayer {
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
         obfuscation: crate::config::ObfuscationConfig,
         inner_key: Option<String>,
+        inner_nonces: Option<ConnectionNonces>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -80,19 +88,21 @@ impl ClientRelayer {
         let mut framed_writer = crate::transport::framed::FramedWriter::new(writer);
         framed_writer.set_tls_record_padding(obfuscation.tls_record_padding);
 
-        // Application-layer encryption setup
+        // Application-layer encryption setup with per-connection keys derived
+        // from THIS connection's negotiated nonce pair. Fail closed: if
+        // encryption is requested but the key or the negotiated nonces are
+        // missing, refuse to run in plaintext.
         if obfuscation.inner_encryption {
-            if let Some(key_str) = &inner_key {
-                let (c2s_key, s2c_key) = crate::transport::crypto::derive_key_pair(key_str);
-                // Client writer encrypts with c2s_key, reader decrypts with s2c_key
-                framed_writer.set_cipher(crate::transport::crypto::FrameCipher::new(&c2s_key));
-                framed_reader.set_cipher(crate::transport::crypto::FrameCipher::new(&s2c_key));
-                tracing::info!("Application-layer encryption enabled (ChaCha20-Poly1305)");
-            } else {
-                tracing::warn!(
-                    "inner_encryption is enabled but inner_key is not set — encryption disabled"
-                );
-            }
+            let (c2s_key, s2c_key) = crate::transport::crypto::require_connection_keys(
+                inner_key.as_deref(),
+                inner_nonces.as_ref(),
+            )?;
+            // Client writer encrypts with c2s_key, reader decrypts with s2c_key
+            framed_writer.set_cipher(crate::transport::crypto::FrameCipher::new(&c2s_key));
+            framed_reader.set_cipher(crate::transport::crypto::FrameCipher::new(&s2c_key));
+            tracing::info!(
+                "Application-layer encryption enabled (ChaCha20-Poly1305, per-connection keys)"
+            );
         }
 
         // Shared flag for bidirectional padding symmetry:

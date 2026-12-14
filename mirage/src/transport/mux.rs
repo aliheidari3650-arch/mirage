@@ -14,6 +14,7 @@ use crate::config::ObfuscationConfig;
 use crate::error::MirageError;
 use crate::network::interface::{Interface, InterfaceIO};
 use crate::network::packet::Packet;
+use crate::transport::crypto::KeyPair;
 use crate::transport::framed::{FramedReader, FramedWriter};
 use crate::Result;
 use bytes::Bytes;
@@ -197,9 +198,39 @@ impl MuxStats {
     }
 }
 
+/// A fully authenticated connection joining the mux pool.
+///
+/// `cipher_keys` holds the directional keys derived from THIS connection's
+/// own authentication nonce exchange — never a pair shared with other
+/// connections. It is `None` only when inner encryption is disabled.
+pub struct MuxConnection<S> {
+    /// Read half of the authenticated stream.
+    pub reader: ReadHalf<S>,
+    /// Write half of the authenticated stream.
+    pub writer: WriteHalf<S>,
+    /// Per-connection directional keys `(c2s, s2c)`; `Some` iff inner
+    /// encryption was negotiated for this connection.
+    pub cipher_keys: Option<KeyPair>,
+}
+
+/// Attaches fresh `FrameCipher`s (counters starting at 0) to a reader/writer
+/// pair using a connection's own keys. No-op when the connection has no keys
+/// (inner encryption disabled).
+fn apply_connection_ciphers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    keys: &Option<KeyPair>,
+    reader: &mut FramedReader<ReadHalf<S>>,
+    writer: &mut FramedWriter<WriteHalf<S>>,
+) {
+    if let Some((c2s_key, s2c_key)) = keys {
+        // Client side: writer encrypts c2s, reader decrypts s2c
+        writer.set_cipher(crate::transport::crypto::FrameCipher::new(c2s_key));
+        reader.set_cipher(crate::transport::crypto::FrameCipher::new(s2c_key));
+    }
+}
+
 /// A request to the client to establish a new secondary connection.
 /// Contains (slot_index, response_channel) so the factory knows which address to use.
-pub type ConnectionRequest<S> = (usize, oneshot::Sender<Option<(ReadHalf<S>, WriteHalf<S>)>>);
+pub type ConnectionRequest<S> = (usize, oneshot::Sender<Option<MuxConnection<S>>>);
 
 /// Shared handle tracker for inbound reader tasks, used by rotation and heartbeat.
 type ReaderHandles = Arc<Mutex<Vec<Option<tokio::task::JoinHandle<Result<()>>>>>>;
@@ -224,47 +255,52 @@ pub struct MuxController<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     conn_request_tx: mpsc::Sender<ConnectionRequest<S>>,
     /// Shared throughput statistics
     stats: Arc<MuxStats>,
-    /// Derived key pair for application-layer encryption: (c2s_key, s2c_key)
-    cipher_keys: Option<([u8; 32], [u8; 32])>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
     /// Creates a new MuxController from an initial set of connections.
     ///
     /// # Arguments
-    /// * `connections` - Pre-authenticated (reader, writer) pairs
+    /// * `connections` - Pre-authenticated connections, each carrying the
+    ///   directional keys derived from its OWN auth nonce exchange
     /// * `mode` - Distribution strategy
     /// * `rotation_config` - Connection lifetime settings
     /// * `conn_request_tx` - Channel to request new connections for rotation
-    #[allow(clippy::type_complexity)]
+    /// * `inner_encryption` - Whether inner encryption is enabled
+    ///
+    /// # Errors
+    /// Fail closed: with `inner_encryption` enabled, every pooled connection
+    /// must carry its own negotiated key pair; a connection without keys is a
+    /// hard error (never a silent plaintext tunnel).
     pub fn new(
-        connections: Vec<(ReadHalf<S>, WriteHalf<S>)>,
+        connections: Vec<MuxConnection<S>>,
         mode: MuxMode,
         rotation_config: RotationConfig,
         conn_request_tx: mpsc::Sender<ConnectionRequest<S>>,
-        cipher_keys: Option<([u8; 32], [u8; 32])>,
-    ) -> Self {
+        inner_encryption: bool,
+    ) -> Result<Self> {
         let now = Instant::now();
         let mut writers = Vec::with_capacity(connections.len());
         let mut readers = Vec::with_capacity(connections.len());
         let mut birth_times = Vec::with_capacity(connections.len());
         let mut lifetimes = Vec::with_capacity(connections.len());
 
-        for (read_half, write_half) in connections {
-            let mut reader = FramedReader::new(read_half);
-            let mut writer = FramedWriter::new(write_half);
-            if let Some((c2s, s2c)) = &cipher_keys {
-                // Client: writer=c2s, reader=s2c
-                writer.set_cipher(crate::transport::crypto::FrameCipher::new(c2s));
-                reader.set_cipher(crate::transport::crypto::FrameCipher::new(s2c));
+        for conn in connections {
+            if inner_encryption && conn.cipher_keys.is_none() {
+                return Err(MirageError::config_error(
+                    "inner_encryption is enabled but a mux connection has no per-connection keys",
+                ));
             }
+            let mut reader = FramedReader::new(conn.reader);
+            let mut writer = FramedWriter::new(conn.writer);
+            apply_connection_ciphers(&conn.cipher_keys, &mut reader, &mut writer);
             readers.push(Some(reader));
             writers.push(Arc::new(Mutex::new(writer)));
             birth_times.push(now);
             lifetimes.push(rotation_config.randomized_lifetime());
         }
 
-        Self {
+        Ok(Self {
             mode,
             rotation_config,
             writers,
@@ -273,8 +309,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             readers,
             conn_request_tx,
             stats: Arc::new(MuxStats::default()),
-            cipher_keys,
-        }
+        })
     }
 
     /// Runs the multiplexer relay loop, consuming the controller.
@@ -366,7 +401,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             let quality_for_rotation = conn_quality.clone();
             let stats_for_rotation = self.stats.clone();
             let reader_handles_for_rotation = reader_handles.clone();
-            let cipher_keys_for_rotation = self.cipher_keys;
 
             tasks.push(tokio::spawn(async move {
                 Self::rotation_supervisor(
@@ -379,7 +413,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                     quality_for_rotation,
                     reader_handles_for_rotation,
                     stats_for_rotation,
-                    cipher_keys_for_rotation,
                 )
                 .await
             }));
@@ -401,7 +434,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         let inbound_tx_for_heal = inbound_tx.clone();
         let reader_handles_for_heal = reader_handles.clone();
         let stats_for_heal = self.stats.clone();
-        let cipher_keys_for_heal = self.cipher_keys;
         tasks.push(tokio::spawn(async move {
             Self::heartbeat_and_heal_task(
                 writers_for_heartbeat,
@@ -410,7 +442,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                 inbound_tx_for_heal,
                 reader_handles_for_heal,
                 stats_for_heal,
-                cipher_keys_for_heal,
             )
             .await
         }));
@@ -802,7 +833,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         inbound_tx: mpsc::Sender<Packet>,
         reader_handles: ReaderHandles,
         stats: Arc<MuxStats>,
-        cipher_keys: Option<([u8; 32], [u8; 32])>,
     ) -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.tick().await;
@@ -822,19 +852,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                         continue;
                     }
                     match response_rx.await {
-                        Ok(Some((new_reader, new_writer))) => {
+                        Ok(Some(conn)) => {
                             info!(
                                 "Auto-heal: replacing connection {} with fresh connection",
                                 i
                             );
+                            // Reader created outside the writer lock scope: it
+                            // is handed to the inbound task further below.
+                            let mut new_fr = FramedReader::new(conn.reader);
                             {
                                 let mut w = writer.lock().await;
-                                let mut new_fw = FramedWriter::new(new_writer);
-                                if let Some((c2s, _)) = &cipher_keys {
-                                    new_fw.set_cipher(crate::transport::crypto::FrameCipher::new(
-                                        c2s,
-                                    ));
-                                }
+                                let mut new_fw = FramedWriter::new(conn.writer);
+                                // The replacement carries the keys negotiated
+                                // on ITS OWN auth exchange — never a shared pair.
+                                apply_connection_ciphers(
+                                    &conn.cipher_keys,
+                                    &mut new_fr,
+                                    &mut new_fw,
+                                );
                                 *w = new_fw;
                             }
                             // Reset quality (fresh start for new connection)
@@ -847,12 +882,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                                 let tx = inbound_tx.clone();
                                 let conn_id = i;
                                 let stats_clone = stats.clone();
-                                let mut new_fr = FramedReader::new(new_reader);
-                                if let Some((_, s2c)) = &cipher_keys {
-                                    new_fr.set_cipher(crate::transport::crypto::FrameCipher::new(
-                                        s2c,
-                                    ));
-                                }
                                 handles[i] = Some(tokio::spawn(async move {
                                     if let Err(e) =
                                         Self::inbound_reader_task(conn_id, new_fr, tx, stats_clone)
@@ -902,7 +931,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         conn_quality: Arc<Vec<ConnQuality>>,
         reader_handles: ReaderHandles,
         stats: Arc<MuxStats>,
-        cipher_keys: Option<([u8; 32], [u8; 32])>,
     ) -> Result<()> {
         let num_connections = writers.len();
         let mut current_birth_times = birth_times;
@@ -947,18 +975,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             }
 
             match response_rx.await {
-                Ok(Some((new_reader, new_writer))) => {
+                Ok(Some(conn)) => {
                     info!(
                         "Rotation: replacing connection {} with fresh connection",
                         expire_idx
                     );
 
+                    // Reader created outside the writer lock scope: it is
+                    // handed to the inbound task further below.
+                    let mut new_fr = FramedReader::new(conn.reader);
                     {
                         let mut w = writers[expire_idx].lock().await;
-                        let mut new_fw = FramedWriter::new(new_writer);
-                        if let Some((c2s, _)) = &cipher_keys {
-                            new_fw.set_cipher(crate::transport::crypto::FrameCipher::new(c2s));
-                        }
+                        let mut new_fw = FramedWriter::new(conn.writer);
+                        // The replacement carries the keys negotiated on ITS
+                        // OWN auth exchange — never a shared pair.
+                        apply_connection_ciphers(&conn.cipher_keys, &mut new_fr, &mut new_fw);
                         *w = new_fw;
                     }
 
@@ -974,10 +1005,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                         let tx = inbound_tx.clone();
                         let conn_id = expire_idx;
                         let stats_for_reader = stats.clone();
-                        let mut new_fr = FramedReader::new(new_reader);
-                        if let Some((_, s2c)) = &cipher_keys {
-                            new_fr.set_cipher(crate::transport::crypto::FrameCipher::new(s2c));
-                        }
                         let new_handle = tokio::spawn(async move {
                             if let Err(e) =
                                 Self::inbound_reader_task(conn_id, new_fr, tx, stats_for_reader)
@@ -1017,5 +1044,96 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::crypto::{
+        derive_connection_keys, generate_inner_nonce, ConnectionNonces,
+    };
+    use tokio::io::duplex;
+
+    /// Builds an `MuxConnection` over a fresh in-memory duplex stream.
+    fn make_connection(cipher_keys: Option<KeyPair>) -> MuxConnection<tokio::io::DuplexStream> {
+        // One duplex end for the connection; the peer end is dropped.
+        let (stream, _peer) = duplex(4096);
+        let (reader, writer) = tokio::io::split(stream);
+        MuxConnection {
+            reader,
+            writer,
+            cipher_keys,
+        }
+    }
+
+    fn test_controller_args() -> (
+        MuxMode,
+        RotationConfig,
+        mpsc::Sender<ConnectionRequest<tokio::io::DuplexStream>>,
+    ) {
+        let (conn_request_tx, _conn_request_rx) = mpsc::channel(4);
+        (
+            MuxMode::RoundRobin,
+            RotationConfig {
+                max_lifetime_s: 0,
+                lifetime_jitter_s: 0,
+            },
+            conn_request_tx,
+        )
+    }
+
+    /// Fail closed: with inner encryption enabled, a connection without its
+    /// own negotiated keys must be rejected at construction (the B2
+    /// silent-plaintext regression).
+    #[test]
+    fn mux_rejects_unkeyed_connection_when_inner_encryption_enabled() {
+        let (mode, rotation_config, conn_request_tx) = test_controller_args();
+        let connections = vec![make_connection(None), make_connection(None)];
+
+        match MuxController::new(connections, mode, rotation_config, conn_request_tx, true) {
+            Ok(_) => panic!("unkeyed connections must be rejected with inner encryption"),
+            Err(err) => assert!(
+                err.to_string().contains("inner_encryption"),
+                "error must name the misconfiguration: {err}"
+            ),
+        }
+    }
+
+    /// With inner encryption enabled, every connection carrying its own
+    /// per-connection keys is accepted — including several in parallel.
+    #[test]
+    fn mux_accepts_per_connection_keys_when_inner_encryption_enabled() {
+        let inner_key = "shared-server-wide-key";
+        // Two parallel connections negotiate DIFFERENT nonce pairs.
+        let nonces_a = ConnectionNonces {
+            client: generate_inner_nonce(),
+            server: generate_inner_nonce(),
+        };
+        let nonces_b = ConnectionNonces {
+            client: generate_inner_nonce(),
+            server: generate_inner_nonce(),
+        };
+        let keys_a = derive_connection_keys(inner_key, &nonces_a.client, &nonces_a.server);
+        let keys_b = derive_connection_keys(inner_key, &nonces_b.client, &nonces_b.server);
+
+        let (mode, rotation_config, conn_request_tx) = test_controller_args();
+        let connections = vec![make_connection(Some(keys_a)), make_connection(Some(keys_b))];
+
+        let controller =
+            MuxController::new(connections, mode, rotation_config, conn_request_tx, true);
+        assert!(controller.is_ok(), "keyed connections must be accepted");
+    }
+
+    /// With inner encryption disabled, key-less connections are fine (plain
+    /// relay, as before).
+    #[test]
+    fn mux_accepts_unkeyed_connections_when_inner_encryption_disabled() {
+        let (mode, rotation_config, conn_request_tx) = test_controller_args();
+        let connections = vec![make_connection(None), make_connection(None)];
+
+        let controller =
+            MuxController::new(connections, mode, rotation_config, conn_request_tx, false);
+        assert!(controller.is_ok());
     }
 }

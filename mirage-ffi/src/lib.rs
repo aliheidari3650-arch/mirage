@@ -279,5 +279,9 @@ fn parse_config_from_toml(toml_str: &str) -> Result<mirage::config::ClientConfig
         .extract()
         .map_err(|e| format!("Failed to parse config: {e}"))?;
 
+    config
+        .validate()
+        .map_err(|e| format!("Invalid config: {e}"))?;
+
     Ok(config)
 }

@@ -2712,6 +2712,7 @@ dependencies = [
  "futures",
  "hex",
  "hkdf",
+ "hmac",
  "ipnet",
  "jemallocator",
  "libc",

@@ -54,21 +54,28 @@ where
     let (read_half, write_half) = tokio::io::split(stream);
 
     // Authenticate and retrieve streams back
-    let (username, client_address, client_address_v6, session_id, read_half, write_half) =
-        match auth_server
-            .handle_authentication(read_half, write_half)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                warn!(
-                    "Authentication failed for '{}' ({}): {e}",
-                    remote_addr.ip(),
-                    protocol_label
-                );
-                return Err(e);
-            }
-        };
+    let (
+        username,
+        client_address,
+        client_address_v6,
+        session_id,
+        inner_nonces,
+        read_half,
+        write_half,
+    ) = match auth_server
+        .handle_authentication(read_half, write_half)
+        .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(
+                "Authentication failed for '{}' ({}): {e}",
+                remote_addr.ip(),
+                protocol_label
+            );
+            return Err(e);
+        }
+    };
 
     info!(
         "{} connection established: user = {}, client address = {}, remote address = {}, session_id = {:02x?}",
@@ -167,7 +174,9 @@ where
         conn_count.load(Ordering::Relaxed)
     );
 
-    // Run bidirectional packet relay
+    // Run bidirectional packet relay. `inner_nonces` carries the nonce pair
+    // negotiated on THIS connection's auth exchange; the relay derives this
+    // connection's inner-encryption keys from it (fail closed if missing).
     let relay_result = connection::run_connection_relay(
         read_half,
         write_half,
@@ -178,6 +187,7 @@ where
         ingress_queue,
         obfuscation,
         inner_key,
+        inner_nonces,
     )
     .await;
 

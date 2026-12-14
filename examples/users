@@ -3,6 +3,6 @@
 # No credentials are hardcoded in this file.
 #
 # To create or add a user, run: mirage users --add <path>
-# For example: mirage users --add examples/users
+# For example: mirage users --add /etc/mirage/users  (keep real user files outside the repository)
 #
 # <username>:<argon2id-password-hash>

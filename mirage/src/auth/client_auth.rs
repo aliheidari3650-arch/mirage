@@ -14,7 +14,10 @@ use crate::{
         ClientAuthenticator,
     },
     error::AuthError,
-    Result,
+    transport::crypto::{
+        decode_inner_nonce, encode_inner_nonce, generate_inner_nonce, ConnectionNonces, InnerNonce,
+    },
+    MirageError, Result,
 };
 
 /// Result of a successful authentication, containing network configuration
@@ -30,6 +33,13 @@ pub struct AuthenticatedSession<R, W> {
     pub server_address_v6: Option<IpNet>,
     /// Session ID for connection pooling
     pub session_id: [u8; 8],
+    /// Per-connection nonce pair negotiated with the server.
+    ///
+    /// `Some` when inner encryption is enabled: the client generated a fresh
+    /// random nonce, sent it in the `Authenticate` message and received the
+    /// server's fresh nonce in the `Authenticated` reply. The relay derives
+    /// this connection's directional keys from it.
+    pub inner_nonces: Option<ConnectionNonces>,
     /// Read half of the authenticated stream
     pub reader: R,
     /// Write half of the authenticated stream
@@ -40,14 +50,29 @@ pub struct AuthenticatedSession<R, W> {
 pub struct AuthClient {
     authenticator: Box<dyn ClientAuthenticator>,
     auth_timeout: Duration,
+    /// Whether application-layer (inner) encryption is enabled. When true, a
+    /// fresh per-connection nonce is exchanged during every authentication
+    /// and a missing server nonce is a hard error (fail closed).
+    inner_encryption: bool,
 }
 
 impl AuthClient {
     /// Creates a new `AuthClient` with a provided authenticator.
-    pub fn new(authenticator: Box<dyn ClientAuthenticator>, auth_timeout: Duration) -> Self {
+    ///
+    /// # Arguments
+    /// * `authenticator` - The payload generator holding the user credentials
+    /// * `auth_timeout` - Timeout for each auth message exchange
+    /// * `inner_encryption` - Whether inner (application-layer) encryption is
+    ///   enabled; controls the per-connection nonce exchange
+    pub fn new(
+        authenticator: Box<dyn ClientAuthenticator>,
+        auth_timeout: Duration,
+        inner_encryption: bool,
+    ) -> Self {
         Self {
             authenticator,
             auth_timeout,
+            inner_encryption,
         }
     }
 
@@ -77,11 +102,14 @@ impl AuthClient {
         let mut auth_stream = AuthStream::new(reader, writer);
 
         let authentication_payload = self.authenticator.generate_payload().await?;
+        // Fresh per-connection nonce for inner-encryption key derivation.
+        let client_nonce = self.inner_encryption.then(generate_inner_nonce);
         auth_stream
             .send_message_timeout(
                 AuthMessage::Authenticate {
                     payload: authentication_payload,
                     session_id: None, // Primary connection, no existing session
+                    inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
                 },
                 self.auth_timeout,
             )
@@ -99,26 +127,36 @@ impl AuthClient {
                 server_address,
                 server_address_v6,
                 session_id,
-            } => Ok(AuthenticatedSession {
-                client_address,
-                client_address_v6,
-                server_address,
-                server_address_v6,
-                session_id,
-                reader,
-                writer,
-            }),
+                inner_nonce,
+            } => {
+                let inner_nonces = self.negotiated_nonces(client_nonce, inner_nonce)?;
+                Ok(AuthenticatedSession {
+                    client_address,
+                    client_address_v6,
+                    server_address,
+                    server_address_v6,
+                    session_id,
+                    inner_nonces,
+                    reader,
+                    writer,
+                })
+            }
             AuthMessage::Failed => Err(AuthError::InvalidCredentials)?,
             _ => Err(AuthError::InvalidPayload)?,
         }
     }
+
     /// Establishes a secondary connection that joins an existing session.
+    ///
+    /// Returns the reclaimed stream halves together with the per-connection
+    /// nonce pair negotiated on THIS connection (used to derive this
+    /// connection's inner-encryption keys — never a shared pair).
     pub async fn authenticate_secondary<R, W>(
         &self,
         reader: R,
         writer: W,
         session_id: [u8; 8],
-    ) -> Result<(R, W)>
+    ) -> Result<(R, W, Option<ConnectionNonces>)>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -129,11 +167,14 @@ impl AuthClient {
         // The payload is still needed for signature verification
         let authentication_payload = self.authenticator.generate_payload().await?;
 
+        // Fresh per-connection nonce for inner-encryption key derivation.
+        let client_nonce = self.inner_encryption.then(generate_inner_nonce);
         auth_stream
             .send_message_timeout(
                 AuthMessage::Authenticate {
                     payload: authentication_payload,
                     session_id: Some(session_id),
+                    inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
                 },
                 self.auth_timeout,
             )
@@ -145,9 +186,42 @@ impl AuthClient {
         let (reader, writer) = auth_stream.into_inner();
 
         match auth_response {
-            AuthMessage::Authenticated { .. } => Ok((reader, writer)),
+            AuthMessage::Authenticated { inner_nonce, .. } => {
+                let inner_nonces = self.negotiated_nonces(client_nonce, inner_nonce)?;
+                Ok((reader, writer, inner_nonces))
+            }
             AuthMessage::Failed => Err(AuthError::InvalidCredentials)?,
             _ => Err(AuthError::InvalidPayload)?,
         }
+    }
+
+    /// Validates the server's nonce reply and assembles the negotiated pair.
+    ///
+    /// Fail closed: when inner encryption is enabled the server MUST reply
+    /// with a fresh 16-byte nonce. A missing or malformed nonce (an old
+    /// server that never negotiated per-connection keys) is a hard error —
+    /// never a silent fallback to plaintext or connection-independent keys.
+    fn negotiated_nonces(
+        &self,
+        client_nonce: Option<InnerNonce>,
+        server_nonce: Option<String>,
+    ) -> Result<Option<ConnectionNonces>> {
+        if !self.inner_encryption {
+            return Ok(None);
+        }
+        let client = client_nonce.ok_or_else(|| {
+            MirageError::system("inner encryption is enabled but no client nonce was generated")
+        })?;
+        let server = server_nonce
+            .as_deref()
+            .and_then(decode_inner_nonce)
+            .ok_or_else(|| {
+                MirageError::system(
+                    "inner encryption is enabled but the server did not return a valid \
+                     per-connection nonce (the server may be an older Mirage version); \
+                     refusing plaintext fallback",
+                )
+            })?;
+        Ok(Some(ConnectionNonces { client, server }))
     }
 }

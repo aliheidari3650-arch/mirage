@@ -237,3 +237,153 @@ fn read_u24(cursor: &mut Cursor<&[u8]>) -> u32 {
     let b3 = cursor.get_u8() as u32;
     (b1 << 16) | (b2 << 8) | b3
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal TLS ClientHello record with the given session ID,
+    /// SNI (`www.microsoft.com`) and ALPN (`h2`, `http/1.1`).
+    fn build_client_hello(session_id: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // client_version TLS 1.2
+        body.extend_from_slice(&[0x11u8; 32]); // random
+        body.push(session_id.len() as u8);
+        body.extend_from_slice(session_id);
+
+        // One cipher suite + null compression
+        body.extend_from_slice(&[0x00, 0x02, 0xC0, 0x2B]);
+        body.extend_from_slice(&[0x01, 0x00]);
+
+        // Extensions: SNI + ALPN
+        let mut exts = Vec::new();
+        {
+            let name = b"www.microsoft.com";
+            let mut sni_ext = Vec::new();
+            let list_len = 1 + 2 + name.len();
+            sni_ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+            sni_ext.push(0x00); // host_name
+            sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            sni_ext.extend_from_slice(name);
+            exts.extend_from_slice(&[0x00, 0x00]);
+            exts.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&sni_ext);
+        }
+        {
+            let mut list = Vec::new();
+            for proto in [b"h2".as_slice(), b"http/1.1".as_slice()] {
+                list.push(proto.len() as u8);
+                list.extend_from_slice(proto);
+            }
+            let mut alpn_ext = Vec::new();
+            alpn_ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            alpn_ext.extend_from_slice(&list);
+            exts.extend_from_slice(&[0x00, 0x10]);
+            exts.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&alpn_ext);
+        }
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        // Handshake header
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let len = body.len();
+        hs.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        hs.extend_from_slice(&body);
+
+        // Record header
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[test]
+    fn parses_session_id_sni_and_alpn() {
+        let sid = vec![0x42u8; 32];
+        let buf = build_client_hello(&sid);
+
+        let info = parse_client_hello(&buf)
+            .unwrap()
+            .expect("complete ClientHello");
+        assert_eq!(info.sni.as_deref(), Some("www.microsoft.com"));
+        assert_eq!(info.session_id.as_deref(), Some(&sid[..]));
+        assert_eq!(
+            info.alpn.as_deref(),
+            Some(["h2".to_string(), "http/1.1".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn parses_empty_session_id() {
+        let buf = build_client_hello(&[]);
+        let info = parse_client_hello(&buf)
+            .unwrap()
+            .expect("complete ClientHello");
+        assert_eq!(info.session_id, None);
+        assert_eq!(info.sni.as_deref(), Some("www.microsoft.com"));
+    }
+
+    #[test]
+    fn incomplete_data_returns_none() {
+        let sid = vec![0x42u8; 32];
+        let buf = build_client_hello(&sid);
+        assert!(parse_client_hello(&buf[..buf.len() - 1]).unwrap().is_none());
+        assert!(parse_client_hello(&buf[..3]).unwrap().is_none());
+    }
+
+    #[test]
+    fn non_handshake_record_is_rejected() {
+        let sid = vec![0x42u8; 32];
+        let mut buf = build_client_hello(&sid);
+        buf[0] = 0x17; // application_data, not handshake
+        assert!(matches!(
+            parse_client_hello(&buf),
+            Err(TlsParseError::InvalidRecord)
+        ));
+    }
+
+    #[test]
+    fn non_client_hello_handshake_is_rejected() {
+        let sid = vec![0x42u8; 32];
+        let mut buf = build_client_hello(&sid);
+        buf[5] = 0x02; // ServerHello, not ClientHello
+        assert!(matches!(
+            parse_client_hello(&buf),
+            Err(TlsParseError::NotClientHello)
+        ));
+    }
+
+    #[test]
+    fn split_hello_across_records_is_not_reassembled() {
+        // A ClientHello fragmented across two TLS records: only the first
+        // record is examined, and its truncated fields are a parse error.
+        // The dispatcher treats that connection as non-VPN (mirage mode:
+        // proxied to the impersonated site) instead of attempting
+        // reassembly — the safe answer for anything not provably ours.
+        let sid = vec![0x42u8; 32];
+        let whole = build_client_hello(&sid);
+        let content = &whole[5..]; // the handshake message
+
+        // Record 1: first 20 bytes of the handshake message
+        // (handshake header + version + 14 bytes of the random).
+        let cut = 20;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x16, 0x03, 0x01]);
+        buf.extend_from_slice(&(cut as u16).to_be_bytes());
+        buf.extend_from_slice(&content[..cut]);
+
+        // Record 2: the remainder, as its own record.
+        let rest = content.len() - cut;
+        buf.extend_from_slice(&[0x16, 0x03, 0x01]);
+        buf.extend_from_slice(&(rest as u16).to_be_bytes());
+        buf.extend_from_slice(&content[cut..]);
+
+        assert!(matches!(
+            parse_client_hello(&buf),
+            Err(TlsParseError::ProtocolError)
+        ));
+    }
+}

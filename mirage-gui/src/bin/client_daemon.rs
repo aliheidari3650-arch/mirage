@@ -72,6 +72,7 @@ impl ClientDaemon {
         }
 
         let config = ClientConfig::from_path(&config_path, env_prefix)?;
+        config.validate()?;
         let mut client = MirageClient::new(config);
 
         let (tx, rx) = oneshot::channel();

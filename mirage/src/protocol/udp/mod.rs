@@ -383,3 +383,202 @@ pub fn resolve_sni<'a>(config: &'a ClientConfig, connection_string: &'a str) -> 
         connection_string.split(':').next().unwrap_or("localhost")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figment::providers::{Format, Toml};
+    use figment::Figment;
+
+    /// Minimal client TOML containing only the fields `ClientConfig` requires.
+    /// `[transport]` is omitted so `transport.insecure` takes its default.
+    const MINIMAL_CLIENT_TOML: &str = r#"
+        [server]
+        host = "example.com"
+        port = 443
+
+        [authentication]
+        username = "u"
+        password = "p"
+
+        [camouflage]
+        mode = "none"
+
+        [log]
+        level = "info"
+    "#;
+
+    /// Throwaway self-signed certificate for `example.com` that is never in the
+    /// system root store, so a verifying client must reject it. Test fixture only.
+    const UNTRUSTED_SERVER_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDJTCCAg2gAwIBAgIUVgIq87TghZ9Vt/b59vS1UdZU2OIwDQYJKoZIhvcNAQEL
+BQAwFjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wHhcNMjYxMjE0MjEzMDIxWhcNMzYx
+MjExMjEzMDIxWjAWMRQwEgYDVQQDDAtleGFtcGxlLmNvbTCCASIwDQYJKoZIhvcN
+AQEBBQADggEPADCCAQoCggEBALy9X9AJwirOwuLPT2vLywlDrsWccvWzQhB7iipL
+si71RhxnaFpcDOb0kvVHjaTzW9igQDrIAQDr8FSVIgHyQ+rl9ynJEnjBGKIA0ZmM
+8cLDE0qN9nHrKGKZJxiqNWyuQJrghWLI91K51z5H4+WSinrrtVnoSN29XV0ohyeX
+w3eZBfqzklg79dUF9Fin2atH7KvX7ecBPf1rxNdK3sWCD2kZpXIX7vf8CWhrosTH
+rT4oemEV+qISWTvEZQb9H3i55OoEvbKOITzNnTU0SLm7in6cBA3LQ5/Nn1/cPNUN
+NYmVv9La/5nmh+tATeCZhTuUZ3qiHveKlGB0mYeRgngvhf8CAwEAAaNrMGkwHQYD
+VR0OBBYEFPFiLWue/MjksmF/Nwp/Ki14cderMB8GA1UdIwQYMBaAFPFiLWue/Mjk
+smF/Nwp/Ki14cderMA8GA1UdEwEB/wQFMAMBAf8wFgYDVR0RBA8wDYILZXhhbXBs
+ZS5jb20wDQYJKoZIhvcNAQELBQADggEBAK/3AJkSErhrIT46E2b5erBwnyJNdQ9l
+fF3+ttpQGry7tNYKnkhod9et2arMhx+Fw69bEjRdrzxhOZMz67fr7K5oklp2eAkM
+kcp6CxiKkBg8v4TX00BnoPRDIlH9g/XDYU3KKUfU7a/GUFaB0INy1cdg+G81UWSC
+90dt0faj5YyJ1vZ7iSZT7HNrnUZiCG2E3TtW5B11Gqr7HeM8u6Va5APP9VcGWf01
+Frd+czgGDio9B8g/g0fmSJEeY9z7S4ubeo0v43kK28Dg22TLnLW4EvUR09i3EIGu
+/ulF2OX1oXq/o+7ehOfpJgKN27DTZvPEG8Bao0TJtSk40E0pBjZp3VY=
+-----END CERTIFICATE-----"#;
+
+    /// Private key matching `UNTRUSTED_SERVER_CERT`. Test fixture only; the
+    /// certificate is self-signed and trusted by nothing.
+    const UNTRUSTED_SERVER_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC8vV/QCcIqzsLi
+z09ry8sJQ67FnHL1s0IQe4oqS7Iu9UYcZ2haXAzm9JL1R42k81vYoEA6yAEA6/BU
+lSIB8kPq5fcpyRJ4wRiiANGZjPHCwxNKjfZx6yhimScYqjVsrkCa4IViyPdSudc+
+R+Plkop667VZ6EjdvV1dKIcnl8N3mQX6s5JYO/XVBfRYp9mrR+yr1+3nAT39a8TX
+St7Fgg9pGaVyF+73/Aloa6LEx60+KHphFfqiElk7xGUG/R94ueTqBL2yjiE8zZ01
+NEi5u4p+nAQNy0OfzZ9f3DzVDTWJlb/S2v+Z5ofrQE3gmYU7lGd6oh73ipRgdJmH
+kYJ4L4X/AgMBAAECggEAGeHRpZ/uSlwv5IDaWtAdEohUthD7a3nUFETkuw0bV7jX
+OaZCl1WVMrIVBGF2E/SIF/+jHzcgesW1dNvoncy2XJwsQJosGCF0D8897v522XxS
+hRWiV0KQt14E5asoXV7TSYnYMNDvUvRc3H5o9alFUpBH6RbjWykQiGm6MwdATQI+
+LrBmRSGac1fbmTfmMTeaMfJKP5LJD2nps0HqpVm+VJtW3DJEE6wYrRBYwlkDTdZN
+3+0yv0cnEbxLqACSlcXpVK3rV4n2ZD+djL63B1qo8wba3y4QgliPUx6Oqpu9AryX
+xtcjtcvBxkomRX1RU2fN8uQcfEF1dI3Djv18JWLCZQKBgQDnSLW8Q0c2fHQrKwrv
+WBJnOB/FXD+FKeYF2W6fJAxx2U68bGcr+WxoGYFigNb8YHdbhl8HFIR/SKT+V0b6
+Qdk+SRQkgJpkeXEB2sJ3sw/OtmVMJboUbgUj0pIN8aimr2O+Z9FIFqzYHJjOk/cr
+Aaq5VDS3mCiAjSpVlapQg4dphQKBgQDQ6MVPDppM4CKl9rZ6fUch3yHYvYGz5vRr
+6PypnbKjumzYEV7ZkNiNK2S96YaOU86NxfruR3XAquq4mJ9iIRsF+GfU311/504Q
+8/7KcHV/snAPy9I9wLz6swpkaC7yG/biaMaZj/ks8g8CnvtiDaJCFOq1VwngfrKM
+/0Qfr6smswKBgQCD/nEJYnQP2nMJ9+Sjt+W41sT7A6yUuNa32+FQHWikyNowmsU+
+yXhe6L94kgMfwYYcy9EL31/GrJTNOs4dINt0uowuUN7MHKqr3kdBvQV2eY3SKW3L
+Hwb77L7CCnqvtkT8c49yzs4SADANJVDYUHk4j6AOb14eD3JrqaCrloT/aQKBgFZl
+HUwvjtJiExItsJOBgcxZOecnoB8lUUnbRbpjtEAP1fmZXW9+foALRRNhIztzH0X0
+bWzjcqgmRwHmZGuxozpZ257mbQV7RAaw0VspHP6dbciqkxzku4K2ToLtrxSDShui
+FxfkubjDtj9wPifz2XmYquQpxbTo0LCM1MCB5rcPAoGALtH03XbKJJ8xy7mj+xj5
+uaOPcO1H55m3NYOgBG1HAcDsyveLr/QZteqLn0vxL2PtjZQubyN8OBrHiPNmwqRd
+7ZUrfQMYIeD/6saN29mCZvjDTD+u1j3MFMu8SadlwfXk0A7aX2sJ6k5tno6CnR+E
+2Za08bN7MIzkyMkXLSsths4=
+-----END PRIVATE KEY-----"#;
+
+    fn minimal_client_config() -> ClientConfig {
+        Figment::new()
+            .merge(Toml::string(MINIMAL_CLIENT_TOML))
+            .extract()
+            .expect("minimal client config should parse")
+    }
+
+    /// A rustls server presenting a certificate no client can trust.
+    fn untrusted_server_config() -> rustls::ServerConfig {
+        let mut cert_reader = std::io::Cursor::new(UNTRUSTED_SERVER_CERT.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("test certificate should parse");
+        let mut key_reader = std::io::Cursor::new(UNTRUSTED_SERVER_KEY.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .expect("test key should parse")
+            .expect("test key should be present");
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("test server config should build");
+        server_config.alpn_protocols = crate::constants::QUIC_ALPN_PROTOCOLS.clone();
+        server_config
+    }
+
+    fn flush_pending(conn: &mut rustls::Connection, out: &mut Vec<u8>) {
+        while conn.wants_write() {
+            match conn.write_tls(out) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Feeds `bytes` into `conn`; returns `false` if processing fails, e.g.
+    /// because certificate verification rejected the peer.
+    fn feed(conn: &mut rustls::Connection, bytes: &[u8]) -> bool {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut consumed = 0usize;
+        while consumed < bytes.len() {
+            match conn.read_tls(&mut cursor) {
+                Ok(0) => break,
+                Ok(n) => {
+                    consumed += n;
+                    if conn.process_new_packets().is_err() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Drives an in-memory handshake (no sockets, no network) between a client
+    /// built from `client_crypto` and an untrusted test server.
+    fn handshake_completes(client_crypto: rustls::ClientConfig) -> bool {
+        let server_name = rustls::pki_types::ServerName::try_from("example.com")
+            .expect("example.com is a valid server name");
+        let client = rustls::ClientConnection::new(std::sync::Arc::new(client_crypto), server_name)
+            .expect("client connection should build");
+        let server = rustls::ServerConnection::new(std::sync::Arc::new(untrusted_server_config()))
+            .expect("server connection should build");
+        let mut client = rustls::Connection::Client(client);
+        let mut server = rustls::Connection::Server(server);
+
+        let mut client_to_server = Vec::new();
+        let mut server_to_client = Vec::new();
+        for _ in 0..64 {
+            flush_pending(&mut client, &mut client_to_server);
+            if !client_to_server.is_empty() && !feed(&mut server, &client_to_server) {
+                return false;
+            }
+            client_to_server.clear();
+
+            flush_pending(&mut server, &mut server_to_client);
+            if !server_to_client.is_empty() && !feed(&mut client, &server_to_client) {
+                return false;
+            }
+            server_to_client.clear();
+
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn default_client_config_is_not_insecure() {
+        let config = minimal_client_config();
+        assert!(
+            !config.transport.insecure,
+            "transport.insecure must default to false for a minimal client config"
+        );
+    }
+
+    #[test]
+    fn default_config_rejects_untrusted_server_certificate() {
+        let config = minimal_client_config();
+        let client_crypto =
+            build_rustls_config(&config).expect("default rustls config should build");
+        assert!(
+            !handshake_completes(client_crypto),
+            "default config must not complete a handshake with an untrusted certificate"
+        );
+    }
+
+    #[test]
+    fn insecure_config_accepts_untrusted_server_certificate() {
+        let mut config = minimal_client_config();
+        config.transport.insecure = true;
+        let client_crypto =
+            build_rustls_config(&config).expect("insecure rustls config should build");
+        assert!(
+            handshake_completes(client_crypto),
+            "control test: insecure config must accept an untrusted certificate"
+        );
+    }
+}

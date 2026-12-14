@@ -1,6 +1,7 @@
 //! Client-side configuration types.
 
 use serde::Deserialize;
+use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -28,7 +29,12 @@ impl ServerEndpoint {
 }
 
 /// Mirage client configuration
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+///
+/// `Debug` is implemented manually below so `{:?}` dumps (e.g. in logs)
+/// never print secret material: the nested authentication password is
+/// redacted by [`ClientAuthenticationConfig`]'s `Debug`, and the nested
+/// camouflage secrets by `CamouflageConfig`'s `Debug` in `config::network`.
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct ClientConfig {
     /// Server endpoint (host + port)
     pub server: ServerEndpoint,
@@ -57,8 +63,27 @@ pub struct ClientConfig {
     pub static_client_ip_v6: Option<IpAddr>,
 }
 
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("server", &self.server)
+            .field("authentication", &self.authentication)
+            .field("transport", &self.transport)
+            .field("connection", &self.connection)
+            .field("obfuscation", &self.obfuscation)
+            .field("network", &self.network)
+            .field("camouflage", &self.camouflage)
+            .field("log", &self.log)
+            .field("static_client_ip", &self.static_client_ip)
+            .field("static_client_ip_v6", &self.static_client_ip_v6)
+            .finish()
+    }
+}
+
 /// Mirage client-side authentication configuration
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+///
+/// `Debug` is implemented manually below so the password is never printed.
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct ClientAuthenticationConfig {
     /// The type of authenticator to use (default = users_file)
     #[serde(default = "default_auth_type")]
@@ -73,6 +98,18 @@ pub struct ClientAuthenticationConfig {
     /// A list of trusted certificates as PEM strings
     #[serde(default = "default_trusted_certificates")]
     pub trusted_certificates: Vec<String>,
+}
+
+impl fmt::Debug for ClientAuthenticationConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientAuthenticationConfig")
+            .field("auth_type", &self.auth_type)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("trusted_certificate_paths", &self.trusted_certificate_paths)
+            .field("trusted_certificates", &self.trusted_certificates)
+            .finish()
+    }
 }
 
 impl ClientConfig {
@@ -127,5 +164,77 @@ impl ClientConfig {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_debug_never_contains_secrets() {
+        let password = "client-password-sentinel-0123456789ab";
+        let secret = "camouflage-secret-sentinel-0123456789";
+        let inner_key = "inner-key-sentinel-value-0123456789ab";
+        let jls_password = "jls-password-sentinel-0123456789ab";
+        let jls_iv = "jls-iv-sentinel-value-0123456789abcd";
+
+        let mut camouflage = CamouflageConfig::default();
+        camouflage.secret = Some(secret.to_string());
+        camouflage.inner_key = Some(inner_key.to_string());
+        camouflage.jls_password = Some(jls_password.to_string());
+        camouflage.jls_iv = Some(jls_iv.to_string());
+
+        let cfg = ClientConfig {
+            server: ServerEndpoint {
+                host: "example.com".to_string(),
+                port: 443,
+            },
+            authentication: ClientAuthenticationConfig {
+                auth_type: AuthType::UsersFile,
+                username: "alice".to_string(),
+                password: password.to_string(),
+                trusted_certificate_paths: Vec::new(),
+                trusted_certificates: Vec::new(),
+            },
+            transport: Default::default(),
+            connection: Default::default(),
+            obfuscation: Default::default(),
+            network: Default::default(),
+            camouflage,
+            log: LogConfig {
+                level: "info".to_string(),
+            },
+            static_client_ip: None,
+            static_client_ip_v6: None,
+        };
+
+        let debug = format!("{:?}", cfg);
+        for value in [password, secret, inner_key, jls_password, jls_iv] {
+            assert!(
+                !debug.contains(value),
+                "Debug output must not contain secret values"
+            );
+        }
+        assert!(
+            debug.contains(r#"password: "<redacted>""#),
+            "Debug output must show the password as redacted"
+        );
+        assert!(
+            debug.contains(r#"secret: Some("<redacted>")"#),
+            "Debug output must show the camouflage secret as redacted"
+        );
+        assert!(
+            debug.contains(r#"inner_key: Some("<redacted>")"#),
+            "Debug output must show the inner key as redacted"
+        );
+
+        // The nested authentication config redacts on its own as well.
+        let auth_debug = format!("{:?}", cfg.authentication);
+        assert!(
+            !auth_debug.contains(password),
+            "Debug output must not contain the password"
+        );
+        assert!(auth_debug.contains(r#"password: "<redacted>""#));
     }
 }

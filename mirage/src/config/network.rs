@@ -2,6 +2,7 @@
 
 use ipnet::IpNet;
 use serde::Deserialize;
+use std::fmt;
 use std::net::IpAddr;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -55,7 +56,10 @@ pub enum CamouflageMode {
 }
 
 /// Camouflage configuration for SNI impersonation
-#[derive(Clone, Debug, PartialEq, Deserialize, Zeroize, ZeroizeOnDrop)]
+///
+/// `Debug` is implemented manually below so the secret-bearing fields are
+/// never printed: `{:?}` / `tracing` dumps of a config must not leak them.
+#[derive(Clone, PartialEq, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CamouflageConfig {
     /// Camouflage mode: "none", "mirage", or "jls"
     #[zeroize(skip)]
@@ -88,6 +92,23 @@ pub struct CamouflageConfig {
     /// independently of the outer TLS layer. (must match on client and server)
     #[serde(default)]
     pub inner_key: Option<String>,
+}
+
+impl fmt::Debug for CamouflageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CamouflageConfig")
+            .field("mode", &self.mode)
+            .field("target_sni", &self.target_sni)
+            .field("short_ids", &self.short_ids)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field(
+                "jls_password",
+                &self.jls_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("jls_iv", &self.jls_iv.as_ref().map(|_| "<redacted>"))
+            .field("inner_key", &self.inner_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Default for CamouflageConfig {
@@ -176,5 +197,51 @@ impl CamouflageConfig {
     /// Requires mirage mode + jls_password + jls_iv all set
     pub fn is_jls(&self) -> bool {
         self.is_mirage() && self.jls_password.is_some() && self.jls_iv.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camouflage_config_debug_redacts_secrets() {
+        let secrets = [
+            "debug-secret-value-0123456789abcdef",
+            "debug-jls-password-value-0123456789",
+            "debug-jls-iv-value--0123456789abcdef",
+            "debug-inner-key-value-0123456789abcde",
+        ];
+        let cfg = CamouflageConfig {
+            mode: "mirage".to_string(),
+            target_sni: "www.example.com".to_string(),
+            short_ids: Vec::new(),
+            secret: Some(secrets[0].to_string()),
+            jls_password: Some(secrets[1].to_string()),
+            jls_iv: Some(secrets[2].to_string()),
+            inner_key: Some(secrets[3].to_string()),
+        };
+
+        let debug = format!("{:?}", cfg);
+        for secret in secrets {
+            assert!(
+                !debug.contains(secret),
+                "Debug output must not contain secret values"
+            );
+        }
+        for field in ["secret", "jls_password", "jls_iv", "inner_key"] {
+            assert!(
+                debug.contains(&format!(r#"{field}: Some("<redacted>")"#)),
+                "Debug output must show {field} as redacted"
+            );
+        }
+
+        let debug_none = format!("{:?}", CamouflageConfig::default());
+        for field in ["secret", "jls_password", "jls_iv", "inner_key"] {
+            assert!(
+                debug_none.contains(&format!("{field}: None")),
+                "Debug output must show unset {field} as None"
+            );
+        }
     }
 }

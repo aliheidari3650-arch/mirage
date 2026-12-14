@@ -350,6 +350,17 @@ impl MirageClient {
                                 debug!("Hostname verification disabled");
                             }
 
+                            // Camouflage: load the HMAC authentication token into
+                            // the ClientHello legacy_session_id (must run after
+                            // configure() and before connect()).
+                            if self.config.camouflage.is_mirage() {
+                                crate::protocol::camouflage::apply_session_auth(
+                                    &mut ssl_config,
+                                    &self.config,
+                                    &sni,
+                                )?;
+                            }
+
                             let tls_stream = tokio_boring::connect(ssl_config, &sni, tcp_stream)
                                 .await
                                 .map_err(|e| {

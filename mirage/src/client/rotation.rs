@@ -7,6 +7,7 @@ use crate::auth::client_auth::AuthClient;
 use crate::auth::users_file::UsersFileClientAuthenticator;
 use crate::config::ClientConfig;
 use crate::network::interface::{Interface, InterfaceIO};
+use crate::transport::crypto::{require_connection_keys, ConnectionNonces, KeyPair};
 use crate::transport::udp::QuicStream;
 use crate::Result;
 use std::net::SocketAddr;
@@ -17,12 +18,32 @@ use tracing::{info, warn};
 use super::relayer::ClientRelayer;
 use super::{MirageClient, TransportStream};
 
+/// Derives the directional keys for one MUX connection from the nonce pair
+/// negotiated on THAT connection's own auth exchange.
+///
+/// `Ok(None)` when inner encryption is disabled; missing key or nonces fail
+/// closed (never a silent plaintext connection).
+fn connection_keys(
+    inner_encryption: bool,
+    inner_key: Option<&str>,
+    nonces: Option<&ConnectionNonces>,
+) -> Result<Option<KeyPair>> {
+    if !inner_encryption {
+        return Ok(None);
+    }
+    require_connection_keys(inner_key, nonces).map(Some)
+}
+
 impl MirageClient {
     /// Sets up the MUX relay with multiple parallel connections.
     ///
     /// Establishes additional connections, authenticates them as secondary
     /// sessions, configures the MuxController, and spawns the connection
     /// factory for rotation.
+    ///
+    /// Each connection (primary and secondary alike) derives its
+    /// inner-encryption directional keys from ITS OWN authentication nonce
+    /// exchange — no key pair is ever shared between connections.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn setup_mux_relay<I: InterfaceIO>(
         &mut self,
@@ -30,20 +51,49 @@ impl MirageClient {
         primary_reader: tokio::io::ReadHalf<TransportStream>,
         primary_writer: tokio::io::WriteHalf<TransportStream>,
         session_id: [u8; 8],
+        primary_nonces: Option<ConnectionNonces>,
         resolved_addrs: &[SocketAddr],
         remote_addr: SocketAddr,
         protocol: &str,
     ) -> Result<ClientRelayer> {
-        use crate::transport::mux::{MuxController, MuxMode, RotationConfig};
+        use crate::transport::mux::{MuxConnection, MuxController, MuxMode, RotationConfig};
 
         let num_parallel = self.config.transport.parallel_connections as usize;
+
+        // Inner-encryption prerequisites. Fail closed: when encryption is
+        // requested but no key is available, refuse to start a MUX tunnel
+        // that would silently run in plaintext (mirrors the single-connection
+        // relayer and server behaviour).
+        let inner_encryption = self.config.obfuscation.inner_encryption;
+        let inner_key = self.config.camouflage.inner_key.clone();
+        if inner_encryption && inner_key.is_none() {
+            return Err(crate::MirageError::config_error(
+                "inner_encryption is enabled but inner_key is not set",
+            ));
+        }
+        if inner_encryption {
+            info!(
+                "Application-layer encryption enabled (ChaCha20-Poly1305, \
+                 per-connection keys) for MUX connections"
+            );
+        }
 
         // Determine addresses to use for pool connections
         let pool_addrs = self.build_pool_addrs(resolved_addrs, remote_addr);
 
         // Establish all connections (primary + secondary)
-        let mut connections = Vec::new();
-        connections.push((primary_reader, primary_writer));
+        let mut connections: Vec<MuxConnection<TransportStream>> = Vec::new();
+
+        // Primary connection: keys from the primary auth nonce exchange.
+        connections.push(MuxConnection {
+            reader: primary_reader,
+            writer: primary_writer,
+            cipher_keys: connection_keys(
+                inner_encryption,
+                inner_key.as_deref(),
+                primary_nonces.as_ref(),
+            )?,
+        });
 
         for i in 1..num_parallel {
             let target_addr = pool_addrs[i % pool_addrs.len()];
@@ -64,15 +114,36 @@ impl MirageClient {
                             self.config.static_client_ip_v6,
                         )),
                         Duration::from_secs(self.config.connection.timeout_s),
+                        inner_encryption,
                     );
 
                     match secondary_auth
                         .authenticate_secondary(r, w, session_id)
                         .await
                     {
-                        Ok((reader, writer)) => {
-                            connections.push((reader, writer));
-                            info!("Parallel connection {} joined session", i + 1);
+                        Ok((reader, writer, nonces)) => {
+                            // Keys from THIS connection's own nonce exchange.
+                            match connection_keys(
+                                inner_encryption,
+                                inner_key.as_deref(),
+                                nonces.as_ref(),
+                            ) {
+                                Ok(cipher_keys) => {
+                                    connections.push(MuxConnection {
+                                        reader,
+                                        writer,
+                                        cipher_keys,
+                                    });
+                                    info!("Parallel connection {} joined session", i + 1);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "Parallel connection {} key derivation failed: {}",
+                                        i + 1,
+                                        e
+                                    );
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!(
@@ -116,6 +187,8 @@ impl MirageClient {
         let conn_string = self.config.server.to_connection_string();
         let config_clone = self.config.clone();
         let active_protocol = protocol.to_string();
+        let factory_inner_encryption = inner_encryption;
+        let factory_inner_key = inner_key;
 
         tokio::spawn(async move {
             while let Some((slot_idx, response_tx)) = conn_request_rx.recv().await {
@@ -166,14 +239,33 @@ impl MirageClient {
                             static_ip_v6,
                         )),
                         Duration::from_secs(conn_config.timeout_s),
+                        factory_inner_encryption,
                     );
                     match secondary_auth
                         .authenticate_secondary(r, w, session_id)
                         .await
                     {
-                        Ok((reader, writer)) => {
-                            info!("Rotation: new connection authenticated successfully");
-                            Some((reader, writer))
+                        Ok((reader, writer, nonces)) => {
+                            // Keys from THIS replacement connection's own
+                            // nonce exchange — never a shared pair.
+                            match connection_keys(
+                                factory_inner_encryption,
+                                factory_inner_key.as_deref(),
+                                nonces.as_ref(),
+                            ) {
+                                Ok(cipher_keys) => {
+                                    info!("Rotation: new connection authenticated successfully");
+                                    Some(MuxConnection {
+                                        reader,
+                                        writer,
+                                        cipher_keys,
+                                    })
+                                }
+                                Err(e) => {
+                                    warn!("Rotation key derivation failed: {}", e);
+                                    None
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!("Rotation authentication failed: {}", e);
@@ -188,25 +280,13 @@ impl MirageClient {
             }
         });
 
-        let cipher_keys = if self.config.obfuscation.inner_encryption {
-            self.config.camouflage.inner_key.as_ref().map(|key_str| {
-                let pair = crate::transport::crypto::derive_key_pair(key_str);
-                tracing::info!(
-                    "Application-layer encryption enabled (ChaCha20-Poly1305) for MUX connections"
-                );
-                pair
-            })
-        } else {
-            None
-        };
-
         let mux = MuxController::new(
             connections,
             mode,
             rotation_config,
             conn_request_tx,
-            cipher_keys,
-        );
+            inner_encryption,
+        )?;
 
         ClientRelayer::start_mux(interface, mux, self.config.obfuscation.clone())
     }
@@ -289,6 +369,18 @@ impl MirageClient {
             let ssl_config = match connector.configure() {
                 Ok(mut cfg) => {
                     cfg.set_verify_hostname(false);
+
+                    // Camouflage: load the HMAC authentication token into the
+                    // ClientHello legacy_session_id (after configure(), before
+                    // connect()). Mirage mode without a configured secret is a
+                    // hard error for rotation streams.
+                    if let Err(e) =
+                        crate::protocol::camouflage::apply_session_auth(&mut cfg, config, &sni)
+                    {
+                        warn!("Rotation camouflage session auth failed: {}", e);
+                        return None;
+                    }
+
                     cfg
                 }
                 Err(e) => {
@@ -387,5 +479,137 @@ impl MirageClient {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::packet::Packet;
+    use crate::{MirageError, Result};
+
+    /// No-op TUN mock. Never actually used: the fail-closed early return in
+    /// `setup_mux_relay` fires before any interface or network activity.
+    struct MockInterfaceIO;
+
+    impl crate::network::interface::InterfaceIO for MockInterfaceIO {
+        fn create_interface(
+            _interface_address: ipnet::IpNet,
+            _interface_address_v6: Option<ipnet::IpNet>,
+            _mtu: u16,
+            _tunnel_gateway: Option<std::net::IpAddr>,
+            _interface_name: Option<&str>,
+            _routes: Option<&[ipnet::IpNet]>,
+            _dns_servers: Option<&[std::net::IpAddr]>,
+        ) -> Result<Self>
+        where
+            Self: Sized,
+        {
+            Ok(Self)
+        }
+
+        fn configure_routes(
+            &self,
+            _routes: &[ipnet::IpNet],
+            _gateway_v4: Option<std::net::IpAddr>,
+            _gateway_v6: Option<std::net::IpAddr>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn configure_dns(&self, _dns_servers: &[std::net::IpAddr]) -> Result<()> {
+            Ok(())
+        }
+
+        fn cleanup_routes(&self, _routes: &[ipnet::IpNet]) -> Result<()> {
+            Ok(())
+        }
+
+        fn cleanup_dns(&self, _dns_servers: &[std::net::IpAddr]) -> Result<()> {
+            Ok(())
+        }
+
+        fn down(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn mtu(&self) -> u16 {
+            1400
+        }
+
+        fn name(&self) -> Option<String> {
+            None
+        }
+
+        async fn read_packet(&self) -> Result<Packet> {
+            Err(MirageError::system("mock interface has no packets"))
+        }
+
+        async fn write_packet(&self, _packet: Packet) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Minimal MUX client configuration (parallel connections enabled).
+    fn mux_client_config() -> ClientConfig {
+        let mut config: ClientConfig = serde_json::from_str(
+            r#"{
+                "server": {"host": "127.0.0.1", "port": 9},
+                "authentication": {"username": "u", "password": "p"},
+                "log": {},
+                "static_client_ip": null,
+                "static_client_ip_v6": null
+            }"#,
+        )
+        .expect("minimal client config must parse");
+        config.transport.parallel_connections = 2;
+        config
+    }
+
+    /// B2 regression: `inner_encryption = true` with `inner_key = None` must
+    /// refuse to start the MUX relay (fail closed) — never silently continue
+    /// as a plaintext tunnel. The check fires before any connection attempt,
+    /// so no server is needed.
+    #[tokio::test]
+    async fn mux_setup_fails_closed_when_inner_encryption_has_no_key() {
+        let mut config = mux_client_config();
+        config.obfuscation.inner_encryption = true;
+        config.camouflage.inner_key = None;
+
+        let mut client = MirageClient::new(config);
+        let interface = crate::network::interface::Interface::<MockInterfaceIO>::create(
+            "10.0.0.2/32".parse().unwrap(),
+            None,
+            1400,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("mock interface creation must succeed");
+
+        // Primary stream halves over an in-memory duplex (never used: the
+        // fail-closed check fires before any connection attempt).
+        let stream: TransportStream = Box::new(tokio::io::duplex(64).0);
+        let (reader, writer) = tokio::io::split(stream);
+
+        let resolved: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap()];
+        let remote: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+        let result = client
+            .setup_mux_relay(
+                interface, reader, writer, [0u8; 8], None, &resolved, remote, "tcp",
+            )
+            .await;
+
+        let err = match result {
+            Ok(_) => panic!("MUX setup must fail closed without an inner key"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("inner_key is not set"),
+            "error must name the missing key: {err}"
+        );
     }
 }

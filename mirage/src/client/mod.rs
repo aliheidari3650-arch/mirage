@@ -161,6 +161,9 @@ impl MirageClient {
         let primary_reader = session.reader;
         let primary_writer = session.writer;
         let session_id = session.session_id;
+        // Per-connection nonce pair negotiated during the primary auth; every
+        // relay path (single or MUX) derives its keys from its OWN exchange.
+        let primary_nonces = session.inner_nonces;
         let target_parallel_connections = self.config.transport.parallel_connections;
         let use_mux = target_parallel_connections > 1;
 
@@ -170,6 +173,7 @@ impl MirageClient {
                 primary_reader,
                 primary_writer,
                 session_id,
+                primary_nonces,
                 &resolved_addrs,
                 remote_addr,
                 &protocol,
@@ -182,6 +186,7 @@ impl MirageClient {
                 primary_writer,
                 self.config.obfuscation.clone(),
                 self.config.camouflage.inner_key.clone(),
+                primary_nonces,
             )?
         };
 
@@ -369,6 +374,9 @@ impl MirageClient {
         let auth_client = AuthClient::new(
             authenticator,
             Duration::from_secs(self.config.connection.timeout_s),
+            // Exchange a fresh per-connection nonce when inner encryption is
+            // enabled; the relay derives this connection's keys from it.
+            self.config.obfuscation.inner_encryption,
         );
 
         let session = auth_client.authenticate(read_half, write_half).await?;

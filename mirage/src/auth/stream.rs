@@ -26,6 +26,12 @@ pub enum AuthMessage {
         payload: Value,
         #[serde(default)]
         session_id: Option<[u8; 8]>,
+        /// Fresh client-side per-connection nonce for inner encryption
+        /// (hex-encoded 16 bytes). Only present when inner encryption is
+        /// enabled; absent in the JSON of older peers so the format stays
+        /// backward compatible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_nonce: Option<String>,
     },
     /// Successful authentication response with network configuration
     Authenticated {
@@ -35,6 +41,12 @@ pub enum AuthMessage {
         server_address_v6: Option<IpNet>,
         /// Session ID for connection pooling (identifies this client across multiple connections)
         session_id: [u8; 8],
+        /// Fresh server-side per-connection nonce for inner encryption
+        /// (hex-encoded 16 bytes). Only present when inner encryption is
+        /// enabled; absent in the JSON of older peers so the format stays
+        /// backward compatible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_nonce: Option<String>,
     },
     /// Authentication failure response
     Failed,
@@ -177,4 +189,129 @@ where
 {
     let (reader, writer) = tokio::io::split(stream);
     AuthStream::new(reader, writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A nonce field is only serialized when present: the JSON of a client
+    /// with inner encryption disabled must be byte-identical to the old
+    /// (pre-nonce) wire format.
+    #[test]
+    fn authenticate_without_nonce_has_no_nonce_field() {
+        let message = AuthMessage::Authenticate {
+            payload: serde_json::json!({"username": "alice"}),
+            session_id: None,
+            inner_nonce: None,
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(!json.contains("inner_nonce"), "json: {json}");
+        // Old-format JSON (no nonce field) must deserialize with None.
+        let parsed: AuthMessage = serde_json::from_str(&json).unwrap();
+        match parsed {
+            AuthMessage::Authenticate {
+                inner_nonce,
+                session_id,
+                ..
+            } => {
+                assert!(inner_nonce.is_none());
+                assert!(session_id.is_none());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authenticate_with_nonce_roundtrips() {
+        let nonce_hex = "00".repeat(16);
+        let message = AuthMessage::Authenticate {
+            payload: serde_json::json!({"username": "alice"}),
+            session_id: Some([1, 2, 3, 4, 5, 6, 7, 8]),
+            inner_nonce: Some(nonce_hex.clone()),
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains("inner_nonce"));
+
+        let parsed: AuthMessage = serde_json::from_str(&json).unwrap();
+        match parsed {
+            AuthMessage::Authenticate {
+                inner_nonce,
+                session_id,
+                ..
+            } => {
+                assert_eq!(inner_nonce.as_deref(), Some(nonce_hex.as_str()));
+                assert_eq!(session_id, Some([1, 2, 3, 4, 5, 6, 7, 8]));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// An `Authenticated` reply from an old server (no nonce field) must
+    /// deserialize cleanly with `inner_nonce == None` so the client-side
+    /// fail-closed check — not the parser — rejects it.
+    #[test]
+    fn authenticated_legacy_json_deserializes_with_none_nonce() {
+        let legacy_json = r#"{"Authenticated":{"client_address":"10.0.0.2/32","client_address_v6":null,"server_address":"10.0.0.1/32","server_address_v6":null,"session_id":[1,2,3,4,5,6,7,8]}}"#;
+        let parsed: AuthMessage = serde_json::from_str(legacy_json)
+            .expect("legacy Authenticated JSON must stay parseable");
+        match parsed {
+            AuthMessage::Authenticated {
+                session_id,
+                inner_nonce,
+                ..
+            } => {
+                assert_eq!(session_id, [1, 2, 3, 4, 5, 6, 7, 8]);
+                assert!(inner_nonce.is_none());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        // New-format reply with a nonce roundtrips.
+        let message = AuthMessage::Authenticated {
+            client_address: "10.0.0.2/32".parse().unwrap(),
+            client_address_v6: None,
+            server_address: "10.0.0.1/32".parse().unwrap(),
+            server_address_v6: None,
+            session_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            inner_nonce: Some("ab".repeat(16)),
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains("inner_nonce"));
+        let parsed: AuthMessage = serde_json::from_str(&json).unwrap();
+        match parsed {
+            AuthMessage::Authenticated { inner_nonce, .. } => {
+                assert_eq!(inner_nonce.as_deref(), Some("ab".repeat(16).as_str()));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// End-to-end check over an in-memory duplex stream: the AuthStream
+    /// length-prefixed transport carries the new messages unchanged.
+    #[tokio::test]
+    async fn auth_stream_carries_nonce_messages() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+
+        let mut client_stream = AuthStream::new(client_read, client_write);
+        let mut server_stream = AuthStream::new(server_read, server_write);
+
+        client_stream
+            .send_message(AuthMessage::Authenticate {
+                payload: serde_json::json!({"username": "alice"}),
+                session_id: None,
+                inner_nonce: Some("cd".repeat(16)),
+            })
+            .await
+            .unwrap();
+
+        match server_stream.recv_message().await.unwrap() {
+            AuthMessage::Authenticate { inner_nonce, .. } => {
+                assert_eq!(inner_nonce.as_deref(), Some("cd".repeat(16).as_str()));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
 }

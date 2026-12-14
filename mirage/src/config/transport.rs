@@ -66,3 +66,27 @@ impl Default for TransportConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figment::providers::{Format, Toml};
+    use figment::Figment;
+
+    #[test]
+    fn insecure_defaults_to_false() {
+        assert!(!TransportConfig::default().insecure);
+    }
+
+    #[test]
+    fn insecure_defaults_to_false_when_omitted_in_toml() {
+        let config: TransportConfig = Figment::new()
+            .merge(Toml::string("protocols = [\"tcp\"]"))
+            .extract()
+            .expect("minimal transport config should extract");
+        assert!(
+            !config.insecure,
+            "insecure must default to false when omitted from TOML"
+        );
+    }
+}

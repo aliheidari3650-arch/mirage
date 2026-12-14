@@ -98,6 +98,9 @@ impl MirageServer {
             self.config.tunnel_network,
             self.config.tunnel_network_v6,
             Duration::from_secs(self.config.connection.timeout_s),
+            // Exchange a fresh per-connection nonce when inner encryption is
+            // enabled; every relay derives its connection's keys from it.
+            self.config.obfuscation.inner_encryption,
         ));
 
         let (sender, receiver) = channel(PACKET_CHANNEL_SIZE);
@@ -156,6 +159,11 @@ impl MirageServer {
 
         info!("Starting TLS server on: {}", bind_addr);
 
+        // Dispatch traffic (Camouflage / Standard / Proxy).
+        // Built ONCE before the accept loop so the camouflage replay cache
+        // is shared across all connections.
+        let dispatcher = Arc::new(TlsDispatcher::new(&self.config));
+
         let mut connection_tasks = FuturesUnordered::new();
 
         loop {
@@ -178,12 +186,10 @@ impl MirageServer {
                         self.config.connection.tcp_nodelay,
                     );
 
-                    // Dispatch traffic (Camouflage / Standard / Proxy)
-                    let dispatcher = TlsDispatcher::new(&self.config);
-
                     // Dispatch logic needs to be robust against probing
                     // We dispatch in a separate spawn to not block the acceptor loop
                     // while waiting for peek bytes.
+                    let dispatcher = dispatcher.clone();
                     let auth_server = auth_server.clone();
                     let ingress_queue = ingress_queue.clone();
                     let connection_queues = self.connection_queues.clone();

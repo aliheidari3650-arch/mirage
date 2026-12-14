@@ -5,6 +5,7 @@
 
 use crate::config::ObfuscationConfig;
 use crate::network::packet::Packet;
+use crate::transport::crypto::ConnectionNonces;
 use crate::transport::framed::{FramedReader, FramedWriter};
 use crate::utils::tasks::abort_all;
 use crate::{MirageError, Result};
@@ -25,6 +26,10 @@ const MAX_BATCH_COUNT: usize = 16;
 const MAX_BATCH_BYTES: usize = 16384;
 
 /// Runs the packet relay for an authenticated client.
+///
+/// `inner_nonces` carries the per-connection nonce pair negotiated during
+/// THIS connection's authentication; it is required (fail closed) when
+/// `obfuscation.inner_encryption` is enabled.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_connection_relay<R, W>(
     reader: R,
@@ -36,6 +41,7 @@ pub async fn run_connection_relay<R, W>(
     ingress_queue: Sender<Packet>,
     obfuscation: ObfuscationConfig,
     inner_key: Option<String>,
+    inner_nonces: Option<ConnectionNonces>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -53,18 +59,22 @@ where
     let mut framed_writer = FramedWriter::new(writer);
     framed_writer.set_tls_record_padding(obfuscation.tls_record_padding);
 
-    // Application-layer encryption setup
+    // Application-layer encryption setup with per-connection keys derived
+    // from THIS connection's negotiated nonce pair. Fail closed: if
+    // encryption is requested but the key or the negotiated nonces are
+    // missing, refuse to run in plaintext.
     if obfuscation.inner_encryption {
-        if let Some(key_str) = &inner_key {
-            let (c2s_key, s2c_key) = crate::transport::crypto::derive_key_pair(key_str);
-            // Server reader decrypts with c2s_key, writer encrypts with s2c_key
-            framed_reader.set_cipher(crate::transport::crypto::FrameCipher::new(&c2s_key));
-            framed_writer.set_cipher(crate::transport::crypto::FrameCipher::new(&s2c_key));
-            debug!(
-                "Application-layer encryption enabled for user '{}'",
-                username
-            );
-        }
+        let (c2s_key, s2c_key) = crate::transport::crypto::require_connection_keys(
+            inner_key.as_deref(),
+            inner_nonces.as_ref(),
+        )?;
+        // Server reader decrypts with c2s_key, writer encrypts with s2c_key
+        framed_reader.set_cipher(crate::transport::crypto::FrameCipher::new(&c2s_key));
+        framed_writer.set_cipher(crate::transport::crypto::FrameCipher::new(&s2c_key));
+        debug!(
+            "Application-layer encryption enabled for user '{}' (per-connection keys)",
+            username
+        );
     }
 
     // Shared flag for bidirectional padding symmetry
