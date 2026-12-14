@@ -1,1 +1,11 @@
+.git
+.gitignore
+.github
 target/
+examples/users
+**/.DS_Store
+.DS_Store
+.env
+.env.*
+*.key
+*.pem

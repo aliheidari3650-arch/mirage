@@ -43,13 +43,17 @@ async fn test_end_to_end_communication(client_config: ClientConfig, server_confi
     let ip_server = Ipv4Addr::new(10, 0, 0, 1);
     let ip_client = Ipv4Addr::new(10, 0, 0, 2);
 
-    tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
+    let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // [修复] 添加 std::future::Pending<()>
-    client
-        .start::<ClientInterface, std::future::Pending<()>>(None, None)
-        .await
-        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let client_task = tokio::spawn(async move {
+        client
+            .start::<ClientInterface, std::future::Pending<()>>(None, Some(ready_tx))
+            .await
+            .unwrap();
+    });
+    ready_rx.await.unwrap();
 
     // Test client -> server
     let test_packet = dummy_packet(ip_client, ip_server);
@@ -78,4 +82,7 @@ async fn test_end_to_end_communication(client_config: ClientConfig, server_confi
     let recv_packet = TEST_QUEUE_CLIENT_SEND.1.lock().await.recv().await.unwrap();
 
     assert_eq!(test_packet, recv_packet);
+
+    client_task.abort();
+    server_task.abort();
 }

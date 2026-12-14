@@ -63,6 +63,12 @@ pub trait InterfaceIO: Send + Sync + 'static {
     /// Writes a packet to the interface.
     fn write_packet(&self, packet: Packet) -> impl Future<Output = Result<()>> + Send;
 
+    /// Returns true if this interface overrides synchronous `write_packet_data`.
+    #[inline]
+    fn supports_zero_copy_write(&self) -> bool {
+        false
+    }
+
     /// Zero-copy synchronous write: passes raw packet bytes to the interface
     /// without allocating a Packet. Used by the FFI inbound path with
     /// `FramedReader::recv_and_write()` to avoid per-packet heap allocations.
@@ -163,6 +169,12 @@ impl<I: InterfaceIO> Interface<I> {
     #[inline]
     pub async fn write_packet(&self, packet: Packet) -> Result<()> {
         self.inner.write_packet(packet).await
+    }
+
+    /// Returns true if the underlying interface supports synchronous zero-copy writes.
+    #[inline]
+    pub fn supports_zero_copy_write(&self) -> bool {
+        self.inner.supports_zero_copy_write()
     }
 
     /// Zero-copy write: passes raw bytes directly to the interface without

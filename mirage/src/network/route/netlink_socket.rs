@@ -417,12 +417,10 @@ fn parse_route_response(data: &[u8]) -> Result<RouteTarget> {
             RTA_GATEWAY => {
                 gateway = parse_ip_from_bytes(family, payload);
             }
-            RTA_OIF => {
-                if payload.len() >= 4 {
-                    oif_index = Some(u32::from_ne_bytes([
-                        payload[0], payload[1], payload[2], payload[3],
-                    ]));
-                }
+            RTA_OIF if payload.len() >= 4 => {
+                oif_index = Some(u32::from_ne_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
             }
             _ => {}
         }

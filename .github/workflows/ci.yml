@@ -2,9 +2,12 @@ name: CI/CD
 
 on:
   push:
-    branches: [ "dev" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "dev" ]
+    branches: [ "main", "dev" ]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,12 +18,12 @@ jobs:
     name: Quality Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -30,9 +33,11 @@ jobs:
       - name: Check Lints
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run Tests
-        # Using check --tests first to ensure compilation, then running actual tests could follow
+      - name: Check Compilation
         run: cargo check --tests --all
+
+      - name: Run Tests
+        run: cargo test --all
 
   # Job 2: Build Release Artifacts (Only on Push & if Check passes)
   build:
@@ -65,7 +70,7 @@ jobs:
             cmd: cargo
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -85,10 +90,10 @@ jobs:
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -116,7 +121,7 @@ jobs:
           copy examples\server.toml dist\server-example.toml
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/

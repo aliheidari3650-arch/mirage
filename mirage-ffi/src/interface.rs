@@ -269,6 +269,11 @@ impl InterfaceIO for AppleInterfaceIO {
         Ok(())
     }
 
+    #[inline]
+    fn supports_zero_copy_write(&self) -> bool {
+        true
+    }
+
     /// Zero-copy write: passes borrowed bytes directly to the FFI callback.
     /// No Packet/Bytes allocation — the data lives in FramedReader's reused buffer.
     #[inline]

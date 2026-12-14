@@ -12,3 +12,6 @@ mtu = 1420
 
 [log]
 level = "info"
+
+[camouflage]
+mode = "none"

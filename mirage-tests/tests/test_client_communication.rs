@@ -55,17 +55,26 @@ async fn test_client_communication(client_config: ClientConfig, mut server_confi
     let ip_client_a = Ipv4Addr::new(10, 0, 0, 2);
     let ip_client_b = Ipv4Addr::new(10, 0, 0, 3);
 
-    tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
+    let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // [修复] 添加 std::future::Pending<()> 作为泛型 F
-    client_a
-        .start::<ClientAInterface, std::future::Pending<()>>(None, None)
-        .await
-        .unwrap();
-    client_b
-        .start::<ClientBInterface, std::future::Pending<()>>(None, None)
-        .await
-        .unwrap();
+    let (ready_a_tx, ready_a_rx) = tokio::sync::oneshot::channel();
+    let client_a_task = tokio::spawn(async move {
+        client_a
+            .start::<ClientAInterface, std::future::Pending<()>>(None, Some(ready_a_tx))
+            .await
+            .unwrap();
+    });
+    ready_a_rx.await.unwrap();
+
+    let (ready_b_tx, ready_b_rx) = tokio::sync::oneshot::channel();
+    let client_b_task = tokio::spawn(async move {
+        client_b
+            .start::<ClientBInterface, std::future::Pending<()>>(None, Some(ready_b_tx))
+            .await
+            .unwrap();
+    });
+    ready_b_rx.await.unwrap();
 
     // Test client A -> client B
     let test_packet = dummy_packet(ip_client_a, ip_client_b);
@@ -86,4 +95,8 @@ async fn test_client_communication(client_config: ClientConfig, mut server_confi
         .unwrap();
 
     assert_eq!(recv_packet, test_packet);
+
+    client_a_task.abort();
+    client_b_task.abort();
+    server_task.abort();
 }

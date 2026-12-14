@@ -12,10 +12,10 @@ port = 443
 
 # ========== 认证 ==========
 [authentication]
-# 认证使用的用户名
-username = "test"
-# 认证使用的密码
-password = "test"
+# 认证使用的用户名（请通过 mirage users --add 在服务端创建真实用户）
+username = "CHANGE_ME_USERNAME"
+# 认证使用的密码（请通过 mirage users --add 在服务端创建真实用户）
+password = "CHANGE_ME_PASSWORD"
 # 信任的证书文件路径列表（服务器证书或自签名 CA）
 # trusted_certificate_paths = ["examples/cert/server_cert.pem"]
 # 信任的 PEM 格式证书字符串列表（可选）

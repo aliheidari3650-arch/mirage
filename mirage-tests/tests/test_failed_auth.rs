@@ -41,13 +41,14 @@ async fn test_failed_auth(mut client_config: ClientConfig, server_config: Server
     let mut client = MirageClient::new(client_config);
     let server = MirageServer::new(server_config).unwrap();
 
-    tokio::spawn(async move { server.run::<ServerInterface>().await });
+    let server_task = tokio::spawn(async move { server.run::<ServerInterface>().await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    // [修复] 添加 std::future::Pending<()>
     assert!(client
         .start::<ClientInterface, std::future::Pending<()>>(None, None)
         .await
         .is_err());
 
-    assert!(logs_contain("Failed to authenticate client"));
+    assert!(logs_contain("Authentication failed"));
+    server_task.abort();
 }

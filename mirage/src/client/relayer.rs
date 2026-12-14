@@ -223,19 +223,32 @@ impl ClientRelayer {
     {
         debug!("Started inbound traffic task (TLS tunnel -> interface)");
 
-        loop {
-            // Zero-allocation path: reads into FramedReader's reused buffer,
-            // then passes &[u8] directly to the interface's FFI callback.
-            // Avoids BytesMut::split() + Bytes::from() + Packet allocation per packet.
-            reader
-                .recv_and_write(|data| {
-                    let _ = interface.write_packet_data(data);
-                })
-                .await?;
+        if interface.supports_zero_copy_write() {
+            loop {
+                // Zero-allocation path: reads into FramedReader's reused buffer,
+                // then passes &[u8] directly to the interface's FFI callback.
+                // Avoids BytesMut::split() + Bytes::from() + Packet allocation per packet.
+                reader
+                    .recv_and_write(|data| {
+                        let _ = interface.write_packet_data(data);
+                    })
+                    .await?;
 
-            // Signal to the outbound jitter sender that we're receiving data
-            // (for bidirectional padding symmetry)
-            receive_activity.store(true, Ordering::Relaxed);
+                // Signal to the outbound jitter sender that we're receiving data
+                // (for bidirectional padding symmetry)
+                receive_activity.store(true, Ordering::Relaxed);
+            }
+        } else {
+            loop {
+                let packet = reader.recv_packet().await?;
+                interface
+                    .write_packet(bytes::Bytes::from(packet).into())
+                    .await?;
+
+                // Signal to the outbound jitter sender that we're receiving data
+                // (for bidirectional padding symmetry)
+                receive_activity.store(true, Ordering::Relaxed);
+            }
         }
     }
 

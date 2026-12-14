@@ -1,1 +1,8 @@
-test:$argon2id$v=19$m=19456,t=2,p=1$S9rMLOcz/dnYN4cnyc/TJg$ES0p+DErLfcWoUJ2tvZlxZSSIGYNUEe0ZpKBDz7MOj0
+# Mirage users file (template).
+# Each entry has the form: <username>:<argon2id-password-hash>
+# No credentials are hardcoded in this file.
+#
+# To create or add a user, run: mirage users --add <path>
+# For example: mirage users --add examples/users
+#
+# <username>:<argon2id-password-hash>
