@@ -8,6 +8,7 @@ mod connection;
 mod dispatcher;
 mod handler;
 mod hooks;
+mod proxy_pool;
 mod quic;
 mod session;
 
@@ -39,6 +40,7 @@ use tracing::{debug, info, warn};
 use self::address_pool::AddressPool;
 use self::dispatcher::{proxy_connection, DispatchResult, TlsDispatcher};
 use self::hooks::LifecycleHooks;
+use self::proxy_pool::ProxyPool;
 use self::session::SessionContext;
 
 type ConnectionQueues = Arc<DashMap<IpAddr, Sender<Bytes>>>;
@@ -164,6 +166,16 @@ impl MirageServer {
         // is shared across all connections.
         let dispatcher = Arc::new(TlsDispatcher::new(&self.config));
 
+        // Shared proxy pool (DNS cache + warm connections to the
+        // camouflage target), created ONCE for all probe connections.
+        // In mirage mode the first probe never waits for DNS: the target
+        // is resolved here, before the accept loop starts.
+        let proxy_pool = if self.config.camouflage.is_mirage() {
+            Some(ProxyPool::new(&self.config.camouflage.target_sni).await)
+        } else {
+            None
+        };
+
         let mut connection_tasks = FuturesUnordered::new();
 
         loop {
@@ -198,6 +210,7 @@ impl MirageServer {
                     let acceptor = acceptor.clone();
                     let obfuscation = self.config.obfuscation.clone();
                     let inner_key = self.config.camouflage.inner_key.clone();
+                    let proxy_pool = proxy_pool.clone();
 
                     connection_tasks.push(tokio::spawn(async move {
                         match dispatcher.dispatch(tcp_stream).await {
@@ -224,10 +237,24 @@ impl MirageServer {
                                 ).await
                             }
                             Ok(DispatchResult::Proxy(stream, target)) => {
-                                // Proxy to real target
+                                // Proxy to real target via the shared pool
+                                // (no DNS, no unbounded connect on the
+                                // probe path).
                                 debug!("Proxying connection from {} to {}", remote_addr, target);
-                                if let Err(e) = proxy_connection(stream, &target).await {
-                                    warn!("Proxy error: {}", e);
+                                match proxy_pool.as_ref() {
+                                    Some(pool) => {
+                                        if let Err(e) = proxy_connection(stream, pool).await {
+                                            warn!("Proxy error: {}", e);
+                                        }
+                                    }
+                                    None => {
+                                        // Unreachable: Proxy is only
+                                        // produced in mirage mode, where the
+                                        // pool exists. Close to be safe.
+                                        debug!(
+                                            "Proxy result without a proxy pool; closing connection"
+                                        );
+                                    }
                                 }
                                 Ok(())
                             }

@@ -10,6 +10,8 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+use super::proxy_pool::{self, ProxyPool};
+
 /// Cap on the number of bytes buffered while waiting for a ClientHello.
 /// Beyond this the connection is routed as non-VPN traffic.
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
@@ -299,46 +301,41 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
     }
 }
 
-/// Proxies a TCP connection to a remote target.
-/// This acts as a transparent TCP pipe.
-pub async fn proxy_connection(source: Box<dyn AsyncIo>, target_host: &str) -> Result<()> {
-    // Resolve target
-    let target_addr = format!("{}:443", target_host);
-    info!("Proxying connection to {}", target_addr);
+/// Proxies a TCP connection to the camouflage target via the shared
+/// [`ProxyPool`].
+///
+/// A global concurrent-proxy slot ([`MAX_CONCURRENT_PROXY`]) is acquired
+/// up front (non-blocking) and held for the whole relay; when the cap is
+/// reached the probe is closed immediately — fail closed, never queued, so
+/// an unauthenticated flood cannot park permits. The pool supplies either a
+/// pre-warmed upstream connection or a direct connect against already
+/// cached addresses — the probe path never performs a DNS lookup. With an
+/// empty cache (target never resolved) the probe connection is simply
+/// closed: forwarding nothing is the safest camouflage answer and avoids a
+/// DNS leak and a timing oracle.
+pub async fn proxy_connection(source: Box<dyn AsyncIo>, pool: &ProxyPool) -> Result<()> {
+    let Some(_proxy_slot) = pool.try_acquire_proxy_slot() else {
+        debug!(
+            "Concurrent proxy cap of {} reached; closing probe connection immediately",
+            proxy_pool::MAX_CONCURRENT_PROXY
+        );
+        return Ok(());
+    };
 
-    let mut target = TcpStream::connect(&target_addr).await.map_err(|e| {
-        MirageError::connection_failed(format!(
-            "Failed to connect to proxy target {}: {}",
-            target_addr, e
-        ))
-    })?;
+    debug!("Proxying probe to target '{}'", pool.target_host());
 
-    // Enable TCP_NODELAY on both sides for responsiveness
-    // Note: source is boxed trait object, we can't easily set nodelay unless we downcast
-    // or assume it was already set. For `TcpStream` it was set.
-    // For `PrefixedStream`, we should set it on inner `TcpStream` *before* boxing.
-    // We'll skip setting it on source here for now.
-    let _ = target.set_nodelay(true);
-
-    // Bidirectional copy
-    let (mut source_read, mut source_write) = tokio::io::split(source);
-    let (mut target_read, mut target_write) = target.split();
-
-    // Use tokio::io::copy for efficient piping
-    let client_to_server = tokio::io::copy(&mut source_read, &mut target_write);
-    let server_to_client = tokio::io::copy(&mut target_read, &mut source_write);
-
-    // Run both directions
-    match tokio::try_join!(client_to_server, server_to_client) {
-        Ok(_) => {
-            debug!("Proxy connection closed normally");
-            Ok(())
+    let target = match pool.acquire().await {
+        Some(target) => target,
+        None => {
+            debug!(
+                "No cached upstream address for '{}'; closing probe connection",
+                pool.target_host()
+            );
+            return Ok(());
         }
-        Err(e) => {
-            warn!("Proxy connection ended with error: {}", e);
-            Ok(())
-        }
-    }
+    };
+
+    proxy_pool::relay(source, target, pool.limits()).await
 }
 
 #[cfg(test)]
