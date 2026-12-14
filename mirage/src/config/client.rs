@@ -105,6 +105,8 @@ impl ClientConfig {
             .transport
             .protocols
             .contains(&super::TransportProtocol::Tcp);
+        self.obfuscation.validate()?;
+
         self.camouflage
             .validate(self.obfuscation.inner_encryption, uses_tcp)?;
 

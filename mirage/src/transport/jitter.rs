@@ -2,6 +2,7 @@ use crate::config::ObfuscationConfig;
 use crate::network::packet::Packet;
 use crate::transport::framed::FramedWriter;
 use rand::Rng;
+use serde::Deserialize;
 use std::collections::VecDeque;
 use std::marker::Unpin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,42 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::Instant;
 use tracing::{error, warn};
+
+/// Distribution used when sampling a padding frame length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaddingDistribution {
+    /// Every length in the range is equally likely.
+    Uniform,
+    /// Lengths toward the minimum are more likely (triangular distribution).
+    #[default]
+    Triangular,
+}
+
+/// Samples a padding frame length in `[min, max]` using the requested distribution.
+///
+/// `Uniform` draws uniformly across the range. `Triangular` takes the minimum of
+/// two uniform draws, which biases lengths toward `min` while remaining within
+/// `[min, max]`.
+pub(crate) fn sample_padding_len<R: Rng>(
+    rng: &mut R,
+    min: usize,
+    max: usize,
+    dist: PaddingDistribution,
+) -> usize {
+    if min >= max {
+        return min;
+    }
+
+    match dist {
+        PaddingDistribution::Uniform => rng.gen_range(min..=max),
+        PaddingDistribution::Triangular => {
+            let a = rng.gen_range(min..=max);
+            let b = rng.gen_range(min..=max);
+            a.min(b)
+        }
+    }
+}
 
 /// Spawns a background task that handles packet sending with jitter.
 /// Does NOT block the input channel.
@@ -164,23 +201,30 @@ where
                              // Generate random 0-99 to determine packet size type
                              let profile = rand::thread_rng().gen_range(0..100);
 
-                             let raw_len = if profile < 60 {
+                             let (tier_min, tier_max) = if profile < 60 {
                                  // 60% probability: simulate "control frames/ACK" (40-100 bytes)
                                  // Like TLS Alerts, HTTP/2 WindowUpdates
-                                 rand::thread_rng().gen_range(40..=100)
+                                 (40, 100)
                              } else if profile < 90 {
                                  // 30% probability: simulate "headers/metadata" (250-600 bytes)
                                  // Like HTTP Headers, TLS Handshake fragments
-                                 rand::thread_rng().gen_range(250..=600)
+                                 (250, 600)
                              } else {
                                  // 10% probability: simulate "data chunks" (800-1200 bytes)
                                  // Like image loading data blocks
-                                 rand::thread_rng().gen_range(800..=1200)
+                                 (800, 1200)
                              };
 
                              // Still respect config max value to prevent MTU overflow,
                              // but allow smaller than config.padding_min (small packets look more like real ACKs)
-                             let final_len = raw_len.min(config.padding_max).max(1);
+                             let max_len = tier_max.min(config.padding_max).max(1);
+                             let min_len = tier_min.min(max_len).max(1);
+                             let final_len = sample_padding_len(
+                                 &mut rand::thread_rng(),
+                                 min_len,
+                                 max_len,
+                                 config.padding_distribution,
+                             );
 
                              if let Err(e) = writer.send_padding(final_len).await {
                                  warn!("Failed to send padding: {}", e);
@@ -193,7 +237,12 @@ where
                 // Triggers when there's no data exchange for a long time, simulating long connection keep-alive
                 _ = heartbeat_future => {
                     // Send a small 40-80 byte packet, disguised as TCP ACK or Keep-Alive
-                    let pad_len = rand::thread_rng().gen_range(40..80);
+                    let pad_len = sample_padding_len(
+                        &mut rand::thread_rng(),
+                        40,
+                        80,
+                        config.padding_distribution,
+                    );
 
                     if let Err(e) = writer.send_padding(pad_len).await {
                         warn!("Failed to send heartbeat padding: {}", e);
@@ -223,26 +272,33 @@ where
                         let boost = reverse_active && queue.is_empty();
 
                         let profile = rand::thread_rng().gen_range(0..100);
-                        let raw_len = if boost {
+                        let (tier_min, tier_max) = if boost {
                             // Asymmetric transfer detected: send larger padding to balance
                             if profile < 40 {
-                                rand::thread_rng().gen_range(100..=300)
+                                (100, 300)
                             } else if profile < 80 {
-                                rand::thread_rng().gen_range(300..=800)
+                                (300, 800)
                             } else {
-                                rand::thread_rng().gen_range(800..=1200)
+                                (800, 1200)
                             }
                         } else {
                             // Normal independent padding
                             if profile < 70 {
                                 // 70%: small control-like frames (40-100 bytes)
-                                rand::thread_rng().gen_range(40..=100)
+                                (40, 100)
                             } else {
                                 // 30%: medium header-like frames (200-500 bytes)
-                                rand::thread_rng().gen_range(200..=500)
+                                (200, 500)
                             }
                         };
-                        let final_len = raw_len.min(config.padding_max).max(1);
+                        let max_len = tier_max.min(config.padding_max).max(1);
+                        let min_len = tier_min.min(max_len).max(1);
+                        let final_len = sample_padding_len(
+                            &mut rand::thread_rng(),
+                            min_len,
+                            max_len,
+                            config.padding_distribution,
+                        );
                         let _ = writer.send_padding(final_len).await;
                     }
 
@@ -264,4 +320,55 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    #[test]
+    fn sample_padding_len_stays_in_range() {
+        for dist in [
+            PaddingDistribution::Uniform,
+            PaddingDistribution::Triangular,
+        ] {
+            let mut rng = StdRng::seed_from_u64(0x5eed_1234);
+            for _ in 0..10_000 {
+                let len = sample_padding_len(&mut rng, 40, 1200, dist);
+                assert!((40..=1200).contains(&len), "len {} out of range", len);
+            }
+            for _ in 0..10_000 {
+                let len = sample_padding_len(&mut rng, 77, 77, dist);
+                assert_eq!(len, 77);
+            }
+        }
+    }
+
+    #[test]
+    fn triangular_mean_below_uniform_mean() {
+        let mut uniform_rng = StdRng::seed_from_u64(42);
+        let mut triangular_rng = StdRng::seed_from_u64(42);
+        let mut uniform_sum = 0usize;
+        let mut triangular_sum = 0usize;
+        for _ in 0..10_000 {
+            uniform_sum +=
+                sample_padding_len(&mut uniform_rng, 40, 1200, PaddingDistribution::Uniform);
+            triangular_sum += sample_padding_len(
+                &mut triangular_rng,
+                40,
+                1200,
+                PaddingDistribution::Triangular,
+            );
+        }
+        let uniform_mean = uniform_sum as f64 / 10_000.0;
+        let triangular_mean = triangular_sum as f64 / 10_000.0;
+        assert!(
+            triangular_mean < uniform_mean,
+            "triangular mean {} should be below uniform mean {}",
+            triangular_mean,
+            uniform_mean
+        );
+    }
 }

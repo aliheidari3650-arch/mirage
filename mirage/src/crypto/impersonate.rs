@@ -60,3 +60,16 @@ pub fn apply_chrome_fingerprint(builder: &mut SslConnectorBuilder) -> Result<()>
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boring::ssl::{SslConnector, SslMethod};
+
+    #[test]
+    fn apply_chrome_fingerprint_succeeds_on_tls_connector() {
+        let mut builder = SslConnector::builder(SslMethod::tls())
+            .expect("failed to create TLS connector builder");
+        apply_chrome_fingerprint(&mut builder).expect("Chrome fingerprint should apply cleanly");
+    }
+}
