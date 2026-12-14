@@ -176,23 +176,43 @@ mod tests {
     }
 
     fn camo(mode: &str, secret: Option<&str>, inner_key: Option<&str>) -> CamouflageConfig {
+        camo_pins(mode, secret, inner_key, &[])
+    }
+
+    fn camo_pins(
+        mode: &str,
+        secret: Option<&str>,
+        inner_key: Option<&str>,
+        pins: &[&str],
+    ) -> CamouflageConfig {
         let mut c = CamouflageConfig::default();
         c.mode = mode.to_string();
         c.secret = secret.map(str::to_string);
         c.inner_key = inner_key.map(str::to_string);
+        c.server_pins = pins.iter().map(|p| p.to_string()).collect();
         c
     }
 
     const GOOD: &str = "0123456789abcdef0123456789abcdef";
+    /// A well-formed pin (of `mirage-tests/tests/static/server_cert.pem`).
+    const GOOD_PIN: &str = "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=";
+    /// A second well-formed pin (key-rotation entry; matches nothing here).
+    const OTHER_PIN: &str = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
     #[test]
     fn camouflage_validate_requires_secret_for_tcp_mirage() {
-        assert!(camo("mirage", None, None).validate(false, true).is_err());
+        assert!(camo("mirage", None, None)
+            .validate(false, true, false)
+            .is_err());
         // UDP-only clients do not use the TCP camouflage path.
-        assert!(camo("mirage", None, None).validate(false, false).is_ok());
-        assert!(camo("none", None, None).validate(false, true).is_ok());
+        assert!(camo("mirage", None, None)
+            .validate(false, false, false)
+            .is_ok());
+        assert!(camo("none", None, None)
+            .validate(false, true, false)
+            .is_ok());
         assert!(camo("mirage", Some(GOOD), None)
-            .validate(false, true)
+            .validate(false, true, false)
             .is_ok());
     }
 
@@ -200,26 +220,115 @@ mod tests {
     fn camouflage_validate_rejects_short_secrets_without_echoing() {
         let short = "hunter2-short-secret";
         let err = camo("mirage", Some(short), None)
-            .validate(false, true)
+            .validate(false, true, false)
             .unwrap_err()
             .to_string();
         assert!(!err.contains(short));
         let err = camo("none", None, Some(short))
-            .validate(false, true)
+            .validate(false, true, false)
             .unwrap_err()
             .to_string();
         assert!(!err.contains(short));
         // 31 bytes is too short, 32 is fine.
         assert!(camo("none", None, Some(&GOOD[..31]))
-            .validate(true, true)
+            .validate(true, true, false)
             .is_err());
-        assert!(camo("none", None, Some(GOOD)).validate(true, true).is_ok());
+        assert!(camo("none", None, Some(GOOD))
+            .validate(true, true, false)
+            .is_ok());
     }
 
     #[test]
     fn camouflage_validate_inner_encryption_requires_key() {
-        assert!(camo("none", None, None).validate(true, true).is_err());
-        assert!(camo("none", None, None).validate(false, true).is_ok());
+        assert!(camo("none", None, None)
+            .validate(true, true, false)
+            .is_err());
+        assert!(camo("none", None, None)
+            .validate(false, true, false)
+            .is_ok());
+    }
+
+    #[test]
+    fn camouflage_validate_requires_pins_for_secure_tcp_mirage() {
+        // mirage + TLS transport + insecure=false: at least one pin is
+        // required, and the error explains how to get one.
+        let err = camo_pins("mirage", Some(GOOD), None, &[])
+            .validate(false, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("camouflage.server_pins"), "{err}");
+        assert!(err.contains("mirage pin --cert"), "{err}");
+
+        // insecure=true (the client passes pins_required=false): today's
+        // no-verification behaviour is kept and no pin is needed.
+        assert!(camo_pins("mirage", Some(GOOD), None, &[])
+            .validate(false, true, false)
+            .is_ok());
+        // A configured pin satisfies the requirement; several are fine.
+        assert!(camo_pins("mirage", Some(GOOD), None, &[GOOD_PIN])
+            .validate(false, true, true)
+            .is_ok());
+        assert!(
+            camo_pins("mirage", Some(GOOD), None, &[GOOD_PIN, OTHER_PIN])
+                .validate(false, true, true)
+                .is_ok()
+        );
+        // UDP-only clients never use the TLS camouflage path.
+        assert!(camo_pins("mirage", Some(GOOD), None, &[])
+            .validate(false, false, true)
+            .is_ok());
+        // mode = "none" ignores pins: none required.
+        assert!(camo_pins("none", None, None, &[])
+            .validate(false, true, true)
+            .is_ok());
+    }
+
+    #[test]
+    fn camouflage_validate_rejects_malformed_pins_without_echoing() {
+        let sentinel = "pin-field-holds-a-secret-by-mistake";
+        for bad in [
+            "",
+            "no-prefix",
+            "sha256/",
+            "sha256/too-short",
+            // Missing the trailing '='.
+            "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA",
+            // One character too long.
+            "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA==",
+            sentinel,
+        ] {
+            // Format is validated wherever pins are configured, even when no
+            // pin is required (insecure / server side).
+            let err = camo_pins("mirage", Some(GOOD), None, &[bad])
+                .validate(false, true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("camouflage.server_pins"), "{err}");
+            // "" is trivially contained in any string, and the fixed error
+            // template itself mentions the "sha256/" prefix, so those two
+            // entries are excluded from the echo check.
+            if !bad.is_empty() && bad != "sha256/" {
+                assert!(!err.contains(bad), "error must not echo the entry: {err}");
+            }
+        }
+        // The security property that matters: a secret-looking value pasted
+        // into the pins field is never echoed back.
+        let err = camo_pins("mirage", Some(GOOD), None, &[sentinel])
+            .validate(false, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(sentinel),
+            "error must not echo the entry: {err}"
+        );
+        // Also rejected in mode = "none".
+        assert!(camo_pins("none", None, None, &[sentinel])
+            .validate(false, true, true)
+            .is_err());
+        // A well-formed pin passes in every mode.
+        assert!(camo_pins("none", None, None, &[GOOD_PIN])
+            .validate(false, true, true)
+            .is_ok());
     }
 
     #[test]
@@ -330,6 +439,16 @@ mod tests {
         top_level_extra: &str,
         section_extra: &str,
     ) -> (tempfile::TempDir, ServerConfig) {
+        server_config_for_validation_camo(top_level_extra, section_extra, "")
+    }
+
+    /// Like [`server_config_for_validation`] with extra lines appended to the
+    /// `[camouflage]` section (used for `server_pins` tests).
+    fn server_config_for_validation_camo(
+        top_level_extra: &str,
+        section_extra: &str,
+        camo_extra: &str,
+    ) -> (tempfile::TempDir, ServerConfig) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert = dir.path().join("cert.pem");
         let key = dir.path().join("key.pem");
@@ -354,6 +473,7 @@ mod tests {
             mode = "mirage"
             target_sni = "www.google.com"
             secret = "{GOOD}"
+            {camo_extra}
 
             [log]
             level = "info"
@@ -403,10 +523,28 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
-    fn mirage_client_with_protocol(protocol: &str, secret: Option<&str>) -> ClientConfig {
+    /// Builds a client config over TOML with knobs for the camouflage pin
+    /// tests (mode, secret, pins, transport.insecure).
+    fn mirage_client(
+        protocol: &str,
+        mode: &str,
+        secret: Option<&str>,
+        pins: &[&str],
+        insecure: bool,
+    ) -> ClientConfig {
         let secret_line = secret
             .map(|value| format!("secret = \"{value}\""))
             .unwrap_or_default();
+        let pins_line = if pins.is_empty() {
+            String::new()
+        } else {
+            let entries = pins
+                .iter()
+                .map(|p| format!("\"{p}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("server_pins = [{entries}]")
+        };
         let toml = format!(
             r#"
             [server]
@@ -418,11 +556,13 @@ mod tests {
 
             [transport]
             protocols = ["{protocol}"]
+            insecure = {insecure}
 
             [camouflage]
-            mode = "mirage"
+            mode = "{mode}"
             target_sni = "www.google.com"
             {secret_line}
+            {pins_line}
 
             [log]
             level = "info"
@@ -434,8 +574,13 @@ mod tests {
             .expect("client config should parse")
     }
 
+    fn mirage_client_with_protocol(protocol: &str, secret: Option<&str>) -> ClientConfig {
+        mirage_client(protocol, "mirage", secret, &[GOOD_PIN], false)
+    }
+
     #[test]
     fn client_validate_requires_secret_for_websocket_only_mirage() {
+        // No secret: the error names camouflage.secret (checked before pins).
         let config = mirage_client_with_protocol("websocket", None);
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("camouflage.secret"), "{err}");
@@ -449,5 +594,76 @@ mod tests {
         assert!(mirage_client_with_protocol("grpc", Some(GOOD))
             .validate()
             .is_ok());
+    }
+
+    #[test]
+    fn client_validate_requires_pins_for_secure_mirage_tls_transports() {
+        // mirage + tcp + insecure=false without pins: fail closed, with
+        // instructions for generating the pin.
+        let err = mirage_client("tcp", "mirage", Some(GOOD), &[], false)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("camouflage.server_pins"), "{err}");
+        assert!(err.contains("mirage pin --cert"), "{err}");
+
+        // The websocket and grpc transports are gated too.
+        assert!(mirage_client("websocket", "mirage", Some(GOOD), &[], false)
+            .validate()
+            .is_err());
+        assert!(mirage_client("grpc", "mirage", Some(GOOD), &[], false)
+            .validate()
+            .is_err());
+
+        // A pin satisfies the requirement; two (key rotation) are fine.
+        assert!(
+            mirage_client("tcp", "mirage", Some(GOOD), &[GOOD_PIN], false)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            mirage_client("tcp", "mirage", Some(GOOD), &[OTHER_PIN, GOOD_PIN], false)
+                .validate()
+                .is_ok()
+        );
+
+        // insecure=true keeps today's no-verification behaviour: no pin
+        // required.
+        assert!(mirage_client("tcp", "mirage", Some(GOOD), &[], true)
+            .validate()
+            .is_ok());
+
+        // UDP-only clients never use the TLS camouflage path.
+        assert!(mirage_client("udp", "mirage", Some(GOOD), &[], false)
+            .validate()
+            .is_ok());
+
+        // mode = "none" ignores pins: none required.
+        assert!(mirage_client("tcp", "none", None, &[], false)
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn server_validate_never_requires_pins_but_checks_their_format() {
+        // Pins are a client-side concept: a server without any is valid.
+        let (_dir, config) = server_config_for_validation("", "");
+        assert!(config.validate().is_ok());
+
+        // A well-formed pin is accepted (and still not required).
+        let (_dir, config) =
+            server_config_for_validation_camo("", "", &format!("server_pins = [\"{GOOD_PIN}\"]"));
+        assert!(config.validate().is_ok());
+
+        // A malformed pin fails fast even on the server, without echoing it.
+        let sentinel = "server-side-mistaken-pin-value";
+        let (_dir, config) =
+            server_config_for_validation_camo("", "", &format!("server_pins = [\"{sentinel}\"]"));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("camouflage.server_pins"), "{err}");
+        assert!(
+            !err.contains(sentinel),
+            "error must not echo the entry: {err}"
+        );
     }
 }

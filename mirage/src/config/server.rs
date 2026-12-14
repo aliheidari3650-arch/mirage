@@ -137,8 +137,10 @@ impl ServerConfig {
 
         self.obfuscation.validate()?;
 
+        // Pins are a client-side concept: the server never requires one (it
+        // only checks the *format* of pins if any are configured).
         self.camouflage
-            .validate(self.obfuscation.inner_encryption, true)?;
+            .validate(self.obfuscation.inner_encryption, true, false)?;
 
         if !self.cdn_server_names.is_empty() && !(self.websocket.enabled || self.grpc.enabled) {
             return Err(MirageError::config_error(

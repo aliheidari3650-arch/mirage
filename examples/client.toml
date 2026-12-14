@@ -67,6 +67,13 @@ target_sni = "www.microsoft.com"
 # Shared camouflage secret (>= 32 bytes, must match the server).
 # Required for mode = "mirage" with the tcp transport. Generate: openssl rand -hex 32
 # secret = "<output of: openssl rand -hex 32>"
+# 服务器证书公钥指纹 (HPKP 格式: "sha256/<base64>")
+# mode = "mirage" 且使用 tcp/websocket/grpc 传输、insecure = false 时必须配置
+# 至少一个 pin，否则无法防御中间人攻击。在服务器上运行
+# `mirage pin --cert <证书文件>` 获取，例如:
+# server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+# 服务器更换密钥时可同时保留新旧两个 pin (密钥轮换):
+# server_pins = ["sha256/new-pin-base64==", "sha256/old-pin-base64=="]
 # JLS 伪装密码 (启用 QUIC/UDP 传输时填写，客户端和服务端必须一致)
 # jls_password = "your-jls-password"
 # JLS 初始化向量 (启用 QUIC/UDP 传输时填写，客户端和服务端必须一致)

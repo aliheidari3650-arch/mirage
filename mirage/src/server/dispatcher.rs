@@ -399,6 +399,7 @@ mod tests {
             jls_password: None,
             jls_iv: None,
             inner_key: None,
+            server_pins: Vec::new(),
         }
     }
 
@@ -784,6 +785,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         config.server.port = addr.port();
+
+        // Stage 3D: the client now verifies the server certificate against
+        // camouflage.server_pins, so pin the test certificate the server
+        // below presents (mirage-tests/tests/static/server_cert.pem).
+        config.camouflage.server_pins =
+            vec!["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=".to_string()];
 
         // Server side: read the raw ClientHello, authenticate the token,
         // then finish the TLS handshake over the buffered stream.

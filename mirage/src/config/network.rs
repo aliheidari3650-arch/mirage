@@ -92,6 +92,21 @@ pub struct CamouflageConfig {
     /// independently of the outer TLS layer. (must match on client and server)
     #[serde(default)]
     pub inner_key: Option<String>,
+    /// Public-key pins of the real Mirage server's certificate
+    /// (`"sha256/<base64>"`, HPKP style: base64 of the SHA-256 of the leaf
+    /// certificate's DER SubjectPublicKeyInfo). Required on the *client* for
+    /// mirage mode over the tcp/websocket/grpc transport when
+    /// `transport.insecure = false` — with the SNI claiming the impersonated
+    /// site, chain/hostname verification cannot pass, so the server's public
+    /// key is pinned instead. Several pins may be configured to cover key
+    /// rotation. Ignored on the server (generate one with
+    /// `mirage pin --cert <server_cert.pem>`).
+    ///
+    /// Pin strings are public key material, not secrets: they are safe to
+    /// print and are shown unredacted in `Debug`.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub server_pins: Vec<String>,
 }
 
 impl fmt::Debug for CamouflageConfig {
@@ -107,6 +122,8 @@ impl fmt::Debug for CamouflageConfig {
             )
             .field("jls_iv", &self.jls_iv.as_ref().map(|_| "<redacted>"))
             .field("inner_key", &self.inner_key.as_ref().map(|_| "<redacted>"))
+            // server_pins are public key hashes, not secrets.
+            .field("server_pins", &self.server_pins)
             .finish()
     }
 }
@@ -121,6 +138,7 @@ impl Default for CamouflageConfig {
             jls_password: None,
             jls_iv: None,
             inner_key: None,
+            server_pins: Vec::new(),
         }
     }
 }
@@ -129,15 +147,26 @@ impl Default for CamouflageConfig {
 pub const MIN_SECRET_LEN: usize = 32;
 
 impl CamouflageConfig {
-    /// Validates secrets. Error messages never include secret values.
+    /// Validates secrets and pins. Error messages never include secret
+    /// values.
     ///
     /// * `inner_encryption`: whether `[obfuscation] inner_encryption` is enabled.
     /// * `uses_tcp_camouflage`: whether the TCP/TLS camouflage path can be used
-    ///   (client: `tcp` is in `transport.protocols`; server: always).
+    ///   (client: `tcp`/`websocket`/`grpc` in `transport.protocols`; server: always).
+    /// * `pins_required`: whether at least one `server_pins` entry is
+    ///   required. The client passes `!transport.insecure` (mirage over TLS
+    ///   transports without it would accept any man-in-the-middle); the
+    ///   server passes `false` (pins are a client-side concept).
+    ///
+    /// Pin *format* is validated whenever any pin is configured, on both
+    /// sides, so a typo fails fast. Rejected entries are never echoed: a
+    /// misconfigured entry could be any text, including a secret pasted in by
+    /// mistake.
     pub fn validate(
         &self,
         inner_encryption: bool,
         uses_tcp_camouflage: bool,
+        pins_required: bool,
     ) -> crate::error::Result<()> {
         use crate::error::MirageError;
 
@@ -168,6 +197,28 @@ impl CamouflageConfig {
                 "camouflage.secret is required when camouflage mode is \"mirage\" and the \
                  tcp transport is used (generate one with `openssl rand -hex 32`; it must \
                  match on client and server)",
+            ));
+        }
+
+        // Pin format is checked whenever pins are configured (mode and role do
+        // not matter: a typo should fail fast everywhere). The error never
+        // echoes the entry itself.
+        for pin in &self.server_pins {
+            crate::protocol::camouflage::pin::parse_pin(pin)?;
+        }
+
+        // With the SNI claiming the impersonated site, chain/hostname
+        // verification cannot pass, so a mirage client using a TLS transport
+        // must pin the server's public key — otherwise an active
+        // man-in-the-middle could impersonate the server and capture the
+        // credentials sent in the auth message. Fail closed.
+        if self.is_mirage() && uses_tcp_camouflage && pins_required && self.server_pins.is_empty() {
+            return Err(MirageError::config_error(
+                "camouflage.server_pins is required when camouflage mode is \"mirage\", \
+                 the tcp/websocket/grpc transport is used and transport.insecure is false: \
+                 without a pin an active man-in-the-middle could impersonate the server \
+                 (on the server run `mirage pin --cert <certificate_file>` and copy the \
+                 printed pin into the client config)",
             ));
         }
 
@@ -220,6 +271,7 @@ mod tests {
             jls_password: Some(secrets[1].to_string()),
             jls_iv: Some(secrets[2].to_string()),
             inner_key: Some(secrets[3].to_string()),
+            server_pins: vec!["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=".to_string()],
         };
 
         let debug = format!("{:?}", cfg);
@@ -236,6 +288,14 @@ mod tests {
             );
         }
 
+        // Pins are public key material and are NOT redacted.
+        assert!(
+            debug.contains(
+                r#"server_pins: ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]"#
+            ),
+            "Debug output must show server_pins (public data) unredacted"
+        );
+
         let debug_none = format!("{:?}", CamouflageConfig::default());
         for field in ["secret", "jls_password", "jls_iv", "inner_key"] {
             assert!(
@@ -243,5 +303,9 @@ mod tests {
                 "Debug output must show unset {field} as None"
             );
         }
+        assert!(
+            debug_none.contains("server_pins: []"),
+            "Debug output must show unset server_pins as empty"
+        );
     }
 }

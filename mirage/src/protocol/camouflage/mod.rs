@@ -10,20 +10,33 @@
 //! in the TLS ClientHello `legacy_session_id` (see [`auth`]), a field ordinary
 //! TLS 1.3 clients already fill with 32 random bytes. No non-standard ALPN
 //! token is sent.
+//!
+//! The server's own certificate is verified by public-key pinning (see
+//! [`pin`]): the SNI claims the impersonated site while the Mirage server
+//! presents its own certificate, so chain/hostname checks cannot pass — the
+//! client pins the real server's public key instead.
 
 pub mod auth;
+pub mod pin;
+
+pub use pin::spki_pin_from_pem;
 
 use crate::config::ClientConfig;
 use crate::constants::TLS_ALPN_PROTOCOLS;
 use crate::error::{MirageError, Result};
 
 use boring::ssl::{ConnectConfiguration, SslConnectorBuilder, SslSession, SslVerifyMode};
-use tracing::debug;
+use boring::x509::X509StoreContextRef;
+use tracing::{debug, warn};
 
 /// Configures an SSL connector builder for Mirage camouflage.
 ///
 /// This applies:
-/// - Certificate verification disabled (camouflage uses its own certificate management)
+/// - Server certificate verification by public-key pinning
+///   (`camouflage.server_pins`): chain and hostname errors are ignored and the
+///   handshake succeeds iff the leaf's public key matches one of the pins
+///   (see [`pin`]). With `transport.insecure = true` no verification happens
+///   at all, which is loudly warned about.
 /// - Chrome TLS fingerprint for camouflage
 /// - Target SNI configuration
 /// - Standard TLS ALPN protocols only (h2, http/1.1)
@@ -37,10 +50,38 @@ pub fn configure(
     connector_builder: &mut SslConnectorBuilder,
     config: &ClientConfig,
 ) -> Result<String> {
-    // Camouflage mode: server uses its own certificate, not the real target's
-    // So we must disable certificate verification for camouflage connections
-    connector_builder.set_verify(SslVerifyMode::NONE);
-    debug!("Camouflage mode: Certificate verification disabled (expected)");
+    // Camouflage mode: the server presents its own certificate while the SNI
+    // claims the impersonated site, so chain/hostname verification cannot
+    // apply. Instead of accepting anything, pin the server's public key: a
+    // man-in-the-middle without the pinned key then cannot terminate TLS and
+    // capture the credentials sent in the auth message. `transport.insecure`
+    // keeps the old, unverified behaviour.
+    if config.transport.insecure {
+        warn!(
+            "Camouflage mode: TLS certificate verification is DISABLED \
+             (transport.insecure = true); the connection is vulnerable to \
+             active man-in-the-middle attacks"
+        );
+        connector_builder.set_verify(SslVerifyMode::NONE);
+    } else {
+        let pins = pin::parse_pins(&config.camouflage.server_pins)?;
+        if pins.is_empty() {
+            // Fail closed. `ClientConfig::validate` enforces this at load
+            // time; reaching here means validation was skipped.
+            return Err(MirageError::config_error(
+                "camouflage.server_pins is required for mirage camouflage \
+                 connections when transport.insecure is false: without a pin \
+                 an active man-in-the-middle could impersonate the server \
+                 (generate one with `mirage pin --cert <server_cert.pem>`)",
+            ));
+        }
+        let pin_count = pins.len();
+        set_pin_verification(connector_builder, pins);
+        debug!(
+            "Camouflage mode: server certificate pinned (SPKI SHA-256, {} pin(s))",
+            pin_count
+        );
+    }
 
     let sni = &config.camouflage.target_sni;
     debug!("Using SNI (camouflage): {}", sni);
@@ -63,6 +104,39 @@ pub fn configure(
         .map_err(|e| MirageError::system(format!("Failed to set ALPN: {e}")))?;
 
     Ok(sni.clone())
+}
+
+/// Installs the pinning verify callback on the connector.
+///
+/// BoringSSL calls the classic verify callback during default chain
+/// verification; with `SslVerifyMode::PEER` the callback's return value
+/// decides the handshake (it runs even though the chain does not validate,
+/// receiving `preverify_ok = false`). The callback:
+///
+/// - ignores chain and hostname errors (the SNI is the impersonated site, so
+///   they can never pass; the pin is the real check);
+/// - accepts intermediate certificates (`error_depth != 0`) — the pin is on
+///   the leaf;
+/// - at depth 0 accepts the leaf iff its SPKI SHA-256 matches one of the
+///   configured pins (constant-time compare), and rejects otherwise.
+fn set_pin_verification(
+    connector_builder: &mut SslConnectorBuilder,
+    pins: Vec<[u8; pin::PIN_LEN]>,
+) {
+    let verify = move |_preverify_ok: bool, ctx: &mut X509StoreContextRef| -> bool {
+        if ctx.error_depth() != 0 {
+            // Intermediate certificate: the pin is on the leaf.
+            return true;
+        }
+        match ctx.current_cert() {
+            Some(cert) => match pin::spki_digest(cert) {
+                Ok(digest) => pin::matches_any_pin(&digest, &pins),
+                Err(_) => false,
+            },
+            None => false,
+        }
+    };
+    connector_builder.set_verify_callback(SslVerifyMode::PEER, verify);
 }
 
 /// Applies camouflage session authentication to a configured TLS connection.

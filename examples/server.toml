@@ -86,6 +86,10 @@ target_sni = "www.microsoft.com"
 # Shared camouflage secret (>= 32 bytes, must match every client).
 # Required for mode = "mirage". Generate: openssl rand -hex 32
 # secret = "<output of: openssl rand -hex 32>"
+# 客户端通过服务器证书公钥指纹 (pin) 校验本服务器:
+# 运行 `mirage pin --cert <certificate_file>` (即上面 certificate_file 指向的
+# 证书)，把输出的 "sha256/..." 发给每个客户端，填入其 camouflage.server_pins。
+# 服务端本身无需配置 pin (client side only)。
 # JLS 伪装密码 (启用 QUIC/UDP 传输时填写)
 # jls_password = "your-jls-password"
 # JLS 初始化向量

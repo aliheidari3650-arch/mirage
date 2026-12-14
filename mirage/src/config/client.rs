@@ -148,8 +148,13 @@ impl ClientConfig {
         });
         self.obfuscation.validate()?;
 
-        self.camouflage
-            .validate(self.obfuscation.inner_encryption, uses_tcp_camouflage)?;
+        // A mirage client over TLS transports must pin the server's public
+        // key unless verification is explicitly disabled (insecure).
+        self.camouflage.validate(
+            self.obfuscation.inner_encryption,
+            uses_tcp_camouflage,
+            !self.transport.insecure,
+        )?;
 
         // Outer MTU must accommodate inner MTU + protocol overhead
         if self.connection.outer_mtu < self.connection.mtu.saturating_add(80) {

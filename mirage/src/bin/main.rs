@@ -39,6 +39,12 @@ enum Cli {
         #[arg(requires = "mode", default_value = "users")]
         users_file_path: PathBuf,
     },
+    /// Print the public-key pin of a certificate (for camouflage.server_pins)
+    Pin {
+        /// Path to the server certificate (PEM), e.g. server_cert.pem
+        #[arg(long)]
+        cert: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -54,6 +60,7 @@ async fn main() {
             delete,
             users_file_path,
         } => run_users(add, delete, users_file_path),
+        Cli::Pin { cert } => run_pin(cert),
     };
 
     if let Err(e) = result {
@@ -187,6 +194,23 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
     };
 
     save_users_file(&users_file_path, users)?;
+    Ok(())
+}
+
+// ─── Pin ─────────────────────────────────────────────────────────────────────
+
+/// Prints the HPKP-style SPKI SHA-256 pin of a PEM certificate.
+///
+/// Server operators run this on their `server_cert.pem` and copy the printed
+/// pin into every client's `camouflage.server_pins`.
+fn run_pin(cert_path: PathBuf) -> Result<()> {
+    let pem = std::fs::read(&cert_path)?;
+    let pin = mirage::protocol::camouflage::spki_pin_from_pem(&pem)?;
+    info!(
+        "Pin for {} (copy into the client's camouflage.server_pins):",
+        cert_path.display()
+    );
+    println!("{pin}");
     Ok(())
 }
 
