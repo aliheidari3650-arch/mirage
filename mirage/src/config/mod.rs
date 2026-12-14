@@ -172,4 +172,51 @@ mod tests {
         assert_eq!(config.static_client_ip, None);
         assert_eq!(config.static_client_ip_v6, None);
     }
+
+    fn camo(mode: &str, secret: Option<&str>, inner_key: Option<&str>) -> CamouflageConfig {
+        let mut c = CamouflageConfig::default();
+        c.mode = mode.to_string();
+        c.secret = secret.map(str::to_string);
+        c.inner_key = inner_key.map(str::to_string);
+        c
+    }
+
+    const GOOD: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn camouflage_validate_requires_secret_for_tcp_mirage() {
+        assert!(camo("mirage", None, None).validate(false, true).is_err());
+        // UDP-only clients do not use the TCP camouflage path.
+        assert!(camo("mirage", None, None).validate(false, false).is_ok());
+        assert!(camo("none", None, None).validate(false, true).is_ok());
+        assert!(camo("mirage", Some(GOOD), None)
+            .validate(false, true)
+            .is_ok());
+    }
+
+    #[test]
+    fn camouflage_validate_rejects_short_secrets_without_echoing() {
+        let short = "hunter2-short-secret";
+        let err = camo("mirage", Some(short), None)
+            .validate(false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(short));
+        let err = camo("none", None, Some(short))
+            .validate(false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(short));
+        // 31 bytes is too short, 32 is fine.
+        assert!(camo("none", None, Some(&GOOD[..31]))
+            .validate(true, true)
+            .is_err());
+        assert!(camo("none", None, Some(GOOD)).validate(true, true).is_ok());
+    }
+
+    #[test]
+    fn camouflage_validate_inner_encryption_requires_key() {
+        assert!(camo("none", None, None).validate(true, true).is_err());
+        assert!(camo("none", None, None).validate(false, true).is_ok());
+    }
 }

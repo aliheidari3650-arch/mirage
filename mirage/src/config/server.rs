@@ -120,6 +120,9 @@ impl ServerConfig {
             ));
         }
 
+        self.camouflage
+            .validate(self.obfuscation.inner_encryption, true)?;
+
         Ok(())
     }
 }

@@ -101,6 +101,13 @@ impl ClientConfig {
             ));
         }
 
+        let uses_tcp = self
+            .transport
+            .protocols
+            .contains(&super::TransportProtocol::Tcp);
+        self.camouflage
+            .validate(self.obfuscation.inner_encryption, uses_tcp)?;
+
         // Outer MTU must accommodate inner MTU + protocol overhead
         if self.connection.outer_mtu < self.connection.mtu.saturating_add(80) {
             tracing::warn!(

@@ -78,17 +78,16 @@ jitter_max_ms = 0
 mode = "mirage"
 # 伪装的目标域名 (SNI)
 target_sni = "www.microsoft.com"
-# 客户端认证 ShortId 列表 (十六进制)
-short_ids = [
-    "abcd1234deadbeef",
-    "0011223344556677"
-]
+# 伪装认证共享密钥 (必须与 Client 一致，至少 32 字节)
+# Shared camouflage secret (>= 32 bytes, must match every client).
+# Required for mode = "mirage". Generate: openssl rand -hex 32
+# secret = "<output of: openssl rand -hex 32>"
 # JLS 伪装密码 (启用 QUIC/UDP 传输时填写)
 # jls_password = "your-jls-password"
 # JLS 初始化向量
 # jls_iv = "your-jls-iv"
 # 应用层加密密钥 (与 inner_encryption 配合使用)
-# inner_key = "your-inner-encryption-key"
+# inner_key = "<at least 32 bytes, e.g. output of: openssl rand -hex 32>"
 
 # ========== 日志 ==========
 [log]

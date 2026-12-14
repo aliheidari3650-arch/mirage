@@ -66,10 +66,17 @@ pub struct CamouflageConfig {
     #[zeroize(skip)]
     #[serde(default = "default_camouflage_sni")]
     pub target_sni: String,
-    /// Short IDs for client identification (hex strings)
+    /// Deprecated: short IDs were sent as a non-standard ALPN token, which is
+    /// passively fingerprintable. They are ignored; use `secret` instead.
     #[zeroize(skip)]
     #[serde(default)]
     pub short_ids: Vec<String>,
+    /// Shared camouflage secret (>= 32 bytes, identical on client and server).
+    /// The client proves knowledge of it with an HMAC-SHA256 tag carried in the
+    /// TLS ClientHello `legacy_session_id`; the server accepts the connection only
+    /// when the tag verifies, otherwise it proxies the probe to `target_sni`.
+    #[serde(default)]
+    pub secret: Option<String>,
     /// JLS password for QUIC camouflage (must match on client and server)
     #[serde(default)]
     pub jls_password: Option<String>,
@@ -89,6 +96,7 @@ impl Default for CamouflageConfig {
             mode: default_camouflage_mode(),
             target_sni: default_camouflage_sni(),
             short_ids: Vec::new(),
+            secret: None,
             jls_password: None,
             jls_iv: None,
             inner_key: None,
@@ -96,7 +104,61 @@ impl Default for CamouflageConfig {
     }
 }
 
+/// Minimum length in bytes for `camouflage.secret` and `camouflage.inner_key`.
+pub const MIN_SECRET_LEN: usize = 32;
+
 impl CamouflageConfig {
+    /// Validates secrets. Error messages never include secret values.
+    ///
+    /// * `inner_encryption`: whether `[obfuscation] inner_encryption` is enabled.
+    /// * `uses_tcp_camouflage`: whether the TCP/TLS camouflage path can be used
+    ///   (client: `tcp` is in `transport.protocols`; server: always).
+    pub fn validate(
+        &self,
+        inner_encryption: bool,
+        uses_tcp_camouflage: bool,
+    ) -> crate::error::Result<()> {
+        use crate::error::MirageError;
+
+        if let Some(key) = &self.inner_key {
+            if key.len() < MIN_SECRET_LEN {
+                return Err(MirageError::config_error(format!(
+                    "camouflage.inner_key must be at least {MIN_SECRET_LEN} bytes long \
+                     (generate one with `openssl rand -hex 32`)"
+                )));
+            }
+        }
+        if inner_encryption && self.inner_key.is_none() {
+            return Err(MirageError::config_error(
+                "obfuscation.inner_encryption is enabled but camouflage.inner_key is not set",
+            ));
+        }
+
+        if let Some(secret) = &self.secret {
+            if secret.len() < MIN_SECRET_LEN {
+                return Err(MirageError::config_error(format!(
+                    "camouflage.secret must be at least {MIN_SECRET_LEN} bytes long \
+                     (generate one with `openssl rand -hex 32`)"
+                )));
+            }
+        }
+        if self.is_mirage() && uses_tcp_camouflage && self.secret.is_none() {
+            return Err(MirageError::config_error(
+                "camouflage.secret is required when camouflage mode is \"mirage\" and the \
+                 tcp transport is used (generate one with `openssl rand -hex 32`; it must \
+                 match on client and server)",
+            ));
+        }
+
+        if !self.short_ids.is_empty() {
+            tracing::warn!(
+                "camouflage.short_ids is deprecated and ignored; client authentication now uses camouflage.secret"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Returns the parsed camouflage mode
     pub fn camouflage_mode(&self) -> CamouflageMode {
         match self.mode.as_str() {
