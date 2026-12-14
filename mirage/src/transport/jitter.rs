@@ -49,6 +49,125 @@ pub(crate) fn sample_padding_len<R: Rng>(
     }
 }
 
+/// Heartbeat padding tier: sizes that look like a bare TCP ACK / keep-alive.
+const HEARTBEAT_PAD_MIN: usize = 40;
+const HEARTBEAT_PAD_MAX: usize = 80;
+
+/// Whether any padding frame may be emitted at all: obfuscation must be
+/// enabled and `padding_probability` must be strictly positive.
+fn padding_allowed(config: &ObfuscationConfig) -> bool {
+    config.enabled && config.padding_probability > 0.0
+}
+
+/// Clamps a length tier into `[config.padding_min, config.padding_max]`.
+///
+/// If the tier overlaps the configured range, the overlap is used (so small
+/// tiers can no longer go below the validated `padding_min`). If the ranges do
+/// not overlap at all, `[padding_min, padding_max]` is used directly.
+fn clamp_padding_range(
+    tier_min: usize,
+    tier_max: usize,
+    config: &ObfuscationConfig,
+) -> (usize, usize) {
+    let lo = tier_min.max(config.padding_min);
+    let hi = tier_max.min(config.padding_max);
+    if lo <= hi {
+        (lo, hi)
+    } else {
+        (config.padding_min, config.padding_max)
+    }
+}
+
+/// Length of the padding frame that carries an idle heartbeat, or `None` when
+/// padding must be suppressed (obfuscation disabled or `padding_probability`
+/// of exactly 0.0). The caller may still send a bare heartbeat keep-alive;
+/// only the padding is dropped.
+fn heartbeat_padding_len(config: &ObfuscationConfig) -> Option<usize> {
+    if !padding_allowed(config) {
+        return None;
+    }
+    let (min, max) = clamp_padding_range(HEARTBEAT_PAD_MIN, HEARTBEAT_PAD_MAX, config);
+    Some(sample_padding_len(
+        &mut rand::thread_rng(),
+        min,
+        max,
+        config.padding_distribution,
+    ))
+}
+
+/// Length of the padding frame emitted right after a real data packet, or
+/// `None` when padding is not allowed or the per-packet probability roll
+/// fails. Lengths are always clamped into `[padding_min, padding_max]`.
+fn data_padding_len<R: Rng>(rng: &mut R, config: &ObfuscationConfig) -> Option<usize> {
+    if !padding_allowed(config) || !rng.gen_bool(config.padding_probability) {
+        return None;
+    }
+
+    // Generate random 0-99 to determine packet size type
+    let profile = rng.gen_range(0..100u32);
+    let (tier_min, tier_max) = if profile < 60 {
+        // 60% probability: simulate "control frames/ACK" (40-100 bytes)
+        // Like TLS Alerts, HTTP/2 WindowUpdates
+        (40, 100)
+    } else if profile < 90 {
+        // 30% probability: simulate "headers/metadata" (250-600 bytes)
+        // Like HTTP Headers, TLS Handshake fragments
+        (250, 600)
+    } else {
+        // 10% probability: simulate "data chunks" (800-1200 bytes)
+        // Like image loading data blocks
+        (800, 1200)
+    };
+
+    let (min, max) = clamp_padding_range(tier_min, tier_max, config);
+    Some(sample_padding_len(
+        rng,
+        min,
+        max,
+        config.padding_distribution,
+    ))
+}
+
+/// Length of the standalone (decoupled) padding frame, or `None` when padding
+/// is not allowed. `boost` selects the larger tiers used when the reverse
+/// direction is active while this one is idle. Lengths are always clamped
+/// into `[padding_min, padding_max]`.
+fn independent_padding_len<R: Rng>(
+    rng: &mut R,
+    config: &ObfuscationConfig,
+    boost: bool,
+) -> Option<usize> {
+    if !padding_allowed(config) {
+        return None;
+    }
+
+    let profile = rng.gen_range(0..100u32);
+    let (tier_min, tier_max) = if boost {
+        // Asymmetric transfer detected: send larger padding to balance
+        if profile < 40 {
+            (100, 300)
+        } else if profile < 80 {
+            (300, 800)
+        } else {
+            (800, 1200)
+        }
+    } else if profile < 70 {
+        // Normal independent padding: 70% small control-like frames (40-100)
+        (40, 100)
+    } else {
+        // 30% medium header-like frames (200-500 bytes)
+        (200, 500)
+    };
+
+    let (min, max) = clamp_padding_range(tier_min, tier_max, config);
+    Some(sample_padding_len(
+        rng,
+        min,
+        max,
+        config.padding_distribution,
+    ))
+}
+
 /// Spawns a background task that handles packet sending with jitter.
 /// Does NOT block the input channel.
 ///
@@ -197,38 +316,14 @@ where
 
                         // Traffic shaping using weighted distribution instead of uniform random,
                         // simulating real HTTPS traffic characteristics.
-                        if config.enabled && config.padding_probability > 0.0 && rand::thread_rng().gen_bool(config.padding_probability) {
-                             // Generate random 0-99 to determine packet size type
-                             let profile = rand::thread_rng().gen_range(0..100);
-
-                             let (tier_min, tier_max) = if profile < 60 {
-                                 // 60% probability: simulate "control frames/ACK" (40-100 bytes)
-                                 // Like TLS Alerts, HTTP/2 WindowUpdates
-                                 (40, 100)
-                             } else if profile < 90 {
-                                 // 30% probability: simulate "headers/metadata" (250-600 bytes)
-                                 // Like HTTP Headers, TLS Handshake fragments
-                                 (250, 600)
-                             } else {
-                                 // 10% probability: simulate "data chunks" (800-1200 bytes)
-                                 // Like image loading data blocks
-                                 (800, 1200)
-                             };
-
-                             // Still respect config max value to prevent MTU overflow,
-                             // but allow smaller than config.padding_min (small packets look more like real ACKs)
-                             let max_len = tier_max.min(config.padding_max).max(1);
-                             let min_len = tier_min.min(max_len).max(1);
-                             let final_len = sample_padding_len(
-                                 &mut rand::thread_rng(),
-                                 min_len,
-                                 max_len,
-                                 config.padding_distribution,
-                             );
-
-                             if let Err(e) = writer.send_padding(final_len).await {
-                                 warn!("Failed to send padding: {}", e);
-                             }
+                        // Lengths are clamped into [padding_min, padding_max]; no padding at
+                        // all when obfuscation is off or padding_probability is 0.0.
+                        // (Bound separately so the ThreadRng temporary is dropped before await.)
+                        let final_len = data_padding_len(&mut rand::thread_rng(), &config);
+                        if let Some(final_len) = final_len {
+                            if let Err(e) = writer.send_padding(final_len).await {
+                                warn!("Failed to send padding: {}", e);
+                            }
                         }
                     }
                 }
@@ -236,16 +331,25 @@ where
                 // 3. Idle Heartbeat
                 // Triggers when there's no data exchange for a long time, simulating long connection keep-alive
                 _ = heartbeat_future => {
-                    // Send a small 40-80 byte packet, disguised as TCP ACK or Keep-Alive
-                    let pad_len = sample_padding_len(
-                        &mut rand::thread_rng(),
-                        40,
-                        80,
-                        config.padding_distribution,
-                    );
-
-                    if let Err(e) = writer.send_padding(pad_len).await {
-                        warn!("Failed to send heartbeat padding: {}", e);
+                    // The keep-alive itself may always go out, but its padding
+                    // must respect the config: none when obfuscation is
+                    // disabled or padding_probability is 0.0, otherwise a small
+                    // 40-80 byte frame clamped into [padding_min, padding_max],
+                    // disguised as a TCP ACK.
+                    match heartbeat_padding_len(&config) {
+                        Some(pad_len) => {
+                            if let Err(e) = writer.send_padding(pad_len).await {
+                                warn!("Failed to send heartbeat padding: {}", e);
+                            }
+                        }
+                        None => {
+                            // Padding suppressed: send a bare zero-payload
+                            // heartbeat frame instead so the connection still
+                            // looks alive to middleboxes.
+                            if let Err(e) = writer.send_heartbeat().await {
+                                warn!("Failed to send heartbeat keep-alive: {}", e);
+                            }
+                        }
                     }
 
                     // Schedule next heartbeat
@@ -261,7 +365,7 @@ where
                 // but this direction (outbound) is idle, we boost padding frequency and
                 // size to balance the observable traffic profile.
                 _ = independent_padding_future => {
-                    if config.enabled && config.padding_probability > 0.0 {
+                    if padding_allowed(&config) {
                         // Check if reverse direction is active (receiving data)
                         let reverse_active = receive_activity
                             .as_ref()
@@ -271,35 +375,14 @@ where
                         // Boost padding when reverse direction is active but we're idle
                         let boost = reverse_active && queue.is_empty();
 
-                        let profile = rand::thread_rng().gen_range(0..100);
-                        let (tier_min, tier_max) = if boost {
-                            // Asymmetric transfer detected: send larger padding to balance
-                            if profile < 40 {
-                                (100, 300)
-                            } else if profile < 80 {
-                                (300, 800)
-                            } else {
-                                (800, 1200)
-                            }
-                        } else {
-                            // Normal independent padding
-                            if profile < 70 {
-                                // 70%: small control-like frames (40-100 bytes)
-                                (40, 100)
-                            } else {
-                                // 30%: medium header-like frames (200-500 bytes)
-                                (200, 500)
-                            }
-                        };
-                        let max_len = tier_max.min(config.padding_max).max(1);
-                        let min_len = tier_min.min(max_len).max(1);
-                        let final_len = sample_padding_len(
-                            &mut rand::thread_rng(),
-                            min_len,
-                            max_len,
-                            config.padding_distribution,
-                        );
-                        let _ = writer.send_padding(final_len).await;
+                        // Lengths are clamped into [padding_min, padding_max];
+                        // the helper re-checks the padding guards. Bound
+                        // separately so the ThreadRng is dropped before await.
+                        let final_len =
+                            independent_padding_len(&mut rand::thread_rng(), &config, boost);
+                        if let Some(final_len) = final_len {
+                            let _ = writer.send_padding(final_len).await;
+                        }
                     }
 
                     // Schedule next independent padding
@@ -370,5 +453,206 @@ mod tests {
             triangular_mean,
             uniform_mean
         );
+    }
+
+    #[test]
+    fn clamp_padding_range_clamps_into_config_bounds() {
+        let cfg = ObfuscationConfig {
+            padding_min: 100,
+            padding_max: 500,
+            ..Default::default()
+        };
+
+        // Overlapping tiers: intersection of tier and configured range.
+        assert_eq!(clamp_padding_range(80, 200, &cfg), (100, 200));
+        assert_eq!(clamp_padding_range(500, 900, &cfg), (500, 500));
+        assert_eq!(clamp_padding_range(1, 100, &cfg), (100, 100));
+        // Tier fully containing the configured range.
+        assert_eq!(clamp_padding_range(1, 10_000, &cfg), (100, 500));
+        // No overlap: configured range used directly.
+        assert_eq!(clamp_padding_range(40, 80, &cfg), (100, 500));
+        assert_eq!(clamp_padding_range(800, 1200, &cfg), (100, 500));
+    }
+
+    #[test]
+    fn sampled_lengths_always_within_config_range() {
+        let configs = [
+            ObfuscationConfig::default(), // 40..=1200
+            ObfuscationConfig {
+                padding_min: 300,
+                padding_max: 400,
+                ..Default::default()
+            },
+            ObfuscationConfig {
+                padding_min: 1,
+                padding_max: 10_000,
+                ..Default::default()
+            },
+        ];
+        let tiers = [
+            (40usize, 100usize),
+            (40, 80),
+            (100, 300),
+            (250, 600),
+            (200, 500),
+            (800, 1200),
+            (300, 800),
+        ];
+
+        for config in &configs {
+            for dist in [
+                PaddingDistribution::Uniform,
+                PaddingDistribution::Triangular,
+            ] {
+                let mut rng = StdRng::seed_from_u64(0xC0FF_EE42);
+                for &(tier_min, tier_max) in &tiers {
+                    let (min, max) = clamp_padding_range(tier_min, tier_max, config);
+                    for _ in 0..500 {
+                        let len = sample_padding_len(&mut rng, min, max, dist);
+                        assert!(
+                            (config.padding_min..=config.padding_max).contains(&len),
+                            "len {} outside [{}, {}] for tier {}..{}",
+                            len,
+                            config.padding_min,
+                            config.padding_max,
+                            tier_min,
+                            tier_max
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeat_padding_respects_probability_and_bounds() {
+        // padding_probability = 0.0 => no padding emitted at all.
+        let zero = ObfuscationConfig {
+            padding_probability: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            assert!(heartbeat_padding_len(&zero).is_none());
+        }
+
+        // Obfuscation disabled => no padding emitted.
+        let disabled = ObfuscationConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            assert!(heartbeat_padding_len(&disabled).is_none());
+        }
+
+        // Default config: heartbeat tier 40..80 overlaps 40..1200.
+        let default_cfg = ObfuscationConfig::default();
+        for _ in 0..500 {
+            let len = heartbeat_padding_len(&default_cfg).expect("padding");
+            assert!((40..=80).contains(&len), "len {} outside 40..=80", len);
+        }
+
+        // Tier (40..80) does not overlap [200, 300]: configured range used.
+        let narrow = ObfuscationConfig {
+            padding_min: 200,
+            padding_max: 300,
+            ..Default::default()
+        };
+        for _ in 0..500 {
+            let len = heartbeat_padding_len(&narrow).expect("padding");
+            assert!(
+                (200..=300).contains(&len),
+                "len {} outside [{}, {}]",
+                len,
+                200,
+                300
+            );
+        }
+    }
+
+    #[test]
+    fn data_padding_respects_probability_and_bounds() {
+        let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+
+        // padding_probability = 0.0 => no padding emitted.
+        let zero = ObfuscationConfig {
+            padding_probability: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..2000 {
+            assert!(data_padding_len(&mut rng, &zero).is_none());
+        }
+
+        // Obfuscation disabled => no padding emitted even at probability 1.0.
+        let disabled = ObfuscationConfig {
+            enabled: false,
+            padding_probability: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..500 {
+            assert!(data_padding_len(&mut rng, &disabled).is_none());
+        }
+
+        // probability 1.0 => always emitted, always inside the tier bounds.
+        let always = ObfuscationConfig {
+            padding_probability: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..1000 {
+            let len = data_padding_len(&mut rng, &always).expect("padding");
+            assert!((40..=1200).contains(&len), "len {} out of bounds", len);
+        }
+
+        // Narrow configured range: every tier clamps into [500, 700].
+        let narrow = ObfuscationConfig {
+            padding_probability: 1.0,
+            padding_min: 500,
+            padding_max: 700,
+            ..Default::default()
+        };
+        for _ in 0..1000 {
+            let len = data_padding_len(&mut rng, &narrow).expect("padding");
+            assert!(
+                (500..=700).contains(&len),
+                "len {} outside [{}, {}]",
+                len,
+                500,
+                700
+            );
+        }
+    }
+
+    #[test]
+    fn independent_padding_respects_probability_and_bounds() {
+        let mut rng = StdRng::seed_from_u64(0xFEED_F00D);
+
+        let zero = ObfuscationConfig {
+            padding_probability: 0.0,
+            ..Default::default()
+        };
+        for boost in [false, true] {
+            for _ in 0..500 {
+                assert!(independent_padding_len(&mut rng, &zero, boost).is_none());
+            }
+        }
+
+        let always = ObfuscationConfig {
+            padding_probability: 1.0,
+            padding_min: 60,
+            padding_max: 900,
+            ..Default::default()
+        };
+        for boost in [false, true] {
+            for _ in 0..1000 {
+                let len = independent_padding_len(&mut rng, &always, boost).expect("padding");
+                assert!(
+                    (60..=900).contains(&len),
+                    "len {} outside [{}, {}] (boost={})",
+                    len,
+                    60,
+                    900,
+                    boost
+                );
+            }
+        }
     }
 }

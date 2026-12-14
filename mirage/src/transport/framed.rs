@@ -163,16 +163,50 @@ pub struct FramedWriter<W> {
     padding_buffer: Vec<u8>,
     // Accumulation buffer for Write Coalescing
     write_buffer: BytesMut,
-    /// Whether to pad write buffers to TLS record boundaries (16KB)
+    /// Whether to pad each flush buffer up to the next `PAD_TIERS` bucket
+    /// (256/512/1024/1400/4096/16384 bytes) with one PADDING frame
     tls_record_padding: bool,
     /// Optional encryption cipher for DATA payloads
     cipher: Option<FrameCipher>,
 }
 
-/// TLS record payload size (16KB). Real browsers fill entire records during data transfer.
-const TLS_RECORD_SIZE: usize = 16384;
-/// Minimum buffer size before considering TLS record padding (avoids padding tiny writes)
-const TLS_PAD_THRESHOLD: usize = 4096;
+/// Padding tiers for `tls_record_padding`.
+///
+/// A flush buffer is padded up to the smallest tier that fits its length, so
+/// every flush (ACKs, DNS, control, small app writes) lands on one of a small
+/// set of observable sizes instead of leaking its exact length. The top tier
+/// (16 KB) matches real TLS record filling behaviour.
+const PAD_TIERS: [usize; 6] = [256, 512, 1024, 1400, 4096, 16384];
+
+/// Bytes taken by a compact frame header produced by [`encode_compact_header`].
+const COMPACT_HEADER_LEN: usize = 3;
+
+/// Returns the total byte count a flush buffer of `len` bytes should reach once
+/// padded, or `None` when no padding frame must be appended:
+///
+/// * `len` is already exactly at a tier, or above the top tier (buffers larger
+///   than 16 KB are written as-is, matching previous behaviour);
+/// * the gap to the tier is `1..=3` bytes — too small for a padding frame
+///   (3-byte header + at least 1 payload byte) — and no larger tier exists.
+///
+/// The returned target always satisfies `target - len >= 4`, so the padding
+/// frame payload (`gap - 3`) is at least 1 byte and never exceeds
+/// [`MAX_FRAME_SIZE`] (the top gap is `16383`, giving a 16380-byte payload).
+fn pad_target_len(len: usize) -> Option<usize> {
+    let tier = *PAD_TIERS.iter().find(|&&t| t >= len)?;
+    let gap = tier - len;
+
+    if gap == 0 {
+        // Already exactly at a tier: nothing to add.
+        return None;
+    }
+    if gap <= COMPACT_HEADER_LEN {
+        // Too small for a padding frame: jump to the next tier instead.
+        // If there is no larger tier (within 3 bytes of 16 KB), leave as-is.
+        return PAD_TIERS.iter().copied().find(|&t| t > tier);
+    }
+    Some(tier)
+}
 
 impl<W: AsyncWrite + Unpin> FramedWriter<W> {
     pub fn new(writer: W) -> Self {
@@ -187,7 +221,8 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
         }
     }
 
-    /// Enables TLS record boundary padding on this writer.
+    /// Enables bucket padding of flush buffers to the next `PAD_TIERS` size
+    /// (default off).
     pub fn set_tls_record_padding(&mut self, enabled: bool) {
         self.tls_record_padding = enabled;
     }
@@ -282,21 +317,21 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
     // Helper to flush buffer to stream, optionally flushing the stream itself
     async fn flush_internal(&mut self, flush_stream: bool) -> Result<()> {
         if !self.write_buffer.is_empty() {
-            // TLS Record Padding: when enabled, pad buffers between 4KB-16KB to fill
-            // an entire TLS record. This makes all records a uniform 16KB, matching
-            // real HTTPS browser behavior (browsers always fill records during data transfer).
-            if self.tls_record_padding
-                && self.write_buffer.len() >= TLS_PAD_THRESHOLD
-                && self.write_buffer.len() < TLS_RECORD_SIZE
-            {
-                let gap = TLS_RECORD_SIZE - self.write_buffer.len();
-                // Account for the padding frame header (3 bytes)
-                if gap > 3 {
-                    let pad_payload_len = gap - 3;
+            // Bucket padding: when enabled, pad this flush up to the smallest
+            // PAD_TIERS entry that fits the bytes written here (one PADDING
+            // frame with a random payload). Small flushes (ACKs, DNS, control)
+            // no longer leak their exact size; flushes already >= 16 KB or
+            // within 1..=3 bytes of a tier are written unchanged.
+            if self.tls_record_padding {
+                if let Some(target) = pad_target_len(self.write_buffer.len()) {
+                    let gap = target - self.write_buffer.len();
+                    // `gap >= 4`, so payload = gap - 3 >= 1 and <= 16380 < MAX_FRAME_SIZE.
+                    let pad_payload_len = gap - COMPACT_HEADER_LEN;
+                    debug_assert!(pad_payload_len <= MAX_FRAME_SIZE);
                     let (header, header_len) =
                         encode_compact_header(pad_payload_len, FRAME_TYPE_PADDING);
                     self.write_buffer.put_slice(&header[..header_len]);
-                    // Fill with random bytes
+                    // Fill with random bytes (not secret material)
                     let start = self.write_buffer.len();
                     self.write_buffer.resize(start + pad_payload_len, 0);
                     rand::thread_rng().fill_bytes(&mut self.write_buffer[start..]);
@@ -321,5 +356,207 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
         self.writer.write_all(&header[..header_len]).await?;
         self.writer.flush().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    /// Vec-backed `AsyncWrite` sink shared between the writer and the test.
+    #[derive(Clone, Default)]
+    struct VecSink(Arc<Mutex<Vec<u8>>>);
+
+    impl VecSink {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().expect("sink lock").clone()
+        }
+
+        fn byte_len(&self) -> usize {
+            self.0.lock().expect("sink lock").len()
+        }
+    }
+
+    impl AsyncWrite for VecSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().expect("sink lock").extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// (buffer length flushed, expected bytes on the wire) with padding on.
+    /// Expected values come from the bucket spec, not from `pad_target_len`.
+    const PAD_CASES: [(usize, usize); 13] = [
+        (1, 256),
+        (100, 256),
+        (253, 512),
+        (255, 512),
+        (256, 256),
+        (257, 512),
+        (1000, 1024),
+        (1399, 4096),
+        (1401, 4096),
+        (5000, 16384),
+        (16000, 16384),
+        (16384, 16384),
+        (20000, 20000),
+    ];
+
+    /// Top tier of [`PAD_TIERS`]; equal to a TLS record payload size.
+    const TLS_TOP_TIER: usize = 16384;
+
+    #[tokio::test]
+    async fn flush_padding_pads_to_expected_tier() {
+        for (len, expected) in PAD_CASES {
+            let sink = VecSink::default();
+            let mut writer = FramedWriter::new(sink.clone());
+            writer.set_tls_record_padding(true);
+
+            // Fill the coalescing buffer directly with `len` bytes (test-only
+            // access to the private field) so the flush sees exactly that size.
+            writer.write_buffer.resize(len, 0xA5);
+            writer.flush().await.expect("flush should succeed");
+
+            assert_eq!(
+                sink.byte_len(),
+                expected,
+                "buffer of {} bytes should flush as {} bytes",
+                len,
+                expected
+            );
+
+            // When padding was added, the tail must be one PADDING frame whose
+            // payload fills the gap exactly.
+            if expected > len {
+                let bytes = sink.bytes();
+                assert_eq!(bytes[len], FRAME_TYPE_PADDING, "padding frame type");
+                let payload = expected - len - COMPACT_HEADER_LEN;
+                assert_eq!(
+                    u16::from_be_bytes([bytes[len + 1], bytes[len + 2]]) as usize,
+                    payload,
+                    "padding payload for buffer of {} bytes",
+                    len
+                );
+                assert!(
+                    payload <= MAX_FRAME_SIZE,
+                    "padding payload within frame limit"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_without_padding_writes_buffer_unchanged() {
+        for (len, _) in PAD_CASES {
+            let sink = VecSink::default();
+            let mut writer = FramedWriter::new(sink.clone());
+            writer.set_tls_record_padding(false);
+
+            writer.write_buffer.resize(len, 0x5A);
+            writer.flush().await.expect("flush should succeed");
+
+            assert_eq!(
+                sink.byte_len(),
+                len,
+                "padding disabled: buffer of {} bytes should flush unchanged",
+                len
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_padding_preserves_data_packets() {
+        let packets: Vec<Vec<u8>> = vec![
+            b"hello".to_vec(),
+            vec![0u8],
+            vec![0x42; 1300],
+            Vec::new(),
+            b"tail".to_vec(),
+        ];
+        let framed_len: usize = packets.iter().map(|p| p.len() + COMPACT_HEADER_LEN).sum();
+
+        let sink = VecSink::default();
+        let mut writer = FramedWriter::new(sink.clone());
+        writer.set_tls_record_padding(true);
+
+        for packet in &packets {
+            writer.send_packet_no_flush(packet).await.expect("buffer");
+        }
+        writer.flush().await.expect("flush should succeed");
+
+        // 1325 bytes of frames -> padded to the 1400 tier.
+        assert_eq!(framed_len, 1325);
+        assert_eq!(sink.byte_len(), 1400);
+
+        // The reader must return exactly the original packets, skipping the
+        // padding frame.
+        let bytes = sink.bytes();
+        let mut reader = FramedReader::new(bytes.as_slice());
+        for packet in &packets {
+            let got = reader.recv_packet().await.expect("packet");
+            assert_eq!(&got[..], &packet[..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_padding_ignores_buffers_above_top_tier() {
+        let sink = VecSink::default();
+        let mut writer = FramedWriter::new(sink.clone());
+        writer.set_tls_record_padding(true);
+
+        writer.write_buffer.resize(20000, 0x11);
+        writer.flush().await.expect("flush should succeed");
+        assert_eq!(sink.byte_len(), 20000);
+    }
+
+    #[test]
+    fn pad_target_len_invariants() {
+        for len in 1..=TLS_TOP_TIER {
+            match pad_target_len(len) {
+                None => {
+                    // Either already at a tier, or within 1..=3 bytes of the
+                    // top tier with nowhere left to jump.
+                    assert!(
+                        PAD_TIERS.contains(&len) || len >= TLS_TOP_TIER - COMPACT_HEADER_LEN,
+                        "len {} unexpectedly unpadded",
+                        len
+                    );
+                }
+                Some(target) => {
+                    let gap = target - len;
+                    assert!(gap > COMPACT_HEADER_LEN, "gap {} too small", gap);
+                    assert!(gap - COMPACT_HEADER_LEN <= MAX_FRAME_SIZE);
+                    assert!(PAD_TIERS.contains(&target));
+                }
+            }
+        }
+
+        // Above the top tier: never padded.
+        assert_eq!(pad_target_len(TLS_TOP_TIER + 1), None);
+        assert_eq!(pad_target_len(100_000), None);
+        // Exactly at a tier: no padding frame.
+        assert_eq!(pad_target_len(1400), None);
+        // Gap of 1..=3 at the top tier: no larger tier to jump to.
+        assert_eq!(pad_target_len(TLS_TOP_TIER - 1), None);
+        assert_eq!(pad_target_len(TLS_TOP_TIER - 3), None);
+        // Gap of 1..=3 below the top tier: jumps to the next tier.
+        assert_eq!(pad_target_len(1399), Some(4096));
+        assert_eq!(pad_target_len(253), Some(512));
     }
 }
