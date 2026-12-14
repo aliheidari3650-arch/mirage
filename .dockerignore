@@ -1,8 +1,14 @@
+# Keep the build context small; the image only builds the `mirage` server binary.
 .git
 .gitignore
 .github
+apple/
 target/
-examples/users
+examples/
+resources/
+packager.*.toml
+*.md
+.vscode/
 **/.DS_Store
 .DS_Store
 .env

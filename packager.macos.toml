@@ -1,11 +1,14 @@
+# TODO(owner): Confirm `publisher` and `identifier` (bundle identifier) with the
+# project owner. They cannot be derived from repository metadata; note that the
+# Apple Xcode project uses `com.mciart.mirage` if these should be reconciled.
 name = "macos"
 product_name = "Mirage"
 version = "0.0.0"
 identifier = "rs.mirage.mirage"
 description = "QUIC-based VPN"
 long_description = "A modern, fast VPN built on the QUIC protocol for secure and reliable connections."
-homepage = "https://github.com/mirage-rs/mirage"
-authors = ["Mirage Contributors"]
+homepage = "https://github.com/mciart/mirage"
+authors = ["mciart"]
 publisher = "mirage-rs"
 copyright = "Licensed under AGPL-3.0. See LICENCE file."
 category = "public.app-category.utilities"
@@ -20,7 +23,9 @@ out_dir = "target/release"
 formats = ["app", "dmg"]
 
 [macos]
-minimum_system_version = "10.13"
+# Matches the deployment target required by apple/Mirage (project.yml and
+# project.pbxproj: MACOSX_DEPLOYMENT_TARGET = 14.0).
+minimum_system_version = "14.0"
 
 [dmg]
 window_size = { width = 660, height = 400 }

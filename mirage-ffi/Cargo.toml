@@ -1,6 +1,8 @@
 [package]
 name = "mirage-ffi"
 description = "C FFI library for Mirage VPN — enables Apple (macOS/iOS) native integration"
+# Apple-only staticlib; no crates.io metadata and not intended for publication.
+publish = false
 version.workspace = true
 authors.workspace = true
 license.workspace = true

@@ -38,9 +38,9 @@ jobs:
         id: auth
         name: Authenticate to crates.io (trusted publishing)
       - name: Verify all crates can be published (dry-run)
-        run: cargo publish --locked --workspace --exclude mirage-tests --dry-run
+        run: cargo publish --locked --workspace --exclude mirage-tests --exclude mirage-ffi --dry-run
       - name: Publish crates to crates.io
-        run: cargo publish --locked --workspace --exclude mirage-tests
+        run: cargo publish --locked --workspace --exclude mirage-tests --exclude mirage-ffi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
@@ -63,7 +63,7 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build x86_64 Linux binaries
         run: |
-          cargo build --release --workspace --features jemalloc
+          cargo build --release --workspace --features mirage/jemalloc,mirage/offload
           mkdir -p release
           cp target/release/mirage release/
           cp target/release/mirage-client-gui release/
@@ -123,9 +123,9 @@ jobs:
           mkdir -p artifacts
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          mv mirage-*.tar.gz artifacts/ || true
-          mv target/release/*.deb artifacts/mirage-${TAG_NAME}-linux-x86_64.deb || true
-          mv target/release/*.AppImage artifacts/mirage-${TAG_NAME}-linux-x86_64.AppImage || true
+          mv mirage-*.tar.gz artifacts/
+          mv target/release/*.deb artifacts/mirage-${TAG_NAME}-linux-x86_64.deb
+          mv target/release/*.AppImage artifacts/mirage-${TAG_NAME}-linux-x86_64.AppImage
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -156,7 +156,7 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build arm64 macOS binaries
         run: |
-          cargo build --release --workspace --features jemalloc
+          cargo build --release --workspace --features mirage/jemalloc
           mkdir -p release
           cp target/release/mirage release/
           cp target/release/mirage-client-gui release/
@@ -214,8 +214,8 @@ jobs:
           mkdir -p artifacts
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          mv mirage-*.tar.gz artifacts/ || true
-          mv target/release/*.dmg artifacts/mirage-${TAG_NAME}-macos-arm64.dmg || true
+          mv mirage-*.tar.gz artifacts/
+          mv target/release/*.dmg artifacts/mirage-${TAG_NAME}-macos-arm64.dmg
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -277,11 +277,11 @@ jobs:
         with:
           name: windows-binaries
           path: target/release/
-      - name: Download wintun
-        run: |
-          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $env:TEMP\wintun.zip
-          Expand-Archive $env:TEMP\wintun.zip -DestinationPath $env:TEMP\wintun -Force
-          cp $env:TEMP\wintun\wintun\bin\amd64\wintun.dll target/release/
+      - name: Download and verify wintun
+        # Verification (SHA-256) lives in package_windows.ps1 so there is one source of truth.
+        run: ./resources/scripts/package_windows.ps1
+        env:
+          SKIP_BUILD: "1"
       - name: Create zip archive
         run: |
           mkdir ./release
@@ -305,8 +305,8 @@ jobs:
           mkdir artifacts
           $TAG_NAME = "${{ github.event.inputs.version_tag }}"
           if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = "${{ github.ref_name }}" }
-          Move-Item mirage-*-windows-x86_64.zip artifacts/ || Write-Host "Zip not found"
-          Move-Item target/release/*-setup.exe artifacts/mirage-$TAG_NAME-windows-x86_64-setup.exe || Write-Host "Setup not found"
+          Move-Item mirage-*-windows-x86_64.zip artifacts/
+          Move-Item target/release/*-setup.exe artifacts/mirage-$TAG_NAME-windows-x86_64-setup.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -341,7 +341,7 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           build-args: |
-            FEATURES=jemalloc
+            FEATURES=jemalloc,offload
           tags: |
             ${{ vars.DOCKERHUB_USERNAME }}/mirage:${{ github.ref_name }}
             ${{ vars.DOCKERHUB_USERNAME }}/mirage:latest

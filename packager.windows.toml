@@ -1,11 +1,14 @@
+# TODO(owner): Confirm `publisher`, `identifier` (bundle identifier) and the
+# optional NSIS `company` field with the project owner. They cannot be derived
+# from repository metadata; no company value has been invented here.
 name = "windows"
 product_name = "Mirage"
 version = "0.0.0"
 identifier = "rs.mirage.mirage"
 description = "QUIC-based VPN"
 long_description = "A modern, fast VPN built on the QUIC protocol for secure and reliable connections."
-homepage = "https://github.com/mirage-rs/mirage"
-authors = ["Mirage Contributors"]
+homepage = "https://github.com/mciart/mirage"
+authors = ["mciart"]
 publisher = "mirage-rs"
 copyright = "Licensed under AGPL-3.0. See LICENCE file."
 license_file = "LICENCE"

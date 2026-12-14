@@ -1,40 +1,65 @@
-FROM rust:alpine3.22 AS builder
+# syntax=docker/dockerfile:1
 
-# Install pre-requisites
-RUN apk add build-base gcompat jemalloc-dev
+# TODO(owner): Pin base images by digest once the digests can be verified, e.g.
+#   FROM rust:1-slim-bookworm@sha256:<verified-digest> AS builder
+#   FROM debian:bookworm-slim@sha256:<verified-digest> AS runner
+# Digests are deliberately not invented here (no offline source was available).
 
-# Create a new directory for our application
+# ---- Build stage -----------------------------------------------------------
+# Use a glibc (Debian) toolchain: boring-sys needs cmake/clang/llvm/perl/go/nasm,
+# and musl introduces friction with jemalloc and BoringSSL.
+FROM rust:1-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        clang \
+        llvm \
+        libclang-dev \
+        linux-libc-dev \
+        perl \
+        golang \
+        nasm \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /tmp/mirage-build
-
-# Copy the source code into the container
 COPY . .
 
-# Build the application
-ARG FEATURES="jemalloc,offload"
-RUN cargo build --release --workspace --no-default-features --features "${FEATURES}" --exclude mirage-gui
+# Build only the server binary (no workspace-wide feature flags).
+ARG FEATURES=jemalloc,offload
+RUN cargo build --release -p mirage --bin mirage --no-default-features --features "${FEATURES}"
 
-FROM alpine:3.22 AS runner
+# ---- Runtime stage ---------------------------------------------------------
+FROM debian:bookworm-slim AS runner
 
-# Create needed directories
-RUN mkdir -p /etc/mirage
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install glibc
-RUN apk add gcompat jemalloc libcap-setcap
+# Non-root user owning its config and data directories. Mount a server.toml at
+# /etc/mirage/server.toml (or override CMD) at runtime.
+RUN groupadd --system mirage \
+    && useradd --system --gid mirage --home-dir /var/lib/mirage mirage \
+    && mkdir -p /etc/mirage /var/lib/mirage /usr/srv/mirage \
+    && chown -R mirage:mirage /etc/mirage /var/lib/mirage /usr/srv/mirage
 
-# Copy the binary from the builder stage
-COPY --from=builder /tmp/mirage-build/target/release/mirage /usr/local/bin/
+COPY --from=builder /tmp/mirage-build/target/release/mirage /usr/local/bin/mirage
 
-# Add a non-root user
-RUN addgroup -S mirage && adduser -S mirage -G mirage
-RUN chown -R mirage:mirage /usr/local/bin/mirage
+# The binary stays root:root 0755.
+RUN chown root:root /usr/local/bin/mirage && chmod 0755 /usr/local/bin/mirage
 
-# Add required capabilities to executables
-RUN setcap \
-    'cap_net_admin,cap_net_bind_service=+ep' /usr/local/bin/mirage \
-    'cap_net_admin=+ep' /bin/busybox
+# Runtime capability requirements:
+#   cap_net_admin      - create/manage the TUN interface (tun-rs).
+#   cap_net_bind_service - bind the privileged port 443 as a non-root user.
+# Grant file capabilities to the mirage binary only. Never setcap busybox/sh.
+RUN setcap 'cap_net_admin,cap_net_bind_service+ep' /usr/local/bin/mirage
 
-# Run under a non-root account
 USER mirage
+WORKDIR /var/lib/mirage
 
-# Set the working directory
-WORKDIR /usr/srv/mirage
+EXPOSE 443/tcp 443/udp
+
+ENTRYPOINT ["/usr/local/bin/mirage"]
+CMD ["server", "--config", "/etc/mirage/server.toml"]
