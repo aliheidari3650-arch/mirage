@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Pure planning helper: maps a primary network (either family) and an optional
@@ -116,22 +116,30 @@ impl PacketDropFilter {
     }
 }
 
-/// Successfully installed synthetic routes. Tracking successes (rather than
-/// the whole plan) makes partial-error and IPv6-disabled cleanup precise.
+/// One route which was successfully installed, including the target needed by
+/// backends such as Windows to identify the route during cleanup.
+#[derive(Debug, Clone, PartialEq)]
+struct InstalledRoute {
+    network: IpNet,
+    target: RouteTarget,
+}
+
+/// Successfully installed routes. Tracking successes (rather than the whole
+/// plan) makes partial-error and IPv6-disabled cleanup precise.
 #[derive(Default)]
 struct RouteCleanupList {
-    routes: StdMutex<Vec<IpNet>>,
+    routes: StdMutex<Vec<InstalledRoute>>,
 }
 
 impl RouteCleanupList {
-    fn record(&self, route: IpNet) {
+    fn record(&self, network: IpNet, target: RouteTarget) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        if !routes.contains(&route) {
-            routes.push(route);
+        if !routes.iter().any(|route| route.network == network) {
+            routes.push(InstalledRoute { network, target });
         }
     }
 
-    fn take(&self) -> Vec<IpNet> {
+    fn take(&self) -> Vec<InstalledRoute> {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *routes)
     }
@@ -144,10 +152,47 @@ pub struct TunRsInterface {
     reader_task: JoinHandle<Result<()>>,
     writer_task: JoinHandle<Result<()>>,
     drop_filter: PacketDropFilter,
+    planned_routes: Vec<IpNet>,
     blackhole_routes: Vec<IpNet>,
-    suppressed_routes: Vec<IpNet>,
-    blackhole_cleanup: RouteCleanupList,
+    route_cleanup: RouteCleanupList,
     mtu: u16,
+}
+
+impl TunRsInterface {
+    /// Best-effort removal of every route whose add succeeded. The list is
+    /// drained first, so a later Drop cannot accidentally delete a route which
+    /// this interface did not install (or delete the same route twice).
+    fn cleanup_installed_routes(&self, interface_name: &str) -> Result<()> {
+        let installed = self.route_cleanup.take();
+        let mut cleaned = Vec::new();
+        let mut cleaned_blackholes = Vec::new();
+        let mut first_error = None;
+
+        for route in installed.into_iter().rev() {
+            match delete_routes(&[route.network], &route.target, interface_name) {
+                Ok(()) if self.blackhole_routes.contains(&route.network) => {
+                    cleaned_blackholes.push(route.network);
+                }
+                Ok(()) => cleaned.push(route.network),
+                Err(e) => {
+                    warn!("Failed to clean up route {}: {}", route.network, e);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+
+        if !cleaned_blackholes.is_empty() {
+            info!("Cleaned up fail-closed routes: {:?}", cleaned_blackholes);
+        }
+        info!("Cleaned up routes: {:?}", cleaned);
+
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 impl InterfaceIO for TunRsInterface {
@@ -171,16 +216,8 @@ impl InterfaceIO for TunRsInterface {
         let route_plan =
             ClientRoutePlan::new(interface_address, interface_address_v6, configured_routes);
         let dropped_family = route_plan.dropped_family();
+        let planned_routes = route_plan.routes().to_vec();
         let blackhole_routes = route_plan.blackhole_routes().to_vec();
-        let suppressed_routes = dropped_family
-            .map(|family| {
-                configured_routes
-                    .iter()
-                    .copied()
-                    .filter(|route| family.is_covering_route(route))
-                    .collect()
-            })
-            .unwrap_or_default();
         if let Some(family) = dropped_family {
             info!(
                 "Full tunnel has no {:?} address; routing that family into the TUN and dropping it",
@@ -238,16 +275,16 @@ impl InterfaceIO for TunRsInterface {
             reader_task: reader_handle,
             writer_task: writer_handle,
             drop_filter: PacketDropFilter::new(dropped_family),
+            planned_routes,
             blackhole_routes,
-            suppressed_routes,
-            blackhole_cleanup: RouteCleanupList::default(),
+            route_cleanup: RouteCleanupList::default(),
             mtu,
         })
     }
 
     fn configure_routes(
         &self,
-        routes: &[IpNet],
+        _routes: &[IpNet],
         gateway_v4: Option<IpAddr>,
         gateway_v6: Option<IpAddr>,
     ) -> Result<()> {
@@ -264,7 +301,7 @@ impl InterfaceIO for TunRsInterface {
             let target = RouteTarget::Interface(interface_name.clone());
             match add_routes(&[*route], &target, &interface_name) {
                 Ok(()) => {
-                    self.blackhole_cleanup.record(*route);
+                    self.route_cleanup.record(*route, target);
                     info!("Added fail-closed route {} dev {}", route, interface_name);
                 }
                 Err(e) if matches!(route, IpNet::V6(_)) && ipv6_is_disabled() => {
@@ -274,14 +311,19 @@ impl InterfaceIO for TunRsInterface {
                         route, e
                     );
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                        warn!("Route cleanup after an add failure also failed: {cleanup_error}");
+                    }
+                    return Err(e);
+                }
             }
         }
 
-        // Ordinary routes retain the existing gateway behaviour. Split-only
-        // configurations never enter the synthetic blackhole list.
-        for route in routes {
-            if self.blackhole_routes.contains(route) || self.suppressed_routes.contains(route) {
+        // Use the effective plan captured at creation, not the original /0s
+        // passed by Interface. Split-only plans are identical to their input.
+        for route in &self.planned_routes {
+            if self.blackhole_routes.contains(route) {
                 continue;
             }
             let gateway = match route {
@@ -289,19 +331,29 @@ impl InterfaceIO for TunRsInterface {
                 IpNet::V6(_) => gateway_v6,
             };
 
-            if let Some(gateway) = gateway {
-                add_routes(&[*route], &RouteTarget::Gateway(gateway), &interface_name)?;
-            } else {
-                return Err(InterfaceError::ConfigurationFailed {
+            let Some(gateway) = gateway else {
+                let error = InterfaceError::ConfigurationFailed {
                     reason: format!(
                         "No gateway found for route family: {}",
                         if route.addr().is_ipv4() { "v4" } else { "v6" }
                     ),
+                };
+                if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                    warn!("Route cleanup after a planning failure also failed: {cleanup_error}");
                 }
-                .into());
+                return Err(error.into());
+            };
+
+            let target = RouteTarget::Gateway(gateway);
+            if let Err(e) = add_routes(&[*route], &target, &interface_name) {
+                if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                    warn!("Route cleanup after an add failure also failed: {cleanup_error}");
+                }
+                return Err(e);
             }
+            self.route_cleanup.record(*route, target);
         }
-        info!("Added routes: {routes:?}");
+        info!("Added routes: {:?}", self.planned_routes);
 
         Ok(())
     }
@@ -321,24 +373,13 @@ impl InterfaceIO for TunRsInterface {
         Ok(())
     }
 
-    fn cleanup_routes(&self, routes: &[IpNet]) -> Result<()> {
-        let blackhole_routes = self.blackhole_cleanup.take();
-        if !blackhole_routes.is_empty() {
-            let interface_name =
-                self.name()
-                    .ok_or_else(|| InterfaceError::ConfigurationFailed {
-                        reason: "attempted to clean routes for interface without name".to_string(),
-                    })?;
-            delete_routes(
-                &blackhole_routes,
-                &RouteTarget::Interface(interface_name.clone()),
-                &interface_name,
-            )?;
-            info!("Cleaned up fail-closed routes: {:?}", blackhole_routes);
-        }
-        info!("Cleaned up routes: {:?}", routes);
-
-        Ok(())
+    fn cleanup_routes(&self, _routes: &[IpNet]) -> Result<()> {
+        let interface_name = self
+            .name()
+            .ok_or_else(|| InterfaceError::ConfigurationFailed {
+                reason: "attempted to clean routes for interface without name".to_string(),
+            })?;
+        self.cleanup_installed_routes(&interface_name)
     }
 
     fn cleanup_dns(&self, dns_servers: &[IpAddr]) -> Result<()> {
@@ -714,12 +755,23 @@ mod tests {
 
     #[test]
     fn cleanup_list_contains_each_successful_route_once_and_drains() {
-        let cleanup = RouteCleanupList::default();
-        cleanup.record(net("::/1"));
-        cleanup.record(net("8000::/1"));
-        cleanup.record(net("::/1"));
+        use crate::network::route::RouteTarget;
 
-        assert_eq!(cleanup.take(), vec![net("::/1"), net("8000::/1")]);
+        let cleanup = RouteCleanupList::default();
+        let target = RouteTarget::Interface("tun-test".to_string());
+        cleanup.record(net("::/1"), target.clone());
+        cleanup.record(net("8000::/1"), target.clone());
+        cleanup.record(net("::/1"), target.clone());
+
+        let installed = cleanup.take();
+        assert_eq!(
+            installed
+                .iter()
+                .map(|route| route.network)
+                .collect::<Vec<_>>(),
+            vec![net("::/1"), net("8000::/1")]
+        );
+        assert!(installed.iter().all(|route| route.target == target));
         assert!(cleanup.take().is_empty());
     }
 
@@ -892,6 +944,154 @@ mod tests {
                 "routes: {routes}"
             );
         });
+    }
+
+    /// Full-tunnel defaults of both carried families must be captured by /1
+    /// pairs, leaving the physical defaults untouched through shutdown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, CAP_SYS_ADMIN and /dev/net/tun; run manually with --ignored"]
+    fn linux_full_tunnel_preserves_physical_defaults_in_private_netns() {
+        use crate::network::interface::Interface;
+        use std::process::Command;
+
+        fn ip(args: &[&str]) {
+            let output = Command::new("ip").args(args).output().expect("run ip");
+            assert!(
+                output.status.success(),
+                "ip {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn routes(ipv6: bool) -> String {
+            let mut command = Command::new("ip");
+            if ipv6 {
+                command.arg("-6");
+            }
+            let output = command
+                .args(["route", "show"])
+                .output()
+                .expect("run ip route show");
+            assert!(
+                output.status.success(),
+                "ip route show failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).expect("ip route output is UTF-8")
+        }
+
+        let unshare_result = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            unshare_result,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        ip(&["link", "add", "mirage-n1p", "type", "dummy"]);
+        ip(&["addr", "add", "192.0.2.2/24", "dev", "mirage-n1p"]);
+        ip(&["-6", "addr", "add", "fd00:192:2::2/64", "dev", "mirage-n1p"]);
+        ip(&["link", "set", "mirage-n1p", "up"]);
+        ip(&[
+            "route",
+            "add",
+            "default",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "mirage-n1p",
+            "metric",
+            "123",
+        ]);
+        ip(&[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd00:192:2::1",
+            "dev",
+            "mirage-n1p",
+            "metric",
+            "123",
+        ]);
+
+        let before_v4 = routes(false);
+        let before_v6 = routes(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create current-thread runtime");
+        let (during_v4, during_v6) = runtime.block_on(async {
+            let configured = vec![net("0.0.0.0/0"), net("::/0")];
+            let interface: Interface<super::TunRsInterface> = Interface::create(
+                net("10.255.255.2/24"),
+                Some(net("fd00:ffff::2/64")),
+                1280,
+                Some("10.255.255.1".parse().unwrap()),
+                Some("fd00:ffff::1".parse().unwrap()),
+                Some("mirage-n1".to_string()),
+                Some(configured),
+                None,
+            )
+            .expect("create dual-stack TUN in private netns");
+
+            interface
+                .configure()
+                .expect("apply dual-stack full-tunnel plan");
+            let during_v4 = routes(false);
+            let during_v6 = routes(true);
+            drop(interface);
+            (during_v4, during_v6)
+        });
+        drop(runtime);
+
+        for (route, gateway) in [
+            ("0.0.0.0/1", "10.255.255.1"),
+            ("128.0.0.0/1", "10.255.255.1"),
+        ] {
+            assert!(
+                during_v4.lines().any(|line| {
+                    line.starts_with(route)
+                        && line.contains(&format!("via {gateway} dev mirage-n1"))
+                }),
+                "missing {route} via TUN: {during_v4}"
+            );
+        }
+        for (route, gateway) in [("::/1", "fd00:ffff::1"), ("8000::/1", "fd00:ffff::1")] {
+            assert!(
+                during_v6.lines().any(|line| {
+                    line.starts_with(route)
+                        && line.contains(&format!("via {gateway} dev mirage-n1"))
+                }),
+                "missing {route} via TUN: {during_v6}"
+            );
+        }
+        for (table, gateway) in [(&during_v4, "192.0.2.1"), (&during_v6, "fd00:192:2::1")] {
+            assert!(
+                table.lines().any(|line| {
+                    line.starts_with("default ")
+                        && line.contains(&format!("via {gateway} dev mirage-n1p"))
+                        && line.contains("metric 123")
+                }),
+                "physical default was replaced: {table}"
+            );
+            assert!(
+                !table.lines().any(|line| {
+                    line.starts_with("default ")
+                        && line.split_whitespace().any(|field| field == "mirage-n1")
+                }),
+                "TUN unexpectedly owns a /0: {table}"
+            );
+        }
+
+        assert_eq!(
+            routes(false),
+            before_v4,
+            "IPv4 routes differ after shutdown"
+        );
+        assert_eq!(routes(true), before_v6, "IPv6 routes differ after shutdown");
     }
 
     /// Manual probe for owner decision #5 / task requirement: does tun-rs 2.7.3

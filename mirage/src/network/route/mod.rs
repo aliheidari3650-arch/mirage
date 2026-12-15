@@ -171,13 +171,15 @@ impl IpFamily {
 
 /// Route plan for a desktop client tunnel.
 ///
+/// Every configured /0 is translated into the two /1 routes for its family.
+/// Longer-prefix routes capture the same traffic without replacing or deleting
+/// the physical system default on any desktop route backend.
+///
 /// In full-tunnel mode, a missing address family is routed into the TUN using
-/// the two /1 routes and is then discarded by the packet filter. A configured
-/// /0 for the missing family is suppressed and replaced by that pair, so the
-/// capture never depends on default-route metrics or replaces the system /0.
-/// Full-tunnel mode is detected from a /0 or a complete pair of /1 routes in
-/// either configured family, because a single-stack tunnel cannot have a
-/// gateway for the other family.
+/// the same /1 pair and is then discarded by the packet filter. Full-tunnel
+/// mode is detected from a /0 or a complete pair of /1 routes in either
+/// configured family, because a single-stack tunnel cannot have a gateway for
+/// the other family.
 ///
 /// Explicit split-route-only configurations are deliberately left unchanged:
 /// no synthetic routes are installed and no packets are filtered.
@@ -201,14 +203,50 @@ impl ClientRoutePlan {
             .into_iter()
             .any(|family| Self::covers_family(configured_routes, family));
 
-        let mut routes = configured_routes.to_vec();
+        // A /0 must never reach a platform route backend: Linux would replace
+        // the physical default and macOS explicitly deletes a prefix before
+        // adding it. Expand defaults before applying the missing-family rule.
+        // If a configuration contains both a /0 and explicit /1s, add each
+        // covering route once; unrelated split routes retain their input order
+        // and multiplicity.
+        let has_v4_default = configured_routes
+            .iter()
+            .any(|route| IpFamily::Ipv4.matches(route) && route.prefix_len() == 0);
+        let has_v6_default = configured_routes
+            .iter()
+            .any(|route| IpFamily::Ipv6.matches(route) && route.prefix_len() == 0);
+        let mut routes = Vec::with_capacity(configured_routes.len() + 4);
+        for route in configured_routes {
+            let family = match route {
+                IpNet::V4(_) => IpFamily::Ipv4,
+                IpNet::V6(_) => IpFamily::Ipv6,
+            };
+            let has_default = match family {
+                IpFamily::Ipv4 => has_v4_default,
+                IpFamily::Ipv6 => has_v6_default,
+            };
+
+            if route.prefix_len() == 0 {
+                for half in family.covering_halves() {
+                    if !routes.contains(&half) {
+                        routes.push(half);
+                    }
+                }
+            } else if has_default && family.is_covering_route(route) {
+                if !routes.contains(route) {
+                    routes.push(*route);
+                }
+            } else {
+                routes.push(*route);
+            }
+        }
+
         let dropped_family = missing_family.filter(|_| full_tunnel);
 
         if let Some(family) = dropped_family {
-            // Never rely on a configured missing-family /0 winning by metric,
-            // and never let macOS route_add delete that system default. All
-            // configured default coverage for this family is replaced by the
-            // same two on-link /1s; TunRsInterface skips the suppressed input.
+            // The missing family uses on-link /1s and a packet filter. Replace
+            // any partial coverage with exactly one complete pair so it cannot
+            // be installed a second time as an ordinary gateway route.
             routes.retain(|route| !family.is_covering_route(route));
             routes.extend(family.covering_halves());
         }
@@ -246,8 +284,8 @@ impl ClientRoutePlan {
         })
     }
 
-    /// Effective routes after replacing missing-family default coverage with
-    /// the synthetic fail-closed pair.
+    /// Effective routes after expanding configured defaults and replacing
+    /// missing-family coverage with the synthetic fail-closed pair.
     pub fn routes(&self) -> &[IpNet] {
         &self.routes
     }
@@ -319,7 +357,10 @@ mod tests {
     fn v4_only_full_tunnel_adds_ipv6_covering_routes_and_cleanup_list() {
         let plan = ClientRoutePlan::new(net("10.0.0.2/32"), None, &nets(&["0.0.0.0/0"]));
 
-        assert_eq!(plan.routes(), nets(&["0.0.0.0/0", "::/1", "8000::/1"]));
+        assert_eq!(
+            plan.routes(),
+            nets(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
+        );
         assert_eq!(plan.blackhole_routes(), nets(&["::/1", "8000::/1"]));
         assert_eq!(plan.dropped_family(), Some(IpFamily::Ipv6));
     }
@@ -329,7 +370,10 @@ mod tests {
         let configured = nets(&["0.0.0.0/0", "::/0"]);
         let plan = ClientRoutePlan::new(net("10.0.0.2/32"), None, &configured);
 
-        assert_eq!(plan.routes(), nets(&["0.0.0.0/0", "::/1", "8000::/1"]));
+        assert_eq!(
+            plan.routes(),
+            nets(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
+        );
         assert_eq!(plan.blackhole_routes(), nets(&["::/1", "8000::/1"]));
         assert!(!plan.routes().contains(&net("::/0")));
         assert_eq!(plan.dropped_family(), Some(IpFamily::Ipv6));
@@ -339,19 +383,45 @@ mod tests {
     fn v6_only_full_tunnel_adds_ipv4_covering_routes() {
         let plan = ClientRoutePlan::new(net("fd00::2/128"), None, &nets(&["::/0"]));
 
-        assert_eq!(plan.routes(), nets(&["::/0", "0.0.0.0/1", "128.0.0.0/1"]));
+        assert_eq!(
+            plan.routes(),
+            nets(&["::/1", "8000::/1", "0.0.0.0/1", "128.0.0.0/1"])
+        );
         assert_eq!(plan.blackhole_routes(), nets(&["0.0.0.0/1", "128.0.0.0/1"]));
         assert_eq!(plan.dropped_family(), Some(IpFamily::Ipv4));
     }
 
     #[test]
-    fn dual_stack_does_not_blackhole_either_family() {
+    fn dual_stack_expands_both_defaults_without_blackholing_either_family() {
         let configured = nets(&["0.0.0.0/0", "::/0"]);
         let plan = ClientRoutePlan::new(net("10.0.0.2/32"), Some(net("fd00::2/128")), &configured);
 
-        assert_eq!(plan.routes(), configured);
+        assert_eq!(
+            plan.routes(),
+            nets(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
+        );
+        assert!(!plan.routes().iter().any(|route| route.prefix_len() == 0));
         assert!(plan.blackhole_routes().is_empty());
         assert_eq!(plan.dropped_family(), None);
+    }
+
+    #[test]
+    fn configured_defaults_and_explicit_covering_halves_are_deduplicated() {
+        let configured = nets(&[
+            "::/1",
+            "0.0.0.0/0",
+            "128.0.0.0/1",
+            "::/0",
+            "8000::/1",
+            "10.0.0.0/8",
+        ]);
+        let plan = ClientRoutePlan::new(net("10.0.0.2/32"), Some(net("fd00::2/128")), &configured);
+
+        assert_eq!(
+            plan.routes(),
+            nets(&["::/1", "0.0.0.0/1", "128.0.0.0/1", "8000::/1", "10.0.0.0/8",])
+        );
+        assert!(plan.blackhole_routes().is_empty());
     }
 
     #[test]
@@ -380,7 +450,10 @@ mod tests {
         let configured = nets(&["0.0.0.0/0", "::/1"]);
         let plan = ClientRoutePlan::new(net("10.0.0.2/32"), None, &configured);
 
-        assert_eq!(plan.routes(), nets(&["0.0.0.0/0", "::/1", "8000::/1"]));
+        assert_eq!(
+            plan.routes(),
+            nets(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
+        );
         assert_eq!(plan.blackhole_routes(), nets(&["::/1", "8000::/1"]));
     }
 }
