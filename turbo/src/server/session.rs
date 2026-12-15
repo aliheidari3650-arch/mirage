@@ -115,4 +115,12 @@ pub struct SessionContext {
     /// Number of active connections in this session.
     /// Only the last connection to exit performs cleanup.
     pub connection_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Username that authenticated the session. A connection may only join
+    /// the session if it authenticated as this same user.
+    pub owner: String,
+    /// The session's own primary tunnel address (joining connections use it
+    /// instead of the placeholder returned for a join).
+    pub client_address: ipnet::IpNet,
+    /// The session's own secondary tunnel address, if any.
+    pub client_address_v6: Option<ipnet::IpNet>,
 }

@@ -209,11 +209,32 @@ impl TurboError {
 
     /// Creates a TurboError for a general configuration error.
     pub fn config_error(message: impl Into<String>) -> Self {
-        TurboError::Config(ConfigError::ParseError {
-            message: message.into(),
-        })
+        let message = message.into();
+        // Callers often pass the Display of an existing config error; drop
+        // its prefix so the final text carries "Configuration error:" once.
+        let message = message
+            .strip_prefix("Configuration error: ")
+            .map(str::to_owned)
+            .unwrap_or(message);
+        TurboError::Config(ConfigError::ParseError { message })
     }
 }
 
 /// Result type alias for Turbo operations.
 pub type Result<T> = std::result::Result<T, TurboError>;
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn config_error_prefix_appears_once() {
+        let inner = TurboError::config_error("camouflage.secret is required");
+        assert_eq!(
+            inner.to_string(),
+            "Configuration error: camouflage.secret is required"
+        );
+        let wrapped = TurboError::config_error(inner.to_string());
+        assert_eq!(wrapped.to_string(), inner.to_string());
+    }
+}

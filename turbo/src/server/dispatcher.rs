@@ -289,18 +289,18 @@ impl TlsDispatcher {
                                 now as u64,
                                 token_timestamp as u64,
                             ) {
-                                debug!("Camouflage Match: SNI={} valid session auth -> VPN", sni);
+                                debug!("Camouflage Match: SNI={:?} valid session auth -> VPN", sni);
                                 return Ok(DispatchResult::Accept(stream, Some(info), false));
                             }
 
-                            info!("Camouflage Replay Detected: SNI={} duplicate nonce", sni);
+                            info!("Camouflage Replay Detected: SNI={:?} duplicate nonce", sni);
                             return Ok(self.route_non_vpn(stream, Some(info)));
                         }
                     }
                 }
 
                 info!(
-                    "Camouflage Probe Detected: SNI={} No Valid Session Auth",
+                    "Camouflage Probe Detected: SNI={:?} No Valid Session Auth",
                     sni
                 );
                 return Ok(self.route_non_vpn(stream, Some(info)));
@@ -1022,8 +1022,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const TEST_SECRET: &str = "loopback-secret-0123456789abcdef0123456";
-        const CERT: &[u8] = include_bytes!("../../../turbo-tests/tests/static/server_cert.pem");
-        const KEY: &[u8] = include_bytes!("../../../turbo-tests/tests/static/server_key.pem");
+        const CERT: &[u8] = include_bytes!("../../tests/fixtures/server_cert.pem");
+        const KEY: &[u8] = include_bytes!("../../tests/fixtures/server_key.pem");
 
         let mut config = ClientConfig {
             server: crate::config::ServerEndpoint {
@@ -1055,7 +1055,7 @@ mod tests {
 
         // Stage 3D: the client now verifies the server certificate against
         // camouflage.server_pins, so pin the test certificate the server
-        // below presents (turbo-tests/tests/static/server_cert.pem).
+        // below presents (tests/fixtures/server_cert.pem).
         config.camouflage.server_pins =
             vec!["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=".to_string()];
 

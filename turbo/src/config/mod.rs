@@ -174,8 +174,38 @@ pub trait FromPath<T: DeserializeOwned + ConfigInit<T>> {
     }
 }
 
-impl ConfigInit<ServerConfig> for ServerConfig {}
-impl ConfigInit<ClientConfig> for ClientConfig {}
+/// Sane bounds for `connection.timeout_s` (seconds).
+pub const MIN_CONNECTION_TIMEOUT_S: u64 = 1;
+pub const MAX_CONNECTION_TIMEOUT_S: u64 = 300;
+
+/// Clamps `connection.timeout_s` to `1..=300`, warning when it changes the
+/// value (0 would time every read out instantly; an absurd value would let a
+/// peer pin resources). Applied at config load for client and server, and by
+/// the server for programmatically built configs.
+pub fn clamp_connection_timeout_s(timeout_s: u64) -> u64 {
+    let clamped = timeout_s.clamp(MIN_CONNECTION_TIMEOUT_S, MAX_CONNECTION_TIMEOUT_S);
+    if clamped != timeout_s {
+        tracing::warn!(
+            "connection.timeout_s = {timeout_s} is outside {MIN_CONNECTION_TIMEOUT_S}..={MAX_CONNECTION_TIMEOUT_S}; using {clamped}"
+        );
+    }
+    clamped
+}
+
+impl ConfigInit<ServerConfig> for ServerConfig {
+    fn init(figment: Figment, _env_prefix: &str) -> Result<ServerConfig> {
+        let mut config: ServerConfig = figment.extract()?;
+        config.connection.timeout_s = clamp_connection_timeout_s(config.connection.timeout_s);
+        Ok(config)
+    }
+}
+impl ConfigInit<ClientConfig> for ClientConfig {
+    fn init(figment: Figment, _env_prefix: &str) -> Result<ClientConfig> {
+        let mut config: ClientConfig = figment.extract()?;
+        config.connection.timeout_s = clamp_connection_timeout_s(config.connection.timeout_s);
+        Ok(config)
+    }
+}
 
 impl FromPath<ServerConfig> for ServerConfig {}
 impl FromPath<ClientConfig> for ClientConfig {}
@@ -185,6 +215,35 @@ mod tests {
     use super::*;
     use figment::providers::{Format, Toml};
     use ipnet::IpNet;
+
+    #[test]
+    fn timeout_is_clamped_at_config_load_for_client_and_server() {
+        assert_eq!(clamp_connection_timeout_s(0), 1);
+        assert_eq!(clamp_connection_timeout_s(30), 30);
+        assert_eq!(clamp_connection_timeout_s(u64::MAX), 300);
+
+        let fig = |t: u64| {
+            Figment::new().merge(Toml::string(&format!("[connection]\ntimeout_s = {t}\n")))
+        };
+        let base_client = |t: u64| {
+            fig(t).merge(Toml::string(
+                "[server]\nhost = \"localhost\"\nport = 443\n[authentication]\nusername = \"u\"\npassword = \"p\"\n[log]\nlevel = \"info\"\n",
+            ))
+        };
+        let base_server = |t: u64| {
+            fig(t).merge(Toml::string(
+                "name = \"s\"\ncertificate_file = \"c\"\ncertificate_key_file = \"k\"\ntunnel_network = \"10.0.0.1/24\"\n[authentication]\nusers_file = \"u\"\n[log]\nlevel = \"info\"\n",
+            ))
+        };
+        for (input, want) in [(0u64, 1u64), (99999, 300), (45, 45)] {
+            let c = <ServerConfig as ConfigInit<ServerConfig>>::init(base_server(input), "X")
+                .expect("server config");
+            assert_eq!(c.connection.timeout_s, want);
+            let c = <ClientConfig as ConfigInit<ClientConfig>>::init(base_client(input), "X")
+                .expect("client config");
+            assert_eq!(c.connection.timeout_s, want);
+        }
+    }
 
     #[test]
     fn parse_server_config_full() {
@@ -355,7 +414,7 @@ mod tests {
     }
 
     const GOOD: &str = "0123456789abcdef0123456789abcdef";
-    /// A well-formed pin (of `turbo-tests/tests/static/server_cert.pem`).
+    /// A well-formed pin (of `turbo/tests/fixtures/server_cert.pem`).
     const GOOD_PIN: &str = "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=";
     /// A second well-formed pin (key-rotation entry; matches nothing here).
     const OTHER_PIN: &str = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

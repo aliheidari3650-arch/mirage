@@ -15,15 +15,47 @@ use crate::config::ObfuscationConfig;
 use crate::network::packet::Packet;
 use crate::Result;
 use bytes::Bytes;
+use ipnet::IpNet;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::Notify;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, info, warn};
 
 use super::connection;
 use super::{ConnectionQueues, SessionQueues};
+
+/// Per-connection authentication state shared between the QUIC accept loop and
+/// stream handlers: the flag plus a wake-up for a loop waiting on it.
+#[derive(Default)]
+pub struct ConnAuth {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl ConnAuth {
+    /// Marks the connection authenticated (Release) and wakes the accept loop.
+    pub fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Wakes the accept loop to re-evaluate (e.g. a stream ended). The permit
+    /// is stored when nobody waits, so a wake-up is never lost.
+    pub fn wake(&self) {
+        self.notify.notify_one();
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
 
 /// Handles a single client connection after the transport layer (TLS/QUIC) is established.
 ///
@@ -38,7 +70,8 @@ use super::{ConnectionQueues, SessionQueues};
 ///
 /// `pre_auth_permit` is the TCP listener's pre-auth slot (F-01): it is held
 /// through authentication and released as soon as it succeeds. QUIC passes
-/// `None`.
+/// `None`. `on_authenticated` is set (Release) right after successful
+/// authentication, before the relay starts.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_authenticated_stream<S>(
     stream: S,
@@ -52,6 +85,7 @@ pub async fn handle_authenticated_stream<S>(
     obfuscation: ObfuscationConfig,
     inner_key: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
+    on_authenticated: Option<Arc<ConnAuth>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -62,17 +96,33 @@ where
     // Authenticate and retrieve streams back. Every peer await inside is
     // bounded by the auth timeout; the overall deadline is a backstop so
     // the pre-auth slot (F-01) can never be pinned by the peer.
-    let (
-        username,
-        client_address,
-        client_address_v6,
-        session_id,
-        inner_nonces,
-        read_half,
-        write_half,
-    ) = match tokio::time::timeout(
+    let lookup = |id: &[u8; 8], user: &str| {
+        session_queues
+            .get(id)
+            .filter(|c| c.owner == user && c.connection_count.load(Ordering::Acquire) > 0)
+            .map(|c| (c.client_address, c.client_address_v6))
+    };
+    // Flag the connection authenticated immediately BEFORE the Authenticated
+    // reply is written, after all credential checks passed (never for a
+    // rejected login), so the client can never observe a reply while the flag
+    // is unset. It is deliberately NOT cleared if the reply write then fails
+    // or the join re-check below finds the session gone: the credentials were
+    // valid, and clearing could un-authenticate a connection whose other
+    // stream already authenticated.
+    let mark_authenticated = || {
+        if let Some(state) = &on_authenticated {
+            state.set();
+        }
+    };
+    let outcome = match tokio::time::timeout(
         auth_server.authentication_deadline(),
-        auth_server.handle_authentication(read_half, write_half),
+        auth_server.authenticate_guarded_with(
+            read_half,
+            write_half,
+            Some(&address_pool),
+            Some(&lookup),
+            Some(&mark_authenticated),
+        ),
     )
     .await
     .unwrap_or_else(|_| Err(crate::error::AuthError::Timeout.into()))
@@ -87,10 +137,27 @@ where
             return Err(e);
         }
     };
+    let crate::auth::server_auth::AuthOutcome {
+        username,
+        client_address,
+        client_address_v6,
+        session_id,
+        nonces: inner_nonces,
+        reader: read_half,
+        writer: write_half,
+        reservation,
+        is_join,
+    } = outcome;
 
     // Authenticated: the connection leaves the bounded pre-auth phase and
     // frees its pre-auth slot (a failed auth returned above, dropping it).
     drop(pre_auth_permit);
+    // Signal the caller (QUIC connection tracking) that authentication
+    // succeeded, independent of how the relay later ends. Already set by the
+    // pre-reply hook; repeat calls are harmless, so this is a backstop.
+    if let Some(state) = &on_authenticated {
+        state.set();
+    }
 
     info!(
         "{} connection established: user = {}, client address = {}, remote address = {}, session_id = {:02x?}",
@@ -101,24 +168,63 @@ where
         session_id,
     );
 
-    // Connection pooling logic
-    let (connection_receiver, connection_count) = if let Some(context) =
-        session_queues.get(&session_id)
-    {
+    // Connection pooling logic: atomically claim a live slot while holding the
+    // session_queues lookup guard so secondary join and last-connection
+    // teardown are strictly ordered.
+    let existing = try_claim_session(&session_queues, &session_id, &username);
+    if is_join && existing.is_none() {
+        // The session vanished, began tearing down (connection_count == 0), or
+        // changed owner between the lookup right before the reply and now; the
+        // client saw `Authenticated` and then sees the connection close (tiny
+        // window, retryable).
+        return Err(crate::error::AuthError::InvalidCredentials.into());
+    }
+    // A join uses the session's own addresses, not the placeholders.
+    let (client_address, client_address_v6) = match &existing {
+        Some((c, _)) => (c.client_address, c.client_address_v6),
+        None => (client_address, client_address_v6),
+    };
+    let slot_guard: Option<SlotGuard>;
+    let (connection_receiver, connection_count) = if let Some((context, prev)) = existing {
         info!(
             "Secondary {} connection joining session {:02x?}",
             protocol_label, session_id
         );
+        debug!(
+            "Session {:02x?} connection count: {} -> {}",
+            session_id,
+            prev,
+            prev + 1
+        );
+
+        // The claimed slot is released by this guard on every exit path,
+        // including cancellation of this future at the await below.
+        let guard = SlotGuard {
+            conn_count: context.connection_count.clone(),
+            session_id,
+            client_address,
+            client_address_v6,
+            connection_queues: connection_queues.clone(),
+            session_queues: session_queues.clone(),
+            address_pool: address_pool.clone(),
+        };
+        slot_guard = Some(guard);
 
         // Create a dedicated channel for this connection's downlink traffic
         let (conn_sender, conn_receiver) = channel::<Bytes>(crate::constants::PACKET_CHANNEL_SIZE);
 
-        // Register this connection with the session dispatcher
+        // Register this connection with the session dispatcher. If the
+        // dispatcher has already exited, release the slot we just claimed
+        // (running full cleanup if we were the last holder) and fail instead
+        // of installing stale connection_queues entries.
         if let Err(e) = context.register_tx.send(conn_sender).await {
             warn!(
-                "Failed to register secondary {} connection to session: {}",
-                protocol_label, e
+                "Failed to register secondary {} connection to session {:02x?}: {}",
+                protocol_label, session_id, e
             );
+            return Err(crate::TurboError::system(format!(
+                "Failed to register secondary {protocol_label} connection to session: {e}"
+            )));
         }
 
         // Update connection_queues to point to the main session packet_tx
@@ -127,15 +233,6 @@ where
         if let Some(v6) = client_address_v6 {
             connection_queues.insert(v6.addr(), context.packet_tx.clone());
         }
-
-        // Increment connection count
-        let prev = context.connection_count.fetch_add(1, Ordering::Relaxed);
-        debug!(
-            "Session {:02x?} connection count: {} -> {}",
-            session_id,
-            prev,
-            prev + 1
-        );
 
         (Some(conn_receiver), context.connection_count.clone())
     } else {
@@ -168,6 +265,9 @@ where
             packet_tx: packet_tx.clone(),
             register_tx,
             connection_count: connection_count.clone(),
+            owner: username.clone(),
+            client_address,
+            client_address_v6,
         };
 
         let client_ip = client_address.addr();
@@ -176,6 +276,21 @@ where
             connection_queues.insert(v6.addr(), packet_tx);
         }
         session_queues.insert(session_id, context);
+        // No await between the insert and the guard: from here on the guard
+        // owns the teardown (and thus the address release).
+        slot_guard = Some(SlotGuard {
+            conn_count: connection_count.clone(),
+            session_id,
+            client_address,
+            client_address_v6,
+            connection_queues: connection_queues.clone(),
+            session_queues: session_queues.clone(),
+            address_pool: address_pool.clone(),
+        });
+        // Session installed: its teardown now releases the addresses.
+        if let Some(r) = reservation {
+            r.commit();
+        }
 
         (Some(conn_receiver), connection_count)
     };
@@ -213,19 +328,117 @@ where
         );
     }
 
+    // Release the slot (last connection tears the session down).
+    drop(slot_guard);
+
+    relay_result
+}
+
+/// Owns one claimed connection slot of a session. Dropping it (normal end,
+/// early return, panic, or the handler future being cancelled at an await)
+/// releases the slot and runs full teardown if it was the last one.
+struct SlotGuard {
+    conn_count: Arc<AtomicUsize>,
+    session_id: [u8; 8],
+    client_address: IpNet,
+    client_address_v6: Option<IpNet>,
+    connection_queues: ConnectionQueues,
+    session_queues: SessionQueues,
+    address_pool: Arc<AddressPool>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        release_connection_slot(
+            &self.conn_count,
+            &self.session_id,
+            self.client_address,
+            self.client_address_v6,
+            &self.connection_queues,
+            &self.session_queues,
+            &self.address_pool,
+        );
+    }
+}
+
+/// Atomically claims a live connection slot on an existing session owned by
+/// `username` while holding the `session_queues` lookup guard.
+///
+/// If the session does not exist, belongs to another user, or is already
+/// tearing down (`connection_count == 0`), the claim loop returns `None` and
+/// this returns `None` so the caller treats the session as vanished.
+fn try_claim_session(
+    session_queues: &SessionQueues,
+    session_id: &[u8; 8],
+    username: &str,
+) -> Option<(SessionContext, usize)> {
+    let guard = session_queues.get(session_id)?;
+    if guard.owner != username {
+        return None;
+    }
+    let mut prev = guard.connection_count.load(Ordering::Acquire);
+    loop {
+        if prev == 0 {
+            return None;
+        }
+        match guard.connection_count.compare_exchange_weak(
+            prev,
+            prev + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+    Some((guard.clone(), prev))
+}
+
+/// Decrements a session's connection count and performs full session teardown
+/// when the last live connection exits (`remaining == 0`).
+fn release_connection_slot(
+    conn_count: &Arc<AtomicUsize>,
+    session_id: &[u8; 8],
+    client_address: IpNet,
+    client_address_v6: Option<IpNet>,
+    connection_queues: &ConnectionQueues,
+    session_queues: &SessionQueues,
+    address_pool: &AddressPool,
+) {
+    let client_ip = client_address.addr();
     // Cleanup on disconnect: decrement connection count
     // Only the LAST connection to exit performs full cleanup
-    let remaining = conn_count.fetch_sub(1, Ordering::Relaxed) - 1;
+    let remaining = conn_count.fetch_sub(1, Ordering::AcqRel) - 1;
     if remaining == 0 {
-        connection_queues.remove(&client_ip);
-        address_pool.release_address(&client_ip);
+        // Remove the session entry first, and only if it is still OURS: a
+        // fresh primary may have reused this session id after the count hit 0
+        // (try_claim_session refuses count == 0), and must not be torn down.
+        session_queues.remove_if(session_id, |_, v| {
+            Arc::ptr_eq(&v.connection_count, conn_count)
+        });
 
+        // A replacement session may be using the same address; never remove
+        // its queue or release its IP. Only addresses no other live session
+        // claims are released.
+        let held_by_other = |ip: &std::net::IpAddr| {
+            session_queues.iter().any(|e| {
+                !Arc::ptr_eq(&e.connection_count, conn_count)
+                    && e.connection_count.load(Ordering::Acquire) > 0
+                    && (e.client_address.addr() == *ip
+                        || e.client_address_v6.is_some_and(|v| v.addr() == *ip))
+            })
+        };
+        if !held_by_other(&client_ip) {
+            connection_queues.remove(&client_ip);
+            address_pool.release_address(&client_ip);
+        }
         if let Some(v6) = client_address_v6 {
-            connection_queues.remove(&v6.addr());
-            address_pool.release_address(&v6.addr());
+            if !held_by_other(&v6.addr()) {
+                connection_queues.remove(&v6.addr());
+                address_pool.release_address(&v6.addr());
+            }
         }
 
-        session_queues.remove(&session_id);
         info!(
             "Last connection for {} disconnected, session {:02x?} cleaned up",
             client_ip, session_id
@@ -236,6 +449,399 @@ where
             client_ip, remaining, session_id
         );
     }
+}
 
-    relay_result
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::stream::{AuthMessage, AuthStream};
+    use crate::auth::ServerAuthenticator;
+    use crate::error::AuthError;
+    use async_trait::async_trait;
+    use dashmap::DashMap;
+    use serde_json::Value;
+    use std::time::Duration;
+
+    struct StaticAuthenticator {
+        username: String,
+    }
+
+    #[async_trait]
+    impl ServerAuthenticator for StaticAuthenticator {
+        async fn authenticate_user(
+            &self,
+            _authentication_payload: Value,
+            _skip_ip_allocation: bool,
+            _allow_v6_primary: bool,
+        ) -> Result<(String, IpNet, Option<IpNet>)> {
+            Ok((self.username.clone(), IpNet::default(), None))
+        }
+    }
+
+    fn make_session(
+        owner: &str,
+        client_address: IpNet,
+        count: usize,
+    ) -> (
+        SessionContext,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        tokio::sync::mpsc::Receiver<Sender<Bytes>>,
+    ) {
+        let (packet_tx, packet_rx) = channel::<Bytes>(8);
+        let (register_tx, register_rx) = channel::<Sender<Bytes>>(8);
+        let ctx = SessionContext {
+            packet_tx,
+            register_tx,
+            connection_count: Arc::new(AtomicUsize::new(count)),
+            owner: owner.to_owned(),
+            client_address,
+            client_address_v6: None,
+        };
+        (ctx, packet_rx, register_rx)
+    }
+
+    #[test]
+    fn try_claim_session_rejects_tearing_down_and_wrong_owner() {
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+        let session_id = [7u8; 8];
+        let client_addr: IpNet = "10.0.0.2/24".parse().unwrap();
+
+        // A session whose last connection has decremented connection_count to 0
+        // (teardown in progress, entry not yet removed) must not be joinable.
+        let (dying_ctx, _pkt_rx, _reg_rx) = make_session("alice", client_addr, 0);
+        let dying_count = dying_ctx.connection_count.clone();
+        session_queues.insert(session_id, dying_ctx);
+
+        assert!(try_claim_session(&session_queues, &session_id, "alice").is_none());
+        assert_eq!(dying_count.load(Ordering::Acquire), 0);
+
+        // A live session (count > 0) can be claimed by its owner, but not by
+        // another user.
+        let live_id = [8u8; 8];
+        let (live_ctx, _pkt_rx2, _reg_rx2) = make_session("alice", client_addr, 1);
+        let live_count = live_ctx.connection_count.clone();
+        session_queues.insert(live_id, live_ctx);
+
+        assert!(try_claim_session(&session_queues, &live_id, "bob").is_none());
+        assert_eq!(live_count.load(Ordering::Acquire), 1);
+
+        let (_, prev) = try_claim_session(&session_queues, &live_id, "alice")
+            .expect("live session owned by alice must be claimable");
+        assert_eq!(prev, 1);
+        assert_eq!(live_count.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn last_connection_teardown_does_not_remove_replacement_session() {
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let pool = AddressPool::new("10.0.0.1/24".parse().unwrap(), None);
+        let session_id = [11u8; 8];
+        let addr: IpNet = "10.0.0.2/24".parse().unwrap();
+
+        let (old_ctx, _p1, _r1) = make_session("alice", addr, 1);
+        let old_count = old_ctx.connection_count.clone();
+        // A replacement primary installed under the same id after the old
+        // session's count reached zero but before its entry was removed.
+        let (new_ctx, _p2, _r2) = make_session("alice", addr, 1);
+        let new_count = new_ctx.connection_count.clone();
+        session_queues.insert(session_id, new_ctx);
+
+        release_connection_slot(
+            &old_count,
+            &session_id,
+            addr,
+            None,
+            &connection_queues,
+            &session_queues,
+            &pool,
+        );
+        assert_eq!(old_count.load(Ordering::Acquire), 0);
+        assert!(session_queues.contains_key(&session_id));
+        assert_eq!(new_count.load(Ordering::Acquire), 1);
+        drop(old_ctx);
+    }
+
+    #[test]
+    fn non_owner_teardown_keeps_replacement_queue_and_address() {
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let pool = AddressPool::new("10.0.0.1/24".parse().unwrap(), None);
+        let session_id = [12u8; 8];
+        let addr: IpNet = "10.0.0.2/24".parse().unwrap();
+        assert!(pool.try_reserve(addr.addr()).is_some());
+
+        let (old_ctx, _p1, _r1) = make_session("alice", addr, 1);
+        let old_count = old_ctx.connection_count.clone();
+        let (new_ctx, _p2, _r2) = make_session("alice", addr, 1);
+        connection_queues.insert(addr.addr(), new_ctx.packet_tx.clone());
+        session_queues.insert(session_id, new_ctx);
+
+        release_connection_slot(
+            &old_count,
+            &session_id,
+            addr,
+            None,
+            &connection_queues,
+            &session_queues,
+            &pool,
+        );
+        assert!(connection_queues.contains_key(&addr.addr()));
+        assert!(
+            pool.try_reserve(addr.addr()).is_none(),
+            "replacement's address must stay reserved"
+        );
+        drop(old_ctx);
+    }
+
+    #[test]
+    fn non_owner_teardown_keeps_replacement_v6_queue_and_address() {
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let pool = AddressPool::new(
+            "10.0.0.1/24".parse().unwrap(),
+            Some("fd00::1/64".parse().unwrap()),
+        );
+        let session_id = [14u8; 8];
+        let addr: IpNet = "10.0.0.2/24".parse().unwrap();
+        let addr6: IpNet = "fd00::2/64".parse().unwrap();
+        assert!(pool.try_reserve(addr6.addr()).is_some());
+
+        let (mut old_ctx, _p1, _r1) = make_session("alice", addr, 1);
+        old_ctx.client_address_v6 = Some(addr6);
+        let old_count = old_ctx.connection_count.clone();
+        // The replacement holds the same v6 address (different v4).
+        let (mut new_ctx, _p2, _r2) = make_session("alice", "10.0.0.3/24".parse().unwrap(), 1);
+        new_ctx.client_address_v6 = Some(addr6);
+        connection_queues.insert(addr6.addr(), new_ctx.packet_tx.clone());
+        session_queues.insert(session_id, new_ctx);
+
+        release_connection_slot(
+            &old_count,
+            &session_id,
+            addr,
+            Some(addr6),
+            &connection_queues,
+            &session_queues,
+            &pool,
+        );
+        assert!(connection_queues.contains_key(&addr6.addr()));
+        assert!(
+            pool.try_reserve(addr6.addr()).is_none(),
+            "replacement's v6 address must stay reserved"
+        );
+        drop(old_ctx);
+    }
+
+    #[tokio::test]
+    async fn cancelled_join_releases_claimed_slot() {
+        let session_id = [13u8; 8];
+        let client_addr: IpNet = "10.0.0.2/24".parse().unwrap();
+        let address_pool = Arc::new(AddressPool::new("10.0.0.1/24".parse().unwrap(), None));
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+        let (ctx, _pkt_rx, _reg_rx) = make_session("alice", client_addr, 1);
+        let count = ctx.connection_count.clone();
+        session_queues.insert(session_id, ctx);
+
+        let auth_server = Arc::new(AuthServer::new(
+            Box::new(StaticAuthenticator {
+                username: "alice".to_owned(),
+            }),
+            "10.0.0.1/24".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+            false,
+        ));
+        let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut client_auth = AuthStream::new(cr, cw);
+        let client_task = tokio::spawn(async move {
+            client_auth
+                .send_message(AuthMessage::Authenticate {
+                    payload: serde_json::json!({"username": "alice"}),
+                    session_id: Some(session_id),
+                    inner_nonce: None,
+                    capabilities: 0,
+                })
+                .await
+                .unwrap();
+            let _ = client_auth.recv_message().await;
+            std::future::pending::<()>().await;
+        });
+
+        let sq = session_queues.clone();
+        let handler = tokio::spawn(handle_authenticated_stream(
+            server_io,
+            "127.0.0.1:40002".parse().unwrap(),
+            "TCP",
+            auth_server,
+            ingress_tx,
+            connection_queues,
+            sq,
+            address_pool,
+            ObfuscationConfig::default(),
+            None,
+            None,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count.load(Ordering::Acquire) != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("join claimed a slot");
+        handler.abort();
+        let _ = handler.await;
+        assert_eq!(count.load(Ordering::Acquire), 1, "slot leaked on cancel");
+        assert!(session_queues.contains_key(&session_id));
+        client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_authenticated_stream_cannot_join_tearing_down_session() {
+        let session_id = [9u8; 8];
+        let client_addr: IpNet = "10.0.0.2/24".parse().unwrap();
+        let address_pool = Arc::new(AddressPool::new("10.0.0.1/24".parse().unwrap(), None));
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+
+        let (dying_ctx, _pkt_rx, _reg_rx) = make_session("alice", client_addr, 0);
+        let dying_count = dying_ctx.connection_count.clone();
+        session_queues.insert(session_id, dying_ctx);
+
+        let auth_server = Arc::new(AuthServer::new(
+            Box::new(StaticAuthenticator {
+                username: "alice".to_owned(),
+            }),
+            "10.0.0.1/24".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+            false,
+        ));
+        let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut client_auth = AuthStream::new(cr, cw);
+
+        let client_task = tokio::spawn(async move {
+            client_auth
+                .send_message(AuthMessage::Authenticate {
+                    payload: serde_json::json!({"username": "alice"}),
+                    session_id: Some(session_id),
+                    inner_nonce: None,
+                    capabilities: 0,
+                })
+                .await
+                .unwrap();
+            client_auth.recv_message().await
+        });
+
+        let result = handle_authenticated_stream(
+            server_io,
+            "127.0.0.1:40000".parse().unwrap(),
+            "TCP",
+            auth_server,
+            ingress_tx,
+            connection_queues.clone(),
+            session_queues,
+            address_pool,
+            ObfuscationConfig::default(),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::TurboError::Auth(AuthError::InvalidCredentials))
+            ),
+            "expected InvalidCredentials when joining a tearing-down session, got: {result:?}"
+        );
+        assert_eq!(dying_count.load(Ordering::Acquire), 0);
+        assert!(connection_queues.is_empty());
+
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn secondary_join_with_dead_dispatcher_rolls_back_and_errors() {
+        let session_id = [10u8; 8];
+        let client_addr: IpNet = "10.0.0.3/24".parse().unwrap();
+        let address_pool = Arc::new(AddressPool::new("10.0.0.1/24".parse().unwrap(), None));
+        let connection_queues: ConnectionQueues = Arc::new(DashMap::new());
+        let session_queues: SessionQueues = Arc::new(DashMap::new());
+
+        // Drop `reg_rx` so `register_tx.send` fails as if the dispatcher exited.
+        let (ctx, _pkt_rx, reg_rx) = make_session("alice", client_addr, 1);
+        drop(reg_rx);
+        let conn_count = ctx.connection_count.clone();
+        session_queues.insert(session_id, ctx);
+
+        let auth_server = Arc::new(AuthServer::new(
+            Box::new(StaticAuthenticator {
+                username: "alice".to_owned(),
+            }),
+            "10.0.0.1/24".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+            false,
+        ));
+        let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_io);
+        let mut client_auth = AuthStream::new(cr, cw);
+
+        let client_task = tokio::spawn(async move {
+            client_auth
+                .send_message(AuthMessage::Authenticate {
+                    payload: serde_json::json!({"username": "alice"}),
+                    session_id: Some(session_id),
+                    inner_nonce: None,
+                    capabilities: 0,
+                })
+                .await
+                .unwrap();
+            let _ = client_auth.recv_message().await;
+        });
+
+        let result = handle_authenticated_stream(
+            server_io,
+            "127.0.0.1:40001".parse().unwrap(),
+            "TCP",
+            auth_server,
+            ingress_tx,
+            connection_queues.clone(),
+            session_queues.clone(),
+            address_pool,
+            ObfuscationConfig::default(),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(result.is_err(), "join must fail when dispatcher is dead");
+        assert_eq!(
+            conn_count.load(Ordering::Acquire),
+            1,
+            "connection_count must be rolled back on register failure"
+        );
+        assert!(
+            connection_queues.is_empty(),
+            "failed join must not insert stale connection_queues entries"
+        );
+        assert!(
+            session_queues.contains_key(&session_id),
+            "existing session entry must stay intact while primary connection remains"
+        );
+
+        let _ = client_task.await;
+    }
 }

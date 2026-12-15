@@ -2,14 +2,18 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use argon2::password_hash::SaltString;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ipnet::IpNet;
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 use crate::server::address_pool::AddressPool;
 use crate::{
@@ -29,7 +33,6 @@ pub struct UsersFileServerAuthenticator {
 /// Represents a user database for authentication
 pub struct UserDatabase {
     users: DashMap<String, User>,
-    hasher: Argon2<'static>,
 }
 
 /// Represents a user with authentication information
@@ -70,11 +73,16 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
         skip_ip_allocation: bool,
         allow_v6_primary: bool,
     ) -> Result<(String, IpNet, Option<IpNet>)> {
-        let payload: UsersFilePayload = serde_json::from_value(authentication_payload)
+        // `from_value` consumes the Value and moves its strings out (no
+        // copy); the payload zeroizes itself on drop (`ZeroizeOnDrop`).
+        let mut payload: UsersFilePayload = serde_json::from_value(authentication_payload)
             .map_err(|_| AuthError::InvalidPayload)?;
 
+        // Move (not clone) the password out of the payload into a
+        // zeroizing wrapper: no second plaintext copy is created.
+        let password = Zeroizing::new(std::mem::take(&mut payload.password));
         self.user_database
-            .authenticate(&payload.username, payload.password.clone())
+            .authenticate(&payload.username, password)
             .await?;
 
         // If we are just verifying authentication for a parallel connection,
@@ -206,10 +214,7 @@ impl UserDatabase {
     /// ### Arguments
     /// - `users` - a map of users (username -> `User`)
     pub fn new(users: DashMap<String, User>) -> Self {
-        Self {
-            users,
-            hasher: Argon2::default(),
-        }
+        Self { users }
     }
 
     /// Authenticates the given user credentials.
@@ -219,21 +224,110 @@ impl UserDatabase {
     /// * `password` - The password to verify
     ///
     /// # Errors
-    /// Returns `AuthError::UserNotFound` if the user doesn't exist
-    /// Returns `AuthError::InvalidCredentials` if the password is incorrect
+    /// Returns `AuthError::InvalidCredentials` if the user doesn't exist or the
+    /// password is incorrect (indistinguishable by design)
     /// Returns `AuthError::PasswordHashingFailed` if password verification fails
-    pub async fn authenticate(&self, username: &str, password: String) -> Result<()> {
-        let user = self.users.get(username).ok_or(AuthError::UserNotFound)?;
+    pub async fn authenticate(&self, username: &str, password: Zeroizing<String>) -> Result<()> {
+        // The password is wiped when this guard drops, wherever it ends up.
+        // An unknown user is verified against a fixed dummy hash so the miss
+        // path costs the same Argon2 work as a wrong password, and returns
+        // the same error: neither timing nor the error reveals which
+        // usernames exist.
+        let stored = self.users.get(username).map(|u| u.password_hash.clone());
 
-        let password_hash =
-            PasswordHash::new(&user.password_hash).map_err(|_| AuthError::PasswordHashingFailed)?;
-
-        self.hasher
-            .verify_password(password.as_bytes(), &password_hash)
-            .map_err(|_| AuthError::InvalidCredentials)?;
-
-        Ok(())
+        // Argon2 is deliberately expensive: keep it off the async workers, and
+        // bound how many run at once (see `run_hash_job`).
+        run_hash_job(hash_limiter(), HASH_QUEUE_WAIT, move || {
+            let hash_str: &str = match stored.as_deref() {
+                Some(h) => h,
+                None => dummy_hash(),
+            };
+            let hash = match PasswordHash::new(hash_str) {
+                Ok(h) => h,
+                Err(_) => {
+                    // Misconfigured stored hash: burn the same work, fail generically.
+                    let _ = verify_dummy(password.as_bytes());
+                    return Err(AuthError::InvalidCredentials);
+                }
+            };
+            let ok = Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok();
+            if ok && stored.is_some() {
+                Ok(())
+            } else {
+                Err(AuthError::InvalidCredentials)
+            }
+        })
+        .await?
+        .map_err(Into::into)
     }
+}
+
+/// How long a login waits for a free hashing slot before failing. Part of the
+/// bound on the unauthenticated auth exchange (see
+/// `AuthServer::authentication_deadline`).
+pub const HASH_QUEUE_WAIT: Duration = Duration::from_secs(2);
+
+/// Process-wide cap on concurrent Argon2 verifications (each uses ~19 MiB and
+/// a blocking thread).
+fn hash_limiter() -> &'static Arc<Semaphore> {
+    static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        Arc::new(Semaphore::new(n))
+    })
+}
+
+/// Runs `job` on the blocking pool under a permit from `limiter`.
+///
+/// The owned permit is acquired before spawning and moved into the closure, so
+/// it is held until the hash work really finishes, even if the awaiting
+/// future (e.g. on an auth timeout) is dropped. Callers therefore cannot
+/// queue unbounded blocking jobs. If no slot frees within `wait`, fails fast
+/// with `AuthError::Timeout`, independent of the username or password.
+async fn run_hash_job<T, F>(
+    limiter: &Arc<Semaphore>,
+    wait: Duration,
+    job: F,
+) -> std::result::Result<T, AuthError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = match tokio::time::timeout(wait, limiter.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(AuthError::PasswordHashingFailed),
+        Err(_) => return Err(AuthError::Timeout),
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| AuthError::PasswordHashingFailed)
+}
+
+/// A valid Argon2id hash (default params) of an unguessable constant, used to
+/// equalise the unknown-user path. Computed once.
+fn dummy_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let salt = SaltString::encode_b64(b"turbo-dummy-salt").expect("valid salt");
+        Argon2::default()
+            .hash_password(b"turbo-dummy-password-not-a-secret", &salt)
+            .expect("dummy hash")
+            .to_string()
+    })
+}
+
+fn verify_dummy(password: &[u8]) -> bool {
+    PasswordHash::new(dummy_hash())
+        .map(|h| Argon2::default().verify_password(password, &h).is_ok())
+        .unwrap_or(false)
 }
 
 /// Loads the contents of a file with users and their password hashes into a map.
@@ -267,27 +361,110 @@ pub fn load_users_file(users_file: &Path) -> Result<DashMap<String, User>> {
 /// * `users_file` - Path to the users file
 /// * `users` - A map of users (username -> `User`)
 ///
+/// If `users_file` is a symlink the save is refused (`StoreUnavailable`)
+/// instead of silently replacing the link with a regular file; point the
+/// configuration at the real path. Stale `.<name>.tmp.<32 hex>` temp files left
+/// by a crashed save are removed first.
+///
 /// # Errors
 /// Returns `AuthError::StoreUnavailable` if the file cannot be written
 pub fn save_users_file(users_file: &Path, users: DashMap<String, User>) -> Result<()> {
-    if users_file.exists() {
-        fs::remove_file(users_file).map_err(|_| AuthError::StoreUnavailable)?;
+    fn write_entries(file: &File, users: &DashMap<String, User>) -> std::io::Result<()> {
+        let mut writer = BufWriter::new(file);
+        for entry in users.iter() {
+            writer.write_all(
+                format!("{}:{}\n", entry.key(), entry.value().password_hash).as_bytes(),
+            )?;
+        }
+        writer.flush()?;
+        drop(writer);
+        file.sync_all()
     }
 
-    let file = File::create(users_file).map_err(|_| AuthError::StoreUnavailable)?;
-    let mut writer = BufWriter::new(file);
+    let unavailable = |_| AuthError::StoreUnavailable;
+    let dir = match users_file.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    // Unpredictable suffix (128 random bits) so the temp path cannot be guessed
+    // or pre-planted by another local user.
+    let mut rnd = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut rnd);
+    let name = users_file.file_name().ok_or(AuthError::StoreUnavailable)?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp.{}", hex::encode(rnd)));
+    let tmp = dir.join(tmp_name);
 
-    for (username, user) in users {
-        writer
-            .write_all(format!("{username}:{}\n", user.password_hash).as_bytes())
-            .map_err(|_| AuthError::StoreUnavailable)?;
+    if fs::symlink_metadata(users_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::error!(
+            "refusing to save users file {}: it is a symlink",
+            users_file.display()
+        );
+        return Err(AuthError::StoreUnavailable.into());
     }
+    remove_stale_temp_files(&dir, name);
 
+    // create_new (O_EXCL) refuses to follow a symlink or reuse an existing file.
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&tmp).map_err(unavailable)?;
+
+    let write_res = write_entries(&file, &users);
+    // Close the file handle before rename/remove_file (required on Windows
+    // and strict filesystems).
+    drop(file);
+
+    if write_res.is_err() || fs::rename(&tmp, users_file).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(AuthError::StoreUnavailable.into());
+    }
+    // Persist the rename itself: fsync the containing directory (Unix).
+    #[cfg(unix)]
+    if let Err(e) = File::open(&dir).and_then(|d| d.sync_all()) {
+        tracing::warn!("users file saved but directory fsync failed: {e}");
+    }
     Ok(())
+}
+
+/// Removes crash-leftover `.<name>.tmp.<32 hex>` files (regular files only,
+/// never following links) from `dir`.
+fn remove_stale_temp_files(dir: &Path, name: &std::ffi::OsStr) {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(name);
+    prefix.push(".tmp.");
+    let Some(prefix) = prefix.to_str() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = file_name.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::run_hash_job;
     use crate::auth::ServerAuthenticator;
     use crate::config::{AuthType, ServerAuthenticationConfig};
     use crate::server::address_pool::AddressPool;
@@ -298,7 +475,11 @@ mod tests {
     use ipnet::IpNet;
     use rand_core::OsRng;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+    use zeroize::Zeroizing;
 
     #[tokio::test]
     async fn test_authentication() {
@@ -316,7 +497,7 @@ mod tests {
 
         let user_db = UserDatabase::new(users);
         user_db
-            .authenticate(&username, password)
+            .authenticate(&username, Zeroizing::new(password))
             .await
             .expect("Credentials are valid");
     }
@@ -480,5 +661,115 @@ mod tests {
             .unwrap();
         assert!(primary.addr().is_ipv4());
         assert!(secondary.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_user_and_wrong_password_return_the_same_error() {
+        let users: DashMap<String, User> = DashMap::new();
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = Argon2::default().hash_password(b"pw", &salt).unwrap();
+        users.insert("u".into(), User::new("u".into(), hash.to_string()));
+        let db = UserDatabase::new(users);
+        let e1 = db
+            .authenticate("nobody", Zeroizing::new("pw".to_string()))
+            .await
+            .unwrap_err();
+        let e2 = db
+            .authenticate("u", Zeroizing::new("wrong".to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(e1.to_string(), e2.to_string());
+        assert!(db
+            .authenticate("u", Zeroizing::new("pw".to_string()))
+            .await
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_users_file_is_private_atomic_and_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users");
+        std::fs::write(&path, "old:x\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let users: DashMap<String, User> = DashMap::new();
+        users.insert("a".into(), User::new("a".into(), "h".into()));
+        super::save_users_file(&path, users).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a:h\n");
+        // No temp files left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_users_file_refuses_symlink_and_cleans_stale_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, "x:y\n").unwrap();
+        let link = dir.path().join("users");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let users: DashMap<String, User> = DashMap::new();
+        assert!(super::save_users_file(&link, users).is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "x:y\n");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let path = dir.path().join("db");
+        let stale = dir.path().join(format!(".db.tmp.{}", "ab".repeat(16)));
+        let other = dir.path().join(".db.tmp.notahexsuffix");
+        std::fs::write(&stale, "secret").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        let users: DashMap<String, User> = DashMap::new();
+        users.insert("a".into(), User::new("a".into(), "h".into()));
+        super::save_users_file(&path, users).unwrap();
+        assert!(!stale.exists());
+        assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn hash_limiter_caps_concurrency_and_holds_permit_after_drop() {
+        let limiter = Arc::new(Semaphore::new(1));
+        let running = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let r = running.clone();
+        // Start a job, then drop the awaiting future: the permit must stay held.
+        let first = tokio::spawn({
+            let limiter = limiter.clone();
+            async move {
+                run_hash_job(&limiter, Duration::from_secs(1), move || {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.recv();
+                })
+                .await
+            }
+        });
+        while running.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        first.abort();
+        let _ = first.await;
+        assert_eq!(limiter.available_permits(), 0, "permit held by the closure");
+
+        // Saturated: a new job fails fast instead of queueing.
+        let second = run_hash_job(&limiter, Duration::from_millis(50), || ()).await;
+        assert!(matches!(second, Err(crate::error::AuthError::Timeout)));
+
+        // Once the work finishes the permit is returned.
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while limiter.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("permit released after job completes");
+        assert!(run_hash_job(&limiter, Duration::from_millis(50), || 7)
+            .await
+            .is_ok());
     }
 }

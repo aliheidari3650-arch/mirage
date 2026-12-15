@@ -4,7 +4,12 @@
 //! handshake with clients over TLS streams.
 
 use ipnet::IpNet;
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::server::address_pool::AddressPool;
+use crate::users_file::HASH_QUEUE_WAIT;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::debug;
 
@@ -66,14 +71,24 @@ impl AuthServer {
         self.auth_timeout
     }
 
-    /// Upper bound for a whole [`Self::handle_authentication`] call.
+    /// Upper bound for a whole [`Self::authenticate_guarded`] call.
     ///
-    /// Every await on the peer inside it (one receive, one reply) is
-    /// already bounded by [`Self::auth_timeout`]; this covers both plus the
-    /// credential check, and is what callers that hold a pre-auth slot
-    /// (F-01) use as a backstop deadline.
+    /// Callers hold a global pre-auth slot (F-01) for this long at most, so
+    /// it must be tight: an unauthenticated peer can drip bytes just inside
+    /// each per-message [`Self::auth_timeout`] (30 s by default) and would
+    /// otherwise pin the slot for several of them. The bound is
+    /// `2 x clamp(auth_timeout, 1 s, 10 s)` (the same clamp as the server's
+    /// pre-auth TLS handshake timeout: one allowance for the client's
+    /// `Authenticate` message, one for the reply write) plus
+    /// [`HASH_QUEUE_WAIT`] (the longest a login waits for an Argon2 slot),
+    /// i.e. at most 22 s. A legitimate login needs 1-2 round trips plus one
+    /// Argon2 verification (well under a second), so it fits comfortably;
+    /// the per-message `auth_timeout` still applies inside this bound.
     pub fn authentication_deadline(&self) -> Duration {
-        self.auth_timeout.saturating_mul(3)
+        self.auth_timeout
+            .clamp(Duration::from_secs(1), Duration::from_secs(10))
+            .saturating_mul(2)
+            + HASH_QUEUE_WAIT
     }
 
     /// Handles authentication for a client over a TLS stream.
@@ -111,129 +126,264 @@ impl AuthServer {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        let o = self
+            .authenticate_guarded(reader, writer, None, None)
+            .await?;
+        Ok((
+            o.username,
+            o.client_address,
+            o.client_address_v6,
+            o.session_id,
+            o.nonces,
+            o.reader,
+            o.writer,
+        ))
+    }
+
+    /// Like [`Self::handle_authentication`], with two server-side safeguards.
+    ///
+    /// * `address_pool`: addresses reserved for a new session are returned in
+    ///   [`AuthOutcome::reservation`], a guard that releases them on drop. If
+    ///   this future is cancelled or the reply fails, they are not leaked;
+    ///   the caller calls [`AddressReservation::commit`] once the session is
+    ///   installed (session teardown then owns the release).
+    /// * `session_lookup`: for a connection that asks to join an existing
+    ///   session, called with the session id and authenticated username. It
+    ///   returns the session's own addresses if the session exists and is
+    ///   owned by that user, else `None`; both unknown-session and wrong-owner
+    ///   get the same generic `Failed` reply.
+    pub async fn authenticate_guarded<R, W>(
+        &self,
+        reader: R,
+        writer: W,
+        address_pool: Option<&Arc<AddressPool>>,
+        session_lookup: Option<&SessionLookup<'_>>,
+    ) -> Result<AuthOutcome<R, W>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        self.authenticate_guarded_with(reader, writer, address_pool, session_lookup, None)
+            .await
+    }
+
+    /// [`Self::authenticate_guarded`] with a `before_reply` hook, called at
+    /// most once, immediately BEFORE the `Authenticated` reply is written
+    /// and only after every credential check (and the join lookup) has
+    /// passed; it never runs for a rejected authentication. Callers use it
+    /// to publish "this connection is authenticated" before the client can
+    /// observe the reply, so there is no window where the client is
+    /// authenticated but the flag is unset.
+    ///
+    /// The hook is NOT undone if the reply write then fails, or if the
+    /// caller's later join re-check finds the session gone: the credentials
+    /// were valid, and clearing could wrongly un-authenticate a connection
+    /// whose other stream already authenticated. That is accepted by design.
+    pub async fn authenticate_guarded_with<R, W>(
+        &self,
+        reader: R,
+        writer: W,
+        address_pool: Option<&Arc<AddressPool>>,
+        session_lookup: Option<&SessionLookup<'_>>,
+        before_reply: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<AuthOutcome<R, W>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let mut auth_stream = AuthStream::new(reader, writer);
 
         let message = auth_stream.recv_message_timeout(self.auth_timeout).await?;
 
-        let (username, client_address, client_address_v6, session_id, nonces) = match message {
-            AuthMessage::Authenticate {
-                payload,
-                session_id: existing_session,
-                inner_nonce,
-                capabilities,
-            } => {
-                // Fail closed: with inner encryption enabled the client MUST
-                // send a fresh per-connection nonce. A missing or malformed
-                // nonce (an old client without per-connection keys) is a hard
-                // error — never a silent plaintext fallback.
-                let client_nonce = if self.inner_encryption {
-                    match inner_nonce.as_deref().and_then(decode_inner_nonce) {
-                        Some(nonce) => Some(nonce),
-                        None => {
-                            let _ = auth_stream
-                                .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
-                                .await;
-                            return Err(TurboError::system(
-                                "inner encryption is enabled but the client did not send a \
+        let (username, client_address, client_address_v6, session_id, nonces, reservation, is_join) =
+            match message {
+                AuthMessage::Authenticate {
+                    payload,
+                    session_id: existing_session,
+                    inner_nonce,
+                    capabilities,
+                } => {
+                    // Scrubs the password strings from the payload on every
+                    // early return; handed to the authenticator by move below.
+                    let mut payload = ScrubbedPayload(payload);
+
+                    // Fail closed: with inner encryption enabled the client MUST
+                    // send a fresh per-connection nonce. A missing or malformed
+                    // nonce (an old client without per-connection keys) is a hard
+                    // error — never a silent plaintext fallback.
+                    let client_nonce = if self.inner_encryption {
+                        match inner_nonce.as_deref().and_then(decode_inner_nonce) {
+                            Some(nonce) => Some(nonce),
+                            None => {
+                                let _ = auth_stream
+                                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                                    .await;
+                                return Err(TurboError::system(
+                                    "inner encryption is enabled but the client did not send a \
                                  valid per-connection nonce (the client may be an older Turbo \
                                  version); refusing the connection",
-                            ));
+                                ));
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
 
-                // An IPv6-primary server can only hand a V6 tunnel address to
-                // a client that advertised it can install one. Older clients
-                // (no capability field) get the configured IPv4 secondary as
-                // their primary instead; without a V4 secondary there is no
-                // configuration they could use, so authentication is refused
-                // with a generic failure (the reason is logged at debug).
-                let supports_v6_primary = capabilities & CAPABILITY_IPV6_PRIMARY != 0;
-                let primary_is_v6 = matches!(self.server_address, IpNet::V6(_));
-                let v4_primary_fallback = primary_is_v6 && !supports_v6_primary;
-                if v4_primary_fallback && self.server_address_v6.is_none() {
-                    debug!(
+                    // An IPv6-primary server can only hand a V6 tunnel address to
+                    // a client that advertised it can install one. Older clients
+                    // (no capability field) get the configured IPv4 secondary as
+                    // their primary instead; without a V4 secondary there is no
+                    // configuration they could use, so authentication is refused
+                    // with a generic failure (the reason is logged at debug).
+                    let supports_v6_primary = capabilities & CAPABILITY_IPV6_PRIMARY != 0;
+                    let primary_is_v6 = matches!(self.server_address, IpNet::V6(_));
+                    let v4_primary_fallback = primary_is_v6 && !supports_v6_primary;
+                    if v4_primary_fallback && self.server_address_v6.is_none() {
+                        debug!(
                         "Rejecting client without the IPv6-primary capability: the server has an \
                          IPv6 primary tunnel network but no IPv4 secondary network to assign"
                     );
-                    let _ = auth_stream
-                        .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
-                        .await;
-                    return Err(AuthError::InvalidCredentials.into());
-                }
+                        let _ = auth_stream
+                            .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                            .await;
+                        return Err(AuthError::InvalidCredentials.into());
+                    }
 
-                let skip_ip_allocation = existing_session.is_some();
-                let (username, client_address_v4, client_address_v6) = self
-                    .authenticator
-                    .authenticate_user(payload, skip_ip_allocation, !v4_primary_fallback)
-                    .await?;
+                    // Fail closed: a join can only be validated (session exists and
+                    // is owned by this user) with a lookup. Without one, refuse
+                    // before spending any hashing work.
+                    if existing_session.is_some() && session_lookup.is_none() {
+                        debug!("Rejecting session join: no session lookup available");
+                        let _ = auth_stream
+                            .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                            .await;
+                        return Err(AuthError::InvalidCredentials.into());
+                    }
 
-                // Use existing session ID if parallel connection, else generate new one
-                let session_id = existing_session.unwrap_or_else(generate_session_id);
+                    let skip_ip_allocation = existing_session.is_some();
+                    let (username, mut client_address_v4, mut client_address_v6) = self
+                        .authenticator
+                        .authenticate_user(
+                            std::mem::take(&mut payload.0),
+                            skip_ip_allocation,
+                            !v4_primary_fallback,
+                        )
+                        .await?;
 
-                // For a legacy client on a V6-primary server the reply carries
-                // the V4 secondary network as the primary address (so both
-                // peers agree on a single-stack V4 session).
-                let (server_address, server_address_v6) = if v4_primary_fallback {
-                    debug!(
+                    // Armed guard for freshly reserved addresses (not for a join,
+                    // whose addresses are placeholders).
+                    let reservation = match (address_pool, skip_ip_allocation) {
+                        (Some(pool), false) => Some(AddressReservation::new(
+                            pool.clone(),
+                            std::iter::once(client_address_v4.addr())
+                                .chain(client_address_v6.map(|a| a.addr()))
+                                .collect(),
+                        )),
+                        _ => None,
+                    };
+
+                    // Use existing session ID if parallel connection, else generate new one
+                    let session_id = existing_session.unwrap_or_else(generate_session_id);
+
+                    // For a legacy client on a V6-primary server the reply carries
+                    // the V4 secondary network as the primary address (so both
+                    // peers agree on a single-stack V4 session).
+                    let (server_address, server_address_v6) = if v4_primary_fallback {
+                        debug!(
                         "Client lacks the IPv6-primary capability; assigning the IPv4 secondary \
                          network as its primary tunnel network"
                     );
+                        (
+                            self.server_address_v6
+                                .expect("checked above: V4 secondary is configured"),
+                            None,
+                        )
+                    } else {
+                        (self.server_address, self.server_address_v6)
+                    };
+
+                    // Fresh per-connection nonce for inner-encryption key derivation.
+                    let server_nonce = self.inner_encryption.then(generate_inner_nonce);
+
+                    // Done as late as possible (immediately before the reply) to keep the
+                    // window for the session vanishing as small as we can.
+                    // A join must target a live session owned by this same user.
+                    // This check necessarily runs AFTER the credential check:
+                    // the owner comparison needs the authenticated username,
+                    // which only a successful (Argon2) verification yields.
+                    // A wrong-owner or unknown-session join therefore still
+                    // costs one hash before the generic rejection; checking
+                    // ownership first is impossible without trusting the
+                    // unauthenticated claimed username.
+                    if let (Some(id), Some(lookup)) = (existing_session, session_lookup) {
+                        match lookup(&id, &username) {
+                            Some((v4, v6)) => {
+                                client_address_v4 = v4;
+                                client_address_v6 = v6;
+                            }
+                            None => {
+                                debug!("Rejecting session join: unknown session or owner mismatch");
+                                let _ = auth_stream
+                                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                                    .await;
+                                return Err(AuthError::InvalidCredentials.into());
+                            }
+                        }
+                    }
+                    // The session can still vanish between this lookup and the
+                    // handler's own re-check after the reply (a tiny window: only
+                    // the reply write sits in between); the handler then drops
+                    // the connection, so the client sees `Authenticated` followed
+                    // by a close and simply retries.
+
+                    // Every check passed: publish "authenticated" before the
+                    // client can see the reply (closes the reply/flag window).
+                    if let Some(hook) = before_reply {
+                        hook();
+                    }
+                    auth_stream
+                        .send_message_timeout(
+                            AuthMessage::Authenticated {
+                                client_address: client_address_v4,
+                                client_address_v6,
+                                server_address,
+                                server_address_v6,
+                                session_id,
+                                inner_nonce: server_nonce.map(|n| encode_inner_nonce(&n)),
+                            },
+                            self.auth_timeout,
+                        )
+                        .await?;
+
+                    let nonces = match (client_nonce, server_nonce) {
+                        (Some(client), Some(server)) => Some(ConnectionNonces { client, server }),
+                        // Inner encryption disabled: no nonce exchange happened.
+                        (None, None) => None,
+                        // Unreachable: both nonces are gated on `inner_encryption`.
+                        _ => unreachable!("nonce exchange must be symmetric"),
+                    };
+
                     (
-                        self.server_address_v6
-                            .expect("checked above: V4 secondary is configured"),
-                        None,
+                        username,
+                        client_address_v4,
+                        client_address_v6,
+                        session_id,
+                        nonces,
+                        reservation,
+                        skip_ip_allocation,
                     )
-                } else {
-                    (self.server_address, self.server_address_v6)
-                };
-
-                // Fresh per-connection nonce for inner-encryption key derivation.
-                let server_nonce = self.inner_encryption.then(generate_inner_nonce);
-
-                auth_stream
-                    .send_message_timeout(
-                        AuthMessage::Authenticated {
-                            client_address: client_address_v4,
-                            client_address_v6,
-                            server_address,
-                            server_address_v6,
-                            session_id,
-                            inner_nonce: server_nonce.map(|n| encode_inner_nonce(&n)),
-                        },
-                        self.auth_timeout,
-                    )
-                    .await?;
-
-                let nonces = match (client_nonce, server_nonce) {
-                    (Some(client), Some(server)) => Some(ConnectionNonces { client, server }),
-                    // Inner encryption disabled: no nonce exchange happened.
-                    (None, None) => None,
-                    // Unreachable: both nonces are gated on `inner_encryption`.
-                    _ => unreachable!("nonce exchange must be symmetric"),
-                };
-
-                (
-                    username,
-                    client_address_v4,
-                    client_address_v6,
-                    session_id,
-                    nonces,
-                )
-            }
-            _ => {
-                // Send failure message to client if authentication format is invalid
-                let _ = auth_stream
-                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
-                    .await;
-                return Err(AuthError::InvalidPayload.into());
-            }
-        };
+                }
+                _ => {
+                    // Send failure message to client if authentication format is invalid
+                    let _ = auth_stream
+                        .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                        .await;
+                    return Err(AuthError::InvalidPayload.into());
+                }
+            };
 
         let (reader, writer) = auth_stream.into_inner();
-        Ok((
+        Ok(AuthOutcome {
             username,
             client_address,
             client_address_v6,
@@ -241,7 +391,76 @@ impl AuthServer {
             nonces,
             reader,
             writer,
-        ))
+            reservation,
+            is_join,
+        })
+    }
+}
+
+/// Holds the raw authentication payload and zeroizes every string in it on
+/// drop, so a password does not linger in a payload that never reaches (or
+/// is not consumed by) the authenticator. The authenticator receives the
+/// value by move via `std::mem::take`, leaving `Null` behind.
+struct ScrubbedPayload(serde_json::Value);
+
+impl Drop for ScrubbedPayload {
+    fn drop(&mut self) {
+        super::stream::scrub_value(&mut self.0);
+        #[cfg(test)]
+        tests::DROP_SCRUBS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+/// Looks up a session for a join: `(session_id, username)` -> the session's
+/// addresses if it exists and is owned by `username`.
+pub type SessionLookup<'a> =
+    dyn Fn(&[u8; 8], &str) -> Option<(IpNet, Option<IpNet>)> + Send + Sync + 'a;
+
+/// Result of a successful [`AuthServer::authenticate_guarded`].
+pub struct AuthOutcome<R, W> {
+    pub username: String,
+    pub client_address: IpNet,
+    pub client_address_v6: Option<IpNet>,
+    pub session_id: [u8; 8],
+    pub nonces: Option<ConnectionNonces>,
+    pub reader: R,
+    pub writer: W,
+    /// Guard for newly reserved addresses (`None` for a join).
+    pub reservation: Option<AddressReservation>,
+    /// Whether this connection joins an existing session.
+    pub is_join: bool,
+}
+
+/// RAII guard over tunnel addresses reserved during authentication. Dropping
+/// it releases them to the pool unless [`Self::commit`] was called.
+pub struct AddressReservation {
+    pool: Arc<AddressPool>,
+    addresses: Vec<IpAddr>,
+    armed: bool,
+}
+
+impl AddressReservation {
+    pub fn new(pool: Arc<AddressPool>, addresses: Vec<IpAddr>) -> Self {
+        Self {
+            pool,
+            addresses,
+            armed: true,
+        }
+    }
+
+    /// The session is installed: its teardown now owns releasing the addresses.
+    pub fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AddressReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            for a in &self.addresses {
+                self.pool.release_address(a);
+            }
+        }
     }
 }
 
@@ -262,10 +481,14 @@ mod tests {
     use crate::auth::client_auth::AuthClient;
     use crate::auth::stream::{AuthMessage, AuthStream, CAPABILITY_IPV6_PRIMARY};
     use crate::auth::{ClientAuthenticator, ServerAuthenticator};
+    use crate::error::AuthError;
     use crate::transport::crypto::derive_connection_keys;
+    use crate::TurboError;
     use async_trait::async_trait;
     use serde_json::Value;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -291,6 +514,26 @@ mod tests {
             _skip_ip_allocation: bool,
             _allow_v6_primary: bool,
         ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
+            Ok((
+                "test-user".to_string(),
+                "10.0.0.2/32".parse().unwrap(),
+                None,
+            ))
+        }
+    }
+
+    /// Accepts any payload and counts how often it was invoked.
+    struct CountingAuthenticator(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ServerAuthenticator for CountingAuthenticator {
+        async fn authenticate_user(
+            &self,
+            _payload: Value,
+            _skip_ip_allocation: bool,
+            _allow_v6_primary: bool,
+        ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
             Ok((
                 "test-user".to_string(),
                 "10.0.0.2/32".parse().unwrap(),
@@ -507,10 +750,12 @@ mod tests {
                 .authenticate_secondary(client_read, client_write, session_id)
                 .await
         });
-        let (_, _, _, _, nonces, _, _) = server
-            .handle_authentication(server_read, server_write)
+        let lookup = |_: &[u8; 8], _: &str| Some(("10.0.0.9/24".parse().unwrap(), None));
+        let nonces = server
+            .authenticate_guarded(server_read, server_write, None, Some(&lookup))
             .await
-            .expect("secondary auth must succeed with inner encryption");
+            .expect("secondary auth must succeed with inner encryption")
+            .nonces;
 
         let (_, _, secondary_nonces) = client_handle
             .await
@@ -520,6 +765,44 @@ mod tests {
         let server_nonces = nonces.expect("server must return negotiated nonces");
         let client_nonces = secondary_nonces.expect("client must get nonces");
         assert_eq!(client_nonces, server_nonces);
+    }
+
+    /// `handle_authentication` has no session lookup, so a join must fail
+    /// closed instead of getting placeholder addresses.
+    #[tokio::test]
+    async fn join_without_session_lookup_fails_closed() {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = AuthServer::new(
+            Box::new(CountingAuthenticator(calls.clone())),
+            "10.0.0.1/32".parse().unwrap(),
+            None,
+            auth_timeout(),
+            false,
+        );
+
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let client_handle = tokio::spawn(async move {
+            client
+                .authenticate_secondary(client_read, client_write, [0x42u8; 8])
+                .await
+        });
+        let res = server
+            .handle_authentication(server_read, server_write)
+            .await;
+        match res {
+            Err(TurboError::Auth(AuthError::InvalidCredentials)) => {}
+            Err(other) => panic!("expected InvalidCredentials, got {other:?}"),
+            Ok(_) => panic!("join without a lookup must be rejected"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the authenticator (Argon2) must not run before the join is refused"
+        );
+        assert!(client_handle.await.unwrap().is_err());
     }
 
     fn make_family_server(primary: &str, secondary: Option<&str>) -> AuthServer {
@@ -690,5 +973,284 @@ mod tests {
             authenticate_with_capabilities(&server, CAPABILITY_IPV6_PRIMARY).await;
         assert!(result.is_ok());
         assert!(matches!(reply, AuthMessage::Authenticated { .. }));
+    }
+
+    /// Authenticator reserving a real address from a pool, like the users file one.
+    struct PoolAuthenticator(std::sync::Arc<crate::server::address_pool::AddressPool>);
+
+    #[async_trait]
+    impl ServerAuthenticator for PoolAuthenticator {
+        async fn authenticate_user(
+            &self,
+            _payload: Value,
+            skip_ip_allocation: bool,
+            _allow_v6_primary: bool,
+        ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
+            let user = "bob".to_string();
+            if skip_ip_allocation {
+                return Ok((user, ipnet::IpNet::default(), None));
+            }
+            Ok((user, self.0.allocate_dynamic_primary().unwrap(), None))
+        }
+    }
+
+    fn pool_server(
+        timeout: Duration,
+    ) -> (
+        AuthServer,
+        std::sync::Arc<crate::server::address_pool::AddressPool>,
+    ) {
+        let pool = std::sync::Arc::new(crate::server::address_pool::AddressPool::new(
+            "10.9.0.1/24".parse().unwrap(),
+            None,
+        ));
+        let server = AuthServer::new(
+            Box::new(PoolAuthenticator(pool.clone())),
+            "10.9.0.1/24".parse().unwrap(),
+            None,
+            timeout,
+            false,
+        );
+        (server, pool)
+    }
+
+    fn authenticate_msg(session_id: Option<[u8; 8]>) -> AuthMessage {
+        AuthMessage::Authenticate {
+            payload: serde_json::json!({"username": "bob"}),
+            session_id,
+            inner_nonce: None,
+            capabilities: CAPABILITY_IPV6_PRIMARY,
+        }
+    }
+
+    /// Reply send fails (peer gone): the reserved address must be released.
+    #[tokio::test]
+    async fn failed_reply_releases_reserved_addresses() {
+        let (server, pool) = pool_server(auth_timeout());
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_stream);
+        let (sr, sw) = tokio::io::split(server_stream);
+        let mut c = AuthStream::new(cr, cw);
+        c.send_message(authenticate_msg(None)).await.unwrap();
+        drop(c);
+
+        let res = server.authenticate_guarded(sr, sw, Some(&pool), None).await;
+        assert!(res.is_err(), "reply to a vanished peer must fail");
+        assert_eq!(
+            pool.allocate_dynamic_primary().unwrap(),
+            "10.9.0.2/24".parse::<ipnet::IpNet>().unwrap(),
+            "address leaked"
+        );
+    }
+
+    /// The whole future is cancelled mid-reply: the guard still releases.
+    #[tokio::test]
+    async fn cancelled_authentication_releases_reserved_addresses() {
+        let (server, pool) = pool_server(Duration::from_secs(30));
+        // Tiny buffer and a peer that never reads: the reply blocks.
+        let (client_stream, server_stream) = tokio::io::duplex(8);
+        let (cr, cw) = tokio::io::split(client_stream);
+        let (sr, sw) = tokio::io::split(server_stream);
+        let client = tokio::spawn(async move {
+            let mut c = AuthStream::new(cr, cw);
+            c.send_message(authenticate_msg(None)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        // Wait until the server has read the request (so it can only be blocked on the reply).
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            server.authenticate_guarded(sr, sw, Some(&pool), None),
+        )
+        .await;
+        assert!(res.is_err(), "authentication should still be pending");
+        assert_eq!(
+            pool.allocate_dynamic_primary().unwrap(),
+            "10.9.0.2/24".parse::<ipnet::IpNet>().unwrap(),
+            "address leaked"
+        );
+        client.abort();
+    }
+
+    #[test]
+    fn committed_reservation_is_not_released() {
+        let (_, pool) = pool_server(auth_timeout());
+        let addr = pool.allocate_dynamic_primary().unwrap();
+        super::AddressReservation::new(pool.clone(), vec![addr.addr()]).commit();
+        assert_eq!(
+            pool.allocate_dynamic_primary().unwrap(),
+            "10.9.0.3/24".parse::<ipnet::IpNet>().unwrap()
+        );
+    }
+
+    /// Joining a session: owner mismatch and unknown session both get the
+    /// same generic failure; the owner gets the session's own addresses.
+    #[tokio::test]
+    async fn session_join_requires_matching_owner() {
+        let (server, pool) = pool_server(auth_timeout());
+        let sid = [7u8; 8];
+        let session_addr: ipnet::IpNet = "10.9.0.77/24".parse().unwrap();
+        let lookup = move |id: &[u8; 8], user: &str| {
+            (*id == sid && user == "alice").then_some((session_addr, None))
+        };
+
+        // authenticated as "bob" -> not the owner "alice"
+        for id in [sid, [9u8; 8]] {
+            let (client_stream, server_stream) = tokio::io::duplex(4096);
+            let (cr, cw) = tokio::io::split(client_stream);
+            let (sr, sw) = tokio::io::split(server_stream);
+            let client = tokio::spawn(async move {
+                let mut c = AuthStream::new(cr, cw);
+                c.send_message(authenticate_msg(Some(id))).await.unwrap();
+                c.recv_message().await.unwrap()
+            });
+            let res = server
+                .authenticate_guarded(sr, sw, Some(&pool), Some(&lookup))
+                .await;
+            assert!(res.is_err());
+            assert!(matches!(client.await.unwrap(), AuthMessage::Failed));
+        }
+
+        // the owner (same lookup closure, user name matched) succeeds
+        let lookup_ok =
+            move |id: &[u8; 8], _user: &str| (*id == sid).then_some((session_addr, None));
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_stream);
+        let (sr, sw) = tokio::io::split(server_stream);
+        let client = tokio::spawn(async move {
+            let mut c = AuthStream::new(cr, cw);
+            c.send_message(authenticate_msg(Some(sid))).await.unwrap();
+            c.recv_message().await.unwrap()
+        });
+        let out = server
+            .authenticate_guarded(sr, sw, Some(&pool), Some(&lookup_ok))
+            .await
+            .unwrap_or_else(|_| panic!("owner join must succeed"));
+        assert!(out.is_join && out.reservation.is_none());
+        assert_eq!(out.client_address, session_addr);
+        assert!(matches!(
+            client.await.unwrap(),
+            AuthMessage::Authenticated { .. }
+        ));
+    }
+
+    /// Runs one authentication with a counting `before_reply` hook and
+    /// returns (result_ok, hook_calls, client_reply).
+    async fn run_with_hook(
+        server: &AuthServer,
+        pool: &Arc<crate::server::address_pool::AddressPool>,
+        msg: AuthMessage,
+        lookup: Option<&super::SessionLookup<'_>>,
+    ) -> (bool, usize, Option<AuthMessage>) {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (cr, cw) = tokio::io::split(client_stream);
+        let (sr, sw) = tokio::io::split(server_stream);
+        let client = tokio::spawn(async move {
+            let mut c = AuthStream::new(cr, cw);
+            c.send_message(msg).await.unwrap();
+            // `None` means EOF/no reply (e.g. a rejected credential check
+            // closes without sending anything).
+            c.recv_message().await.ok()
+        });
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let hook = move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        };
+        let res = server
+            .authenticate_guarded_with(sr, sw, Some(pool), lookup, Some(&hook))
+            .await;
+        let reply = client.await.unwrap();
+        (res.is_ok(), hits.load(Ordering::SeqCst), reply)
+    }
+
+    thread_local! {
+        pub(super) static DROP_SCRUBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Authenticator that rejects (unknown user / wrong password).
+    struct RejectingAuthenticator;
+
+    #[async_trait]
+    impl ServerAuthenticator for RejectingAuthenticator {
+        async fn authenticate_user(
+            &self,
+            _payload: Value,
+            _skip_ip_allocation: bool,
+            _allow_v6_primary: bool,
+        ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
+            Err(AuthError::InvalidCredentials.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn before_reply_hook_fires_once_on_success_only() {
+        let (server, pool) = pool_server(auth_timeout());
+
+        // Success: exactly once.
+        let (ok, hits, reply) = run_with_hook(&server, &pool, authenticate_msg(None), None).await;
+        assert!(ok);
+        assert_eq!(hits, 1);
+        assert!(matches!(reply, Some(AuthMessage::Authenticated { .. })));
+
+        // Join without a lookup: zero.
+        let (ok, hits, _) =
+            run_with_hook(&server, &pool, authenticate_msg(Some([1u8; 8])), None).await;
+        assert!(!ok);
+        assert_eq!(hits, 0);
+
+        // Foreign-owner / unknown-session join: zero.
+        let lookup = |_: &[u8; 8], _: &str| None;
+        let (ok, hits, reply) = run_with_hook(
+            &server,
+            &pool,
+            authenticate_msg(Some([1u8; 8])),
+            Some(&lookup),
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(hits, 0);
+        assert!(matches!(reply, Some(AuthMessage::Failed)));
+
+        // Wrong password / unknown user: zero.
+        let rejecting = AuthServer::new(
+            Box::new(RejectingAuthenticator),
+            "10.9.0.1/24".parse().unwrap(),
+            None,
+            auth_timeout(),
+            false,
+        );
+        let (ok, hits, reply) =
+            run_with_hook(&rejecting, &pool, authenticate_msg(None), None).await;
+        assert!(!ok);
+        assert_eq!(hits, 0);
+        // The error is propagated without a reply: the client sees EOF.
+        assert!(reply.is_none(), "expected EOF, got {reply:?}");
+    }
+
+    #[test]
+    fn authentication_deadline_arithmetic() {
+        let mk = |t: Duration| {
+            AuthServer::new(
+                Box::new(AcceptingServerAuthenticator),
+                "10.0.0.1/32".parse().unwrap(),
+                None,
+                t,
+                false,
+            )
+            .authentication_deadline()
+        };
+        assert_eq!(mk(Duration::from_secs(30)), Duration::from_secs(22));
+        assert_eq!(mk(Duration::from_secs(1)), Duration::from_secs(4));
+        assert_eq!(mk(Duration::ZERO), Duration::from_secs(4));
+        assert_eq!(mk(Duration::from_secs(5)), Duration::from_secs(12));
+        assert_eq!(mk(Duration::MAX), Duration::from_secs(22));
+    }
+
+    #[test]
+    fn scrubbed_payload_drop_runs_scrub() {
+        DROP_SCRUBS.with(|c| c.set(0));
+        let sp = super::ScrubbedPayload(serde_json::json!({"p": "x"}));
+        drop(sp);
+        assert_eq!(DROP_SCRUBS.with(|c| c.get()), 1);
     }
 }

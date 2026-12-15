@@ -51,6 +51,10 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 /// Jitter fraction applied to the refresh interval (±20 %).
 pub const REFRESH_JITTER: f64 = 0.2;
 
+/// First retry delay while nothing has ever resolved (doubles per failure,
+/// capped at [`REFRESH_INTERVAL`]).
+pub const STARTUP_RETRY_BASE: Duration = Duration::from_secs(2);
+
 /// Maximum interval between refreshes after consecutive failures
 /// (exponential backoff cap).
 pub const REFRESH_BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -174,9 +178,9 @@ impl ProxyTargetCache {
                      empty cache and retrying in the background",
                     cache.host
                 );
-                // failures stay 0: the first background retry comes after the
-                // base interval instead of a doubled one (startup already
-                // waited the full RESOLVE_TIMEOUT).
+                // Count it as a failure so refresh_loop uses the fast
+                // startup-retry schedule while the cache is still empty.
+                cache.state.write().unwrap().consecutive_failures = 1;
             }
         }
 
@@ -190,9 +194,26 @@ impl ProxyTargetCache {
     pub(crate) async fn refresh_loop(self: Arc<Self>) {
         loop {
             let failures = self.consecutive_failures();
-            tokio::time::sleep(self.jittered_interval(failures)).await;
+            let delay = if self.has_addrs() {
+                self.jittered_interval(failures)
+            } else {
+                Self::startup_retry_delay(failures)
+            };
+            tokio::time::sleep(delay).await;
             self.refresh_once().await;
         }
+    }
+
+    fn has_addrs(&self) -> bool {
+        !self.state.read().unwrap().addrs.is_empty()
+    }
+
+    /// Retry delay while nothing has ever resolved: 2s, 4s, 8s, ... capped
+    /// at [`REFRESH_INTERVAL`].
+    fn startup_retry_delay(failures: u32) -> Duration {
+        STARTUP_RETRY_BASE
+            .saturating_mul(1u32 << failures.saturating_sub(1).min(8))
+            .min(REFRESH_INTERVAL)
     }
 
     fn consecutive_failures(&self) -> u32 {
@@ -850,6 +871,27 @@ mod tests {
                 Ok(guard.clone())
             }
         }
+    }
+
+    #[tokio::test]
+    async fn initial_resolve_failure_counts_and_retries_fast() {
+        let cache = ProxyTargetCache::create(
+            "example.invalid",
+            443,
+            Arc::new(ScriptedResolver::failing()),
+        )
+        .await;
+        assert_eq!(cache.consecutive_failures(), 1);
+        assert!(!cache.has_addrs());
+        assert_eq!(
+            ProxyTargetCache::startup_retry_delay(1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            ProxyTargetCache::startup_retry_delay(3),
+            Duration::from_secs(8)
+        );
+        assert_eq!(ProxyTargetCache::startup_retry_delay(100), REFRESH_INTERVAL);
     }
 
     /// Binds an ephemeral loopback listener and returns the connected

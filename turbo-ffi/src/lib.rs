@@ -322,10 +322,12 @@ pub(crate) fn parse_config_from_toml(
     use figment::Figment;
     use turbo::config::error_display::{user_safe_config_error, ConfigErrorOrigin};
 
-    let config: turbo::config::ClientConfig = Figment::new()
+    let mut config: turbo::config::ClientConfig = Figment::new()
         .merge(Toml::string(toml_str))
         .extract()
         .map_err(|e| user_safe_config_error(&ConfigErrorOrigin::Parse(e)))?;
+    config.connection.timeout_s =
+        turbo::config::clamp_connection_timeout_s(config.connection.timeout_s);
 
     config
         .validate()

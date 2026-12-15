@@ -38,6 +38,6 @@ pub enum ConfigError {
     InvalidEnvironmentVariable { variable: String },
 
     /// TOML deserialization error
-    #[error("Configuration parsing error: {message}")]
+    #[error("{message}")]
     ParseError { message: String },
 }

@@ -170,6 +170,12 @@ fn header_has_token(value: &str, token: &str) -> bool {
 /// within a few seconds.
 const MAX_CONCURRENT_PRE_AUTH: usize = proxy_pool::MAX_CONCURRENT_PROXY;
 
+/// `connection.timeout_s` as a Duration, clamped by the shared config helper
+/// (a no-op for configs loaded via `from_path`, which are already clamped).
+fn clamped_connection_timeout(timeout_s: u64) -> Duration {
+    Duration::from_secs(crate::config::clamp_connection_timeout_s(timeout_s))
+}
+
 /// Deadline for the server's pre-auth TLS handshake: `connection.timeout_s`
 /// or 10 s, whichever is smaller (never 0) — the same bound as the
 /// dispatcher's ClientHello deadline.
@@ -216,6 +222,37 @@ pub struct TurboServer {
     address_pool: Arc<AddressPool>,
     /// Pre-auth connection cap; [`MAX_CONCURRENT_PRE_AUTH`] outside tests.
     max_pre_auth: usize,
+}
+
+/// Resolves on Ctrl-C or (unix) SIGTERM, so `docker stop` / systemd run the
+/// same teardown path as an interactive interrupt.
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            sigterm: signal::unix::signal(signal::unix::SignalKind::terminate()).map_err(|e| {
+                TurboError::system(format!("failed to install SIGTERM handler: {e}"))
+            })?,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = signal::ctrl_c() => {}
+            _ = self.sigterm.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn wait(&mut self) {
+        let _ = signal::ctrl_c().await;
+    }
 }
 
 impl TurboServer {
@@ -268,7 +305,7 @@ impl TurboServer {
             authenticator,
             self.config.primary_network(),
             self.config.secondary_network(),
-            Duration::from_secs(self.config.connection.timeout_s),
+            clamped_connection_timeout(self.config.connection.timeout_s),
             // Exchange a fresh per-connection nonce when inner encryption is
             // enabled; every relay derives its connection's keys from it.
             self.config.obfuscation.inner_encryption,
@@ -365,7 +402,7 @@ impl TurboServer {
                 websocket: self.config.websocket.clone(),
                 grpc: self.config.grpc.clone(),
                 fallback: self.config.fallback.clone(),
-                timeout: Duration::from_secs(self.config.connection.timeout_s.max(1)),
+                timeout: clamped_connection_timeout(self.config.connection.timeout_s),
             }))
         } else {
             None
@@ -379,6 +416,7 @@ impl TurboServer {
 
         let mut connection_tasks = FuturesUnordered::new();
 
+        let mut shutdown = ShutdownSignal::install()?;
         loop {
             tokio::select! {
                 // New TCP connections
@@ -551,7 +589,7 @@ impl TurboServer {
                 }
 
                 // Shutdown signal
-                _ = signal::ctrl_c() => {
+                _ = shutdown.wait() => {
                     info!("Received shutdown signal, shutting down");
                     let _ = abort_all(connection_tasks).await;
                     return Ok(());
@@ -718,7 +756,7 @@ impl TurboServer {
 
                 if !is_websocket_upgrade(&head, &transports.websocket.path) {
                     debug!(
-                        "Non-WebSocket HTTP/1.1 request ({} {}) from {}; serving fallback",
+                        "Non-WebSocket HTTP/1.1 request ({:?} {:?}) from {}; serving fallback",
                         head.method,
                         head.path,
                         remote_addr.ip()
@@ -777,7 +815,7 @@ impl TurboServer {
                     }
                     Err(ws::WsServerError::Rejected(reason)) => {
                         debug!(
-                            "WebSocket handshake from {} rejected: {reason}",
+                            "WebSocket handshake from {} rejected: {reason:?}",
                             remote_addr.ip()
                         );
                         Ok(())
@@ -856,6 +894,7 @@ impl TurboServer {
             obfuscation,
             inner_key,
             pre_auth_permit,
+            None,
         )
         .await
     }
@@ -1070,11 +1109,21 @@ async fn relay_unisolated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_timeout_is_clamped() {
+        assert_eq!(clamped_connection_timeout(0), Duration::from_secs(1));
+        assert_eq!(clamped_connection_timeout(30), Duration::from_secs(30));
+        assert_eq!(
+            clamped_connection_timeout(u64::MAX),
+            Duration::from_secs(crate::config::MAX_CONNECTION_TIMEOUT_S)
+        );
+    }
     use boring::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const CERT: &[u8] = include_bytes!("../../../turbo-tests/tests/static/server_cert.pem");
-    const KEY: &[u8] = include_bytes!("../../../turbo-tests/tests/static/server_key.pem");
+    const CERT: &[u8] = include_bytes!("../../tests/fixtures/server_cert.pem");
+    const KEY: &[u8] = include_bytes!("../../tests/fixtures/server_key.pem");
 
     fn test_acceptor(websocket_enabled: bool, grpc_enabled: bool) -> SslAcceptor {
         let cert = boring::x509::X509::from_pem(CERT).expect("test certificate");
@@ -2186,7 +2235,7 @@ mod tests {
     ) -> ServerConfig {
         use figment::providers::{Format, Toml};
 
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../turbo-tests/tests/static");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
         let cdn_names = match cdn_server_name {
             Some(name) => format!("[\"{name}\"]"),
             None => "[]".to_string(),

@@ -19,7 +19,7 @@ use crate::{
 ///
 /// The password field is automatically zeroed on drop to prevent
 /// sensitive data from remaining in memory.
-#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct UsersFilePayload {
     /// The username for authentication
     pub username: String,
@@ -31,6 +31,17 @@ pub struct UsersFilePayload {
     /// Optional static IPv6 address requested by the client
     #[zeroize(skip)]
     pub static_client_ip_v6: Option<std::net::IpAddr>,
+}
+
+impl std::fmt::Debug for UsersFilePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsersFilePayload")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("static_client_ip", &self.static_client_ip)
+            .field("static_client_ip_v6", &self.static_client_ip_v6)
+            .finish()
+    }
 }
 
 /// Client authenticator for users file based authentication.
@@ -80,5 +91,24 @@ impl ClientAuthenticator for UsersFileClientAuthenticator {
             static_client_ip_v6: self.static_client_ip_v6,
         };
         Ok(serde_json::to_value(payload).map_err(|_| AuthError::InvalidPayload)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_password() {
+        let p = UsersFilePayload {
+            username: "alice".into(),
+            password: "hunter2-secret".into(),
+            static_client_ip: None,
+            static_client_ip_v6: None,
+        };
+        let out = format!("{p:?}");
+        assert!(out.contains("alice"));
+        assert!(!out.contains("hunter2-secret"));
+        assert!(out.contains("<redacted>"));
     }
 }
