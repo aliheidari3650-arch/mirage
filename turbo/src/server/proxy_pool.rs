@@ -431,7 +431,10 @@ impl WarmPool {
 
 /// Connects to the cached upstream addresses in round-robin order within
 /// ONE overall `budget`, so one dead or unroutable address (e.g. an AAAA
-/// without an IPv6 route) is skipped instead of failing the whole attempt.
+/// without an IPv6 route, or a blackholed one whose connect hangs) is skipped
+/// instead of failing the whole attempt. Each attempt gets an equal share of
+/// the remaining budget (see `connect_list_with`), so later addresses are
+/// always tried.
 pub(crate) async fn connect_cached(
     cache: Arc<ProxyTargetCache>,
     budget: Duration,
@@ -441,23 +444,55 @@ pub(crate) async fn connect_cached(
 }
 
 async fn connect_cached_list(addrs: Vec<SocketAddr>, budget: Duration) -> Option<TcpStream> {
+    connect_list_with(addrs, budget, |addr| async move {
+        let stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    })
+    .await
+}
+
+/// Tries `addrs` in order within ONE overall `budget`. Each attempt is capped
+/// at `remaining / addresses_left` (this one included), so an address that
+/// hangs (blackholed, silently dropped packets) cannot starve the ones after
+/// it, while the last address still gets everything that is left. A refused
+/// or timed-out attempt moves on to the next address; `None` is returned only
+/// when every address failed or the overall budget ran out.
+///
+/// Tradeoff: with N addresses the first gets only `budget / N` (e.g. 750 ms
+/// for 4 addresses out of 3 s), so a live but lossy address that needs a SYN
+/// retransmit may be cut short. The next address is still tried, and the
+/// whole walk stays within the one budget.
+async fn connect_list_with<S, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    budget: Duration,
+    connect: F,
+) -> Option<S>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
     let deadline = tokio::time::Instant::now() + budget;
-    for addr in addrs {
+    let total = addrs.len();
+    for (i, addr) in addrs.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             debug!(
-                "Upstream connect budget of {} s exhausted before {}",
-                budget.as_secs(),
+                "Upstream connect budget of {} ms exhausted before {}",
+                budget.as_millis(),
                 addr
             );
             return None;
         }
-        debug!("Connecting upstream to {}", addr);
-        match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Some(stream);
-            }
+        let left = u32::try_from(total - i).unwrap_or(u32::MAX).max(1);
+        let attempt = remaining / left;
+        debug!(
+            "Connecting upstream to {} (up to {} ms)",
+            addr,
+            attempt.as_millis()
+        );
+        match tokio::time::timeout(attempt, connect(addr)).await {
+            Ok(Ok(stream)) => return Some(stream),
             Ok(Err(e)) => {
                 debug!(
                     "Connect to upstream {} failed: {}; trying next cached address",
@@ -466,12 +501,11 @@ async fn connect_cached_list(addrs: Vec<SocketAddr>, budget: Duration) -> Option
             }
             Err(_) => {
                 debug!(
-                    "Connect to upstream {} did not finish within the remaining \
-                     {} ms connect budget",
+                    "Connect to upstream {} did not finish within {} ms; \
+                     trying next cached address",
                     addr,
-                    budget.as_millis()
+                    attempt.as_millis()
                 );
-                return None;
             }
         }
     }
@@ -832,6 +866,70 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    // ─── connect_list_with (fake connector, virtual time) ─────────────────
+
+    fn fake_addrs(n: u8) -> Vec<SocketAddr> {
+        (1..=n)
+            .map(|i| SocketAddr::from(([192, 0, 2, i], 443)))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_list_skips_hanging_first_address() {
+        let addrs = fake_addrs(2);
+        let live = addrs[1];
+        let start = tokio::time::Instant::now();
+        let got = connect_list_with(addrs, Duration::from_secs(3), |addr| async move {
+            if addr == live {
+                Ok(addr)
+            } else {
+                std::future::pending().await
+            }
+        })
+        .await;
+        assert_eq!(got, Some(live));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_list_all_hang_returns_none_within_budget() {
+        let budget = Duration::from_secs(3);
+        let start = tokio::time::Instant::now();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let got: Option<SocketAddr> = connect_list_with(fake_addrs(3), budget, |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { std::future::pending().await }
+        })
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(start.elapsed() <= budget);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_list_single_address_gets_full_budget() {
+        let budget = Duration::from_secs(3);
+        let start = tokio::time::Instant::now();
+        // Completes just inside the budget: only possible if the lone
+        // address is not capped below the whole budget.
+        let got = connect_list_with(fake_addrs(1), budget, |addr| async move {
+            tokio::time::sleep(Duration::from_millis(2900)).await;
+            Ok(addr)
+        })
+        .await;
+        assert!(got.is_some());
+        assert!(start.elapsed() < budget);
+
+        // And a hang on the lone address is cut off at the full budget.
+        let start = tokio::time::Instant::now();
+        let got: Option<SocketAddr> = connect_list_with(fake_addrs(1), budget, |_| async {
+            std::future::pending().await
+        })
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(start.elapsed(), budget);
+    }
 
     // ─── Test doubles ─────────────────────────────────────────────────────
 
