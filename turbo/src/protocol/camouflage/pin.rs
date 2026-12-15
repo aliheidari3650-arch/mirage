@@ -272,6 +272,7 @@ async fn connect_fetch_socket(
     let target = display_target(host, port);
 
     let Some(hook) = protect else {
+        // Unbound on purpose: a pre-session CLI pin fetch, not a tunnel dial.
         return tokio::time::timeout(timeout, TcpStream::connect((host, port)))
             .await
             .map_err(|_| {
@@ -512,12 +513,10 @@ fn pin_error(reason: &str) -> TurboError {
 mod tests {
     use super::*;
 
-    const TEST_CERT_PEM: &[u8] =
-        include_bytes!("../../../../turbo-tests/tests/static/server_cert.pem");
-    const TEST_CERT_KEY: &[u8] =
-        include_bytes!("../../../../turbo-tests/tests/static/server_key.pem");
+    const TEST_CERT_PEM: &[u8] = include_bytes!("../../../tests/fixtures/server_cert.pem");
+    const TEST_CERT_KEY: &[u8] = include_bytes!("../../../tests/fixtures/server_key.pem");
 
-    /// Pin of `turbo-tests/tests/static/server_cert.pem`, computed once with
+    /// Pin of `turbo/tests/fixtures/server_cert.pem`, computed once with
     /// `openssl x509 -pubkey -noout | openssl pkey -pubin -outform der |
     ///  openssl dgst -sha256 -binary | base64`.
     const TEST_CERT_PIN: &str = "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=";

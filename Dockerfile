@@ -28,7 +28,7 @@ COPY . .
 
 # Build only the server binary (no workspace-wide feature flags).
 ARG FEATURES=jemalloc,offload
-RUN cargo build --release -p turbo-vpn --bin turbo --no-default-features --features "${FEATURES}"
+RUN cargo build --release --locked -p turbo-vpn --bin turbo --no-default-features --features "${FEATURES}"
 
 # ---- Runtime stage ---------------------------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runner

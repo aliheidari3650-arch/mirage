@@ -8,6 +8,7 @@ examples/
 resources/
 packager.*.toml
 *.md
+!README.md
 .vscode/
 **/.DS_Store
 .DS_Store
