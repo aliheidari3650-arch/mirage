@@ -1,14 +1,14 @@
+# ========== 静态 IP 配置 (可选，顶层键，必须写在任何 [section] 之前) ==========
+# 请求服务器分配指定的内网 IP，如果已被占用，连接将被拒绝
+# static_client_ip = "10.11.12.13"
+# static_client_ip_v6 = "fd00::fd00"
+
 # ========== 服务器 ==========
 [server]
 # 服务器地址 (域名或 IP)
 host = "vpn.example.com"
 # 服务器端口 (默认: 443)
 port = 443
-
-# ========== 静态 IP 配置 (可选) ==========
-# 请求服务器分配指定的内网 IP，如果已被占用，连接将被拒绝
-# static_client_ip = "10.11.12.13"
-# static_client_ip_v6 = "fd00::fd00"
 
 # ========== 认证 ==========
 [authentication]
@@ -91,7 +91,7 @@ target_sni = "www.microsoft.com"
 # insecure = false 时必须配置至少一个 pin，否则无法防御中间人攻击。
 # 所有 turbo 流协议都显式 cdn = true 时不需要 pin (改由 WebPKI 校验 CDN)。
 # 在服务器上运行 `turbo pin --cert <证书文件>` 获取，例如:
-# server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+# server_pins = ["sha256/<your-server-pin>"]
 # 服务器更换密钥时可同时保留新旧两个 pin (密钥轮换):
 # server_pins = ["sha256/new-pin-base64==", "sha256/old-pin-base64=="]
 # JLS 伪装密码 (启用 QUIC/UDP 传输时填写，客户端和服务端必须一致)

@@ -1,3 +1,5 @@
+**English** | [فارسی](MIGRATION.fa.md)
+
 # Upgrading to 0.1.0 (Turbo)
 
 This guide covers two things in the `0.1.0` release:
@@ -158,6 +160,10 @@ The `0.1.0` release also contains breaking configuration changes:
   family's default route and drops it inside the tunnel instead of letting it
   bypass; traffic to more-specific physical routes (connected LAN, link-local,
   multicast) and to prefixes in `excluded_routes` is still not captured.
+- on desktop, the server address and its connection-pool addresses stay off the
+  tunnel: where interface binding cannot protect an address family, Turbo
+  installs host exclusion routes for it, and connecting fails closed if the
+  route for the family in use cannot be set up.
 
 Upgrade the server and all clients together: in camouflage mode an old pre-0.1.0 peer cannot
 authenticate against a `0.1.0` peer. With `inner_encryption = true` a peer without
@@ -196,7 +202,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["tcp"]
@@ -219,7 +225,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["tcp"]
@@ -228,7 +234,7 @@ protocols = ["tcp"]
 mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+server_pins = ["sha256/<your-server-pin>"]
 
 [log]
 level = "info"
@@ -347,7 +353,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["websocket", "grpc", "tcp"]
@@ -364,7 +370,7 @@ authority = "vpn.example.com"
 mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+server_pins = ["sha256/<your-server-pin>"]
 
 [log]
 level = "info"
@@ -381,7 +387,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["websocket"]
@@ -412,7 +418,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["tcp"]
@@ -422,7 +428,7 @@ mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 inner_key = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+server_pins = ["sha256/<your-server-pin>"]
 
 [obfuscation]
 inner_encryption = true
@@ -513,10 +519,12 @@ routed into the tunnel and dropped there; more-specific physical routes and
   prefixes listed in desktop `excluded_routes` (either family) are added back
   to the physical gateway and bypass the tunnel too.
 - The server address and every connection-pool address which the planned
-  routes would capture stay on the physical network (Windows host routes;
-  Linux/macOS socket binding, including rotation/heal connections, is
-  best-effort: a failed interface probe or bind only logs a warning and
-  continues).
+  routes would capture stay on the physical network. On desktop, sockets try to
+  bind the physical interface (including rotation and self-healing connections).
+  For each address family where that binding cannot be set up, Turbo installs
+  host exclusion routes for that family's captured server and pool addresses
+  (Windows always does this). If the route for the family actually in use cannot
+  be set up, connecting fails closed.
 - The Apple app does the same with a placeholder address plus a default route
   for the missing family, drops the packets in the extension and filters DNS
   per carried family (see `apple/README.md`).
@@ -534,6 +542,24 @@ IPv6-only tunnel), that traffic is gone now. Use a dual-stack tunnel or an
 explicit split route if you need it. What still has to be verified on CI and
 real devices (routing-socket/Wintun acceptance of the `/1` routes, route
 removal, NetworkExtension settings) is listed in `README.md`.
+
+## Routing rules: server exclusions, `excluded_routes` and fail-closed
+
+These rules apply to every `0.1.0` client. They are summarised from the
+[routing section of the README](README.md#routing-excluded_routes-and-fail-closed-behaviour):
+
+- `excluded_routes` entries go through the physical gateway. Duplicates are
+  merged, `0.0.0.0/0` and `::/0` are rejected (connecting fails with an error),
+  entries in the family the tunnel does not carry are skipped with a warning,
+  and IPv6 entries are skipped on hosts without IPv6.
+- `excluded_routes` never removes prefixes from `routes`. If a route the tunnel
+  needs already exists, or is shadowed by a lower-metric route, connecting fails
+  closed: delete the conflicting route or change `routes`.
+- On Linux, IPv6 tunnel and blackhole routes use metric 1 and IPv4 routes use
+  metric 0. Turbo only ever deletes routes it created itself.
+- The server clamps `connection.timeout_s` to the range 1 to 300 seconds.
+- On iOS, Android and the macOS Network Extension, routes are applied
+  declaratively by the OS VPN API; Turbo does not edit the routing table there.
 
 ## Checklist
 
@@ -577,4 +603,10 @@ removal, NetworkExtension settings) is listed in `README.md`.
       changed): `padding_probability` 0.0–1.0, `padding_min ≥ 1`,
       `padding_min ≤ padding_max`, `padding_max ≤ 16000`,
       `jitter_min_ms ≤ jitter_max_ms ≤ 1000`; invalid values now fail startup.
+- [ ] Check every username: `turbo users --add` now requires a non-empty name
+      with no `:` or control characters, and a `:` in a name corrupts the users
+      file.
+- [ ] If you set `excluded_routes`, review it against the routing rules above
+      (entries in the family the tunnel does not carry are skipped, and
+      `0.0.0.0/0` / `::/0` are rejected).
 - [ ] Docker: update image to `ghcr.io/aliheidari3650-arch/turbo-vpn:latest` and migrate config mounts from `/etc/mirage` to `/etc/turbo`; use the image's default `server --config /etc/turbo/server.toml` command and do not append the old `mirage server --config …` argument after the image name (with `ENTRYPOINT` set to `/usr/local/bin/turbo`, it is read as a subcommand argument).

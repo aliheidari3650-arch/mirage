@@ -1,149 +1,201 @@
-# Turbo（开发测试中）
+# Turbo (in development / testing)
 
 [![Crates.io](https://img.shields.io/crates/v/turbo-vpn.svg)](https://crates.io/crates/turbo-vpn)
 [![Documentation](https://docs.rs/turbo-vpn/badge.svg)](https://docs.rs/turbo-vpn/)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENCE)
 
-> **Turbo** 是一款基于 Rust 开发的下一代隐匿 L3 VPN，集成 **BoringSSL** (Chrome 同源)、**Turbo 伪装协议** (TCP SNI 伪装 + 抗主动探测)、**JLS** (QUIC 层伪装 + 0-RTT)，以及智能流量混淆。
+> **A stealth L3 VPN written in Rust, built to blend in with ordinary HTTPS traffic.** 🕶️
 
-<img src="resources/docs/gui.png" alt="GUI" width="800">
+**English** | [فارسی](README.fa.md) | [简体中文](README.zh-CN.md)
 
----
-
-## 核心特性
-
-### 🛡️ BoringSSL — 原生 Chrome TLS 指纹
-集成 Google Chrome 同源的 **BoringSSL**，原生支持 GREASE、TLS 扩展随机排列。
-不是"模拟"Chrome 指纹 (uTLS 的做法)，**就是 Chrome 的 TLS 栈本身**。
-针对论文 *Killing the Parrot* 揭示的 CCS 阈值攻击、注入式探测、ECH GREASE 泄露等问题**完全免疫**。
-
-### 🎭 Turbo 伪装协议
-TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法流量：
-- **TCP 层**: BoringSSL (Chrome 指纹) + SNI 伪装 + 认证，验证失败反向代理到真实网站
-- **QUIC 层**: JLS 伪装 (rustls-jls) + 0-RTT 超低延迟，未认证连接自动转发到上游真实网站
-- **伪装认证**: `camouflage.secret` (≥ 32 字节) 派生的 HMAC 令牌放在 ClientHello `legacy_session_id` 中，服务端常量时间校验 + 重放缓存 + 时间窗；`short_ids` 已废弃
-- **证书 pin**: `camouflage.server_pins` (`sha256/<base64 SPKI>`) 防止中间人，`turbo pin --cert <pem>` 生成；无需目标网站证书即可伪装任意域名，抗主动探测
-
-### 🚀 高性能双协议传输
-- **TCP 模式**: Length-Prefixed 帧协议 + BBR 拥塞控制 + TCP_QUICKACK + Smart Batching
-- **QUIC 模式**: JLS 伪装 + 0-RTT 快速握手 + 端口跳跃 (Port Hopping)
-- **WebSocket / gRPC 模式**: 可经 CDN 或反向代理承载隧道，显式 `cdn` opt-in；与 TCP 同时启用时按 `protocols` 顺序回退
-- **协议优先级回退**: `protocols = ["udp", "tcp"]`，先尝试 QUIC，失败自动回退 TCP
-
-### 🌊 流量混淆与纵深加密
-- **应用层加密 (Inner Encryption，`inner_encryption = true` 时)**: ChaCha20-Poly1305 AEAD 独立加密 DATA 帧，即使外层 TLS 被 CDN 剥离，内层数据仍为密文；密钥按连接派生（双方 nonce 交换 + HKDF），并行/轮换连接不复用密钥，MUX 不会回退明文
-- **TLS 记录填充**: 按 256B–16KB 档位填充 TLS 记录，对抗记录大小指纹
-- **加权拟态轮廓**: 模拟真实 HTTPS 的三态分布 (控制帧 / 头部 / 数据块)
-- **双向填充对称**: 检测非对称传输并自动增强填充
-- **智能时序抖动 (Jitter)**: 自适应随机化发包间隔，空闲放大、高流量缩小
-- **应用层心跳 (Heartbeat)**: 空闲时自动保活，防止"长连接零吞吐"特征
-
-### 🌐 全双工双栈聚合
-- IPv4/IPv6 并发聚合带宽
-- IPv6 主网络: `tunnel_network` 可为 IPv6，`tunnel_network_v4` 提供可选 IPv4 辅助网络
-- 单栈不泄漏（有限制）: 全隧道单栈时未承载的地址族的默认路由被两条 `/1` 路由送入 TUN 并丢弃；更具体的物理路由（连接的 LAN 子网、链路本地、组播）与 `excluded_routes` 中的前缀仍走物理网络，服务器/连接池地址也走物理网络
-- 多连接池 (1-4 并行连接)
-- 连接轮换 (max_lifetime) 对抗长连接指纹
+<img src="resources/docs/gui.png" alt="Turbo desktop GUI" width="800">
 
 ---
 
-## 架构对比
+## Contents
 
-| 特性 | Turbo | Xray (Reality) | NaiveProxy | AnyTLS | OpenVPN |
-|------|--------|----------------|------------|--------|---------|
-| **传输层** | TCP/TLS + QUIC + WS/gRPC + 优先级回退 | TCP/TLS, QUIC, WS, gRPC | Chromium HTTP/2 | 自定义 TLS | TCP/UDP (自定义) |
-| **TLS 库** | **BoringSSL** (Chrome 同源) | uTLS (Go 模拟) | Chromium (原生) | OpenSSL | OpenSSL |
-| **TCP 伪装** | SNI + 抗主动探测 | Reality | Chromium 原生 | 自定义握手 | 无 (特征明显) |
-| **QUIC 伪装** | **JLS** (无需证书 + 0-RTT) | 无 | 无 | 无 | 无 |
-| **VPN 层级** | **L3 VPN** (原生 ICMP/TCP/UDP) | L4 代理 (SOCKS/HTTP) | L4 代理 | L4 代理 | L3 VPN |
-| **流量混淆** | Padding + Jitter + Heartbeat + **Inner Encryption** | Vision 流控 | 无 | 无 | 无 (需插件) |
-| **CDN 支持** | ✅ (WS/gRPC, 显式 opt-in) | ✅ (WS/gRPC) | ✅ (需要证书) | ✅ | 无 |
+1. [What is Turbo?](#what-is-turbo)
+2. [How it works](#how-it-works)
+3. [Supported platforms and installation](#supported-platforms-and-installation)
+4. [Quick start](#quick-start)
+5. [Configuration guide](#configuration-guide)
+6. [Server network setup](#server-network-setup)
+7. [Migrating from Mirage](#migrating-from-mirage)
+8. [FAQ](#faq)
+9. [Security notes](#security-notes)
+10. [Roadmap](#roadmap)
+11. [License and credits](#license-and-credits)
 
 ---
 
-## 安全分析
+## What is Turbo?
+
+Turbo is a next-generation, stealth **layer-3 VPN** (real ICMP/TCP/UDP through a TUN device, not just a SOCKS proxy) built for networks that actively look for VPN traffic.
 
 > [!NOTE]
-> 完整的安全分析、已知问题、改进计划和检测对策矩阵请参阅 **[SECURITY_ANALYSIS.md](SECURITY_ANALYSIS.md)**。
+> Turbo is **under development and testing**. It was formerly called **Mirage**; the GitHub repository URL (`aliheidari3650-arch/mirage`) is unchanged. Expect rough edges and read [Security notes](#security-notes) before trusting it with anything important.
 
-**核心安全能力：**
+The highlights:
 
-| 论文攻击方式 | Reality (Go/uTLS) | **Turbo** |
-|---|---|---|
-| JA3/JA4 指纹 | ⚠️ uTLS 模拟 | ✅ BoringSSL 原生 |
-| CCS 计数器阈值 | ❌ 致命 (16 vs 32) | ✅ 免疫 (32 全链路) |
-| Warning Alert 计数器 | ❌ 暴露 | ✅ 原生行为 |
-| 注入式攻击 (4.5) | ❌ Go 行为不同 | ✅ BoringSSL 行为正确 |
-| ECH GREASE 泄露 | ❌ uTLS 漏洞 | ✅ BoringSSL 原生 |
-| 重放攻击 (4.4) | ❌ Go TLS ≠ 真实服务器 | ⚠️ 代理回落缓解 |
+- 🛡️ **BoringSSL, Chrome's own TLS stack.** The TLS fingerprint is not imitated (the uTLS approach), it *is* the Chrome library, with GREASE and extension shuffling built in.
+- 🎭 **Camouflage authentication.** Clients prove who they are with an HMAC hidden inside the TLS ClientHello. Everyone else (scanners, censors, curious people) is quietly forwarded to a real website.
+- 🚀 **Two transports, plus CDN modes.** TCP+TLS and QUIC, with ordered fallback (`protocols = ["udp", "tcp"]`). WebSocket and gRPC can carry the tunnel through a CDN or reverse proxy (explicit opt-in).
+- 🌊 **Traffic shaping.** Padding, TLS record padding, jitter and heartbeats blur the size and timing patterns that fingerprint VPNs.
+- 🔐 **Inner encryption.** An optional ChaCha20-Poly1305 layer inside the tunnel, so data stays encrypted even if a CDN terminates the outer TLS.
+- 🌐 **Dual stack.** IPv4 and IPv6 tunnels, IPv6-primary networks, and no leaking of the address family the tunnel does not carry (with documented limits).
 
-**已知待改进：**
+### Why does it exist?
 
-| 问题 | 风险 | 优先级 |
-|---|---|---|
-| 代理回落存在时序差异 | 中 | 🟡 P1 |
+Plain VPN protocols have recognizable handshakes. Many TLS-based proxies copy a browser fingerprint, but a copy can drift from the original, and published research (*Killing the Parrot*) shows several ways to tell them apart. Turbo tries a different recipe: use the real thing (BoringSSL), authenticate in a field every TLS 1.3 client already fills with random bytes, and answer anyone who cannot authenticate with the real site they were hoping to see.
 
-**本版本新增的防护：**
+### How does it compare?
 
-- **伪装认证**: ClientHello `legacy_session_id` 中的 HMAC-SHA256 令牌（由 `camouflage.secret` 派生），常量时间校验、重放缓存、±120 秒时间窗；`short_ids` 已废弃并忽略。
-- **证书 pin**: turbo 模式客户端默认必须配置 `camouflage.server_pins`（除非显式 `transport.insecure = true`、所有流协议都 `cdn = true` 由 CDN 终止，或协议只有 UDP），自签名证书也能防中间人；pin 在加载时校验格式且错误信息不回显内容。
-- **每连接内层密钥**: 双方每次连接交换 nonce，经 HKDF 派生独立密钥；启用内层加密时，缺少密钥或 nonce 的旧对端会被拒绝（MUX 同样拒绝），绝不回退明文。
-- **有界伪装回落**: 未认证连接转发到 `target_sni` 时使用共享连接池：启动时解析 DNS 并后台刷新（探测路径无 DNS 查询）、预热连接、全局 256 并发上限、60 秒空闲 / 300 秒绝对超时、每连接 64 MiB 上限。
-- **生命周期钩子加固**: 接口名白名单（≤ 15 字符，仅字母数字与 `_ . -`），单条命令 10 秒超时并终止整个进程组，stdout/stderr 各截断到 64 KiB。
-- **单栈隧道不泄漏（有限制）**: 全隧道单栈客户端把未承载地址族的两条 `/1` 路由指向 TUN 并在隧道内丢弃（Apple 应用使用占位地址 + 默认路由）；但更具体的物理路由（连接的 LAN 子网、链路本地、组播）与 `excluded_routes` 中的前缀仍走物理网络。服务器与连接池地址保留在物理网络，轮换/自愈连接尝试绑定物理接口（尽力而为，失败时告警并继续）。DNS 服务器按承载的地址族过滤：桌面端未配置服务器时保持系统 DNS 不变，Apple 应用在过滤后列表为空（未配置或全部被过滤）时使用承载地址族的公共解析器。
-- **配置错误脱敏**: 配置加载/校验错误由 `user_safe_config_error` 渲染，只保留位置、错误类型与字段路径，绝不回显密码、`camouflage.secret` 等配置值；CLI、桌面 GUI/daemon 与 Apple 应用都使用它。
+| Feature | Turbo | Xray (Reality) | NaiveProxy | AnyTLS | OpenVPN |
+|---|---|---|---|---|---|
+| **Transport** | TCP/TLS + QUIC + WS/gRPC + ordered fallback | TCP/TLS, QUIC, WS, gRPC | Chromium HTTP/2 | Custom TLS | TCP/UDP (custom) |
+| **TLS library** | **BoringSSL** (Chrome's) | uTLS (Go imitation) | Chromium (native) | OpenSSL | OpenSSL |
+| **TCP camouflage** | SNI + active-probe resistance | Reality | Native Chromium | Custom handshake | None (obvious) |
+| **QUIC camouflage** | **JLS** (no certificate for the impersonated site, no extra round trip) | None | None | None | None |
+| **VPN layer** | **L3 VPN** (native ICMP/TCP/UDP) | L4 proxy (SOCKS/HTTP) | L4 proxy | L4 proxy | L3 VPN |
+| **Obfuscation** | Padding + Jitter + Heartbeat + **Inner Encryption** | Vision flow control | None | None | None (plugins needed) |
+| **CDN support** | Yes (WS/gRPC, explicit opt-in) | Yes (WS/gRPC) | Yes (needs a cert) | Yes | No |
 
-> 详细的改进计划和待办事项请参阅 [SECURITY_ANALYSIS.md](SECURITY_ANALYSIS.md) 第二节。
+This table is the project's own comparison and reflects its design goals; it is not a benchmark.
 
 ---
 
-## 快速开始
+## How it works
 
-### 支持平台
+Think of the server as a very polite bouncer standing in front of a perfectly normal website. 🚪
 
-| 平台 | 架构 | 方式 |
-|------|------|------|
-| Windows | x86_64 | 桌面 GUI (Iced) + CLI (Wintun) |
-| Linux | x86_64, aarch64 | 桌面 GUI (Iced) + CLI |
-| macOS | aarch64（发布二进制）；x86_64 需自行编译（`build-apple.sh` + Xcode，无发布二进制） | **原生 SwiftUI GUI** + 桌面 GUI (Iced) + CLI |
-| iOS / iPadOS | aarch64 | **原生 SwiftUI GUI** (Network Extension) |
-| FreeBSD | x86_64, aarch64 | 实验性：路由后端在 FreeBSD 上为空操作（不会安装路由），无 CI/发布构建，不建议用于全隧道 |
+```text
+                          TLS ClientHello
+                  SNI = www.microsoft.com (target_sni)
+              legacy_session_id = token(camouflage.secret)
+   ┌────────┐ ───────────────────────────────────────────▶ ┌──────────────┐
+   │ Client │                                              │ Turbo server │
+   └────────┘                                              └──────┬───────┘
+        ▲                                                         │
+        │            HMAC valid?                                  │
+        │   yes ──▶ Turbo handshake with the server's own         │
+        │           certificate (client checks the pin),          │
+        │           then an encrypted L3 tunnel                   │
+        │                                                         │
+        │   no  ──▶ connection is forwarded to the real           │
+        │           target_sni:443 (probers see the real site)    │
+```
 
-### 编译安装
+### Camouflage authentication
 
-**CLI (命令行)**:
+- The client connects using `camouflage.target_sni` (for example `www.microsoft.com`) as its SNI and Chrome's BoringSSL fingerprint.
+- Authentication is a **32-byte token** (random nonce, masked timestamp, 12-byte HMAC-SHA256 tag keyed by HKDF(`camouflage.secret`)) carried in the ClientHello `legacy_session_id` (a field ordinary TLS 1.3 clients fill with 32 random bytes). The server checks it in constant time, with a replay cache and a +/-120 second time window. No non-standard ALPN token is sent.
+- If the token is missing or wrong, the connection is **forwarded to the real `target_sni:443`**, so an active prober sees the genuine site. This fallback uses a shared, bounded connection pool: DNS is resolved at startup and refreshed in the background (no DNS lookups on the probe path), connections are pre-warmed, with a global limit of 256 concurrent connections, 60 s idle / 300 s absolute timeouts and a 64 MiB per-connection cap. These are constants in the code and are not configurable.
+- `camouflage.short_ids` is **deprecated and ignored** (it only prints a warning). The old design put a ShortID in the ALPN, which could be spotted passively.
+- Relevant code: `turbo/src/protocol/camouflage/` and `turbo/src/server/dispatcher.rs`.
+
+### Certificate pinning
+
+The SNI says "microsoft.com" but the server presents its **own** certificate, so normal chain and hostname checks cannot pass. Instead the client pins the server's public key:
+
+- `camouflage.server_pins = ["sha256/<base64 SPKI>"]` (HPKP style: SHA-256 of the leaf certificate's DER SubjectPublicKeyInfo).
+- You can list several pins to rotate keys smoothly.
+- Get a pin with `turbo pin --cert server_cert.pem` on the server, or fetch it from a running server with `turbo pin --fetch host:port` (trust-on-first-use, so always compare it with the operator's value).
+- A self-signed certificate works fine. No certificate for the impersonated site is needed.
+
+### Transports
+
+- **TCP mode:** length-prefixed frames, BBR congestion control, `TCP_QUICKACK` and smart batching.
+- **QUIC mode:** JLS camouflage (rustls-jls) authenticated inside the normal QUIC/TLS 1.3 handshake (the server presents its own certificate, which the client checks against the pins when they are set; no extra round trips) with optional port hopping (`transport.port_hopping_interval_s`).
+- **WebSocket / gRPC:** the tunnel can ride through a CDN or reverse proxy, behind an explicit `cdn` opt-in.
+- **Ordered fallback:** `protocols = ["udp", "tcp"]` tries QUIC first and falls back to TCP.
+
+### Traffic obfuscation and padding
+
+- **TLS record padding** rounds writes up to size buckets (256 / 512 / 1024 / 1400 / 4096 / 16384 bytes) to blur record-size fingerprints.
+- **Weighted padding:** padding lengths follow a weighted (`triangular` by default, or `uniform`) distribution within `padding_min`..`padding_max` instead of plain uniform noise.
+- **Symmetric padding:** asymmetric transfers are detected and padding is boosted.
+- **Adaptive jitter** randomizes send timing (wider when idle, tighter under load).
+- **Application-layer heartbeat** keeps idle connections alive, avoiding the "long connection, zero throughput" signature.
+- **Connection rotation** (`connection.max_lifetime_s`) quietly replaces long-lived connections; the TUN address does not change, so your session survives.
+
+### Inner encryption
+
+With `obfuscation.inner_encryption = true` and a shared `camouflage.inner_key` (at least 32 bytes), every DATA frame is sealed with ChaCha20-Poly1305 *inside* the tunnel. Keys are derived per connection (nonce exchange from both sides plus HKDF), so parallel and rotated connections never reuse a key. Peers without the key are rejected, MUX included. There is never a plaintext fallback. This helps keep your data private even when a CDN strips the outer TLS.
+
+### WebSocket and gRPC over a CDN
+
+- Add `"websocket"` and/or `"grpc"` to the client `protocols`; the order is the priority.
+- With `cdn = false` (the default) the trust rules are exactly those of TCP: turbo mode means pin + camouflage session id.
+- With `cdn = true` (explicit opt-in) you must also set `host` (WebSocket) or `authority` (gRPC). TLS is verified against that CDN host with standard WebPKI; no pin and no camouflage session id are used.
+- The default gRPC path is `/mirage.MirageTunnel/Stream`. It still carries the old name on purpose, to stay wire-compatible with existing deployments.
+
+> [!WARNING]
+> A CDN that terminates TLS can see plaintext, including the username and password in the authentication exchange. Use `cdn = true` only with a CDN you trust.
+
+### IPv6 and dual stack
+
+- `tunnel_network` can be IPv4 or IPv6 (the primary network). For an IPv6-primary tunnel, `tunnel_network_v4` adds an optional IPv4 secondary network.
+- `transport.dual_stack = true` aggregates IPv4 and IPv6 connections; `transport.parallel_connections` (1 or more; 2-4 is plenty in practice) adds more.
+- A full tunnel that only carries one address family captures the other family's default route (two `/1` routes into the TUN, then dropped) so it does not leak. See [IPv6 primary network](#ipv6-primary-network) for the limits.
+
+---
+
+## Supported platforms and installation
+
+| Platform | Architecture | How |
+|---|---|---|
+| Linux | x86_64 (release packages); aarch64 builds from source | CLI (`turbo`) and desktop GUI (Iced) |
+| macOS | aarch64 (release binaries); x86_64 needs a self-build | Native SwiftUI app, desktop GUI, CLI |
+| Windows | x86_64 | Desktop GUI + CLI (Wintun) |
+| iPhone / iPad | aarch64 | Native SwiftUI app (Network Extension), **built from source with Xcode** |
+| FreeBSD | x86_64, aarch64 | **Experimental.** No native route backend on non-Linux/macOS Unix targets (route lookups and installs fail closed with an error rather than running unrouted), no CI or release builds |
+| Android | - | Frozen skeleton in `android/`, **not shipped** |
+
+### Linux
+
+**From crates.io:**
 
 ```bash
+cargo install turbo-vpn        # installs the `turbo` binary
+```
+
+**From source:**
+
+```bash
+git clone https://github.com/aliheidari3650-arch/mirage
+cd mirage
 cargo build --release
 cargo install --path turbo
 ```
 
-**macOS / iOS GUI**:
+**Release packages:** release builds attach a `.tar.gz`, a `.deb` and an `.AppImage` for Linux x86_64 to the GitHub release (see the repository's Releases page; names look like `turbo-<tag>-linux-x86_64.deb`).
+
+### macOS
+
+Release builds ship a `.dmg` (`turbo-<tag>-macos-arm64.dmg`, the desktop GUI `turbo-client-gui`) and a `.tar.gz` for Apple Silicon. For the native SwiftUI app, or for Intel Macs, build from source (next section).
+
+### Windows
+
+Release builds ship `turbo-<tag>-windows-x86_64-setup.exe` and a `.zip`. The tunnel uses [Wintun](https://www.wintun.net/).
+
+### iPhone, iPad and the native macOS app
+
+The native Apple app lives in `apple/Turbo` and is built from source. **There is no App Store release**, so you need Xcode and a signing team of your own.
 
 ```bash
-# 一键编译所有 Apple 平台 Rust FFI 库
-zsh resources/scripts/build-apple.sh
+# 1. Build the Rust static libraries for all Apple platforms
+zsh resources/scripts/build-apple.sh          # release; add --debug for a debug build
 
-# 用 Xcode 打开并构建
+# 2. Open the project, pick a signing team, then Clean Build Folder and Run
 open apple/Turbo/Turbo.xcodeproj
-# ⌘⇧K (Clean Build Folder) → ⌘R (Run)
+# Cmd+Shift+K (Clean Build Folder), then Cmd+R (Run)
 ```
 
-### 使用
-
-```bash
-turbo client --config client.toml   # 运行客户端
-turbo server --config server.toml   # 运行服务端
-turbo users --add users             # 管理用户
-turbo pin --cert server_cert.pem    # 打印证书公钥 pin（填入客户端的 camouflage.server_pins）
-turbo pin --fetch vpn.example.com:443          # 从运行中的服务器获取 pin（TOFU，需核对）
-turbo pin --fetch --config client.toml         # 从客户端配置读取 host/port/SNI/伪装设置
-```
+The app has two targets: **Turbo** (SwiftUI app: import/edit TOML configs, validate them, fetch or paste server pins, start/stop tunnels) and **TurboTunnel** (a Network Extension that runs the Rust core). More detail, including how single-family tunnels behave on Apple platforms, is in [apple/README.md](apple/README.md). The Swift side still needs verification on macOS CI.
 
 ### Docker
 
-镜像以非 root 用户 `turbo` 运行，二进制仅带 `cap_net_admin` 与 `cap_net_bind_service` 文件能力；
-`ENTRYPOINT` 为 `/usr/local/bin/turbo`，默认 `CMD` 为 `server --config /etc/turbo/server.toml`：
+The image runs as the non-root user `turbo`. The binary only carries the `cap_net_admin` and `cap_net_bind_service` file capabilities. The `ENTRYPOINT` is `/usr/local/bin/turbo` and the default `CMD` is `server --config /etc/turbo/server.toml`.
 
 ```bash
 docker run --rm \
@@ -153,62 +205,103 @@ docker run --rm \
   ghcr.io/aliheidari3650-arch/turbo-vpn:latest
 ```
 
-- `--cap-add=NET_ADMIN` 与 `--device=/dev/net/tun` 用于创建 TUN 接口；`cap_net_bind_service` 让非 root 进程可以绑定 443。
-- 把 `server.toml`（以及证书、私钥、users 文件）放在挂载的 `config/` 目录，容器内路径为 `/etc/turbo/`。
-- 运行客户端时覆盖默认命令：`ghcr.io/aliheidari3650-arch/turbo-vpn:latest client --config /etc/turbo/client.toml`。
-- 镜像内 `/etc/turbo` 为 `root:turbo` `0750`，服务进程只读配置；挂载的文件必须能被容器内的 `turbo` 用户读取（用 `docker run --rm --entrypoint id ghcr.io/aliheidari3650-arch/turbo-vpn:latest turbo` 查看其 uid/gid）。需要写配置的管理命令（如 `turbo users`）请以 root 运行：`docker exec -u root <容器> turbo users ...`。
+- `--cap-add=NET_ADMIN` and `--device=/dev/net/tun` let it create the TUN interface; `cap_net_bind_service` lets the non-root process bind port 443.
+- Put `server.toml` (plus the certificate, private key and users file) in the mounted `config/` directory; inside the container it appears at `/etc/turbo/`.
+- To run a client instead, override the command: `ghcr.io/aliheidari3650-arch/turbo-vpn:latest client --config /etc/turbo/client.toml`.
+- Inside the image, `/etc/turbo` is `root:turbo` with mode `0750`, and the service reads its config read-only. Mounted files must be readable by the `turbo` user in the container (see its uid/gid with `docker run --rm --entrypoint id ghcr.io/aliheidari3650-arch/turbo-vpn:latest turbo`).
+- Admin commands that need to write config, such as `turbo users`, should run as root: `docker exec -u root <container> turbo users ...`.
 
 ---
 
-## 配置指南
+## Quick start
 
-> [!TIP]
-> **全局路由**: 建议使用 `0.0.0.0/1` + `128.0.0.0/1` 拆分路由，利用最长前缀匹配原则稳定接管流量。
+Five minutes, one server, one client. ⚡
 
-示例请参考 [`examples/`](examples/) 目录。从旧版本升级（破坏性配置变更）请阅读 **[MIGRATION.md](MIGRATION.md)**。
+### 1. Generate secrets and a certificate (server)
 
-配置加载或校验失败时，错误信息只包含位置、错误类型与字段路径，不回显任何密钥或配置值（密码、`camouflage.secret`、pin 等；部分校验错误会合法地指出配置中给出的文件路径）：CLI、桌面 GUI/daemon 与 Apple 应用都通过 `user_safe_config_error` 输出。
+```bash
+# Shared camouflage secret (>= 32 bytes). Both sides must use the same value.
+openssl rand -hex 32
 
-### 伪装认证与证书 pin
-
-`camouflage.secret` 是客户端与服务端共享的伪装密钥（至少 32 字节，两端必须一致）。服务端在 turbo 模式下始终需要它；客户端在有 `tcp` 或未显式 `cdn = true` 的 `websocket`/`grpc` 时需要。用 `openssl rand -hex 32` 生成。示例配置中的 `<output of: openssl rand -hex 32>` 只是占位符，必须替换为实际生成的值（该字面量本身是公开的，不能直接使用）。
-
-`camouflage.short_ids` 已废弃并被忽略（仅打印警告）：旧实现把 ShortID 放在 ALPN 中，可被被动识别；现在改为在 ClientHello `legacy_session_id` 中携带 HMAC 令牌。
-
-`camouflage.server_pins` 是客户端信任服务端的方式，格式为 `sha256/<base64 SPKI>`（HPKP 风格，对叶证书 DER SubjectPublicKeyInfo 做 SHA-256）。turbo 模式下，只要协议列表里有 `tcp`，或有未显式 `cdn = true` 的 `websocket`/`grpc`，且 `transport.insecure = false`，就至少需要一个 pin，否则启动失败（fail closed）。可同时配置多个 pin 以支持密钥轮换。在服务端运行 `turbo pin --cert <certificate_file>` 获取。
-
-也可以直接从运行中的服务器获取 pin：
-
-- `turbo pin --fetch host:port [--sni <name>]`：连接服务器并打印 pin（`--sni` 覆盖默认 SNI；IPv6 目标写作 `[addr]:port`）。不带 `--config` 时不会携带伪装设置，turbo 模式下可能拿到伪装目标站点的 pin，必须核对。
-- `turbo pin --fetch --config client.toml`：从客户端配置读取 `server.host`/`server.port`、SNI 与 `[camouflage]` 设置（显式 `host:port` 优先；`--config`/`--sni` 必须与 `--fetch` 一起使用）。
-- turbo 模式下 fetch 会像真实客户端一样使用 `camouflage.secret` 做 session-id 认证，因此拿到的是 Turbo 服务端证书；没有 secret 时会在连接前拒绝（否则只会得到伪装目标站点的 pin）。
-- 获取到的 pin 是 TOFU（首次使用即信任）：必须与服务端运维执行 `turbo pin --cert <server_cert.pem>` 的输出核对后再使用。
-
-桌面 GUI 提供 “Fetch server pin” / “Paste pin”。Apple 原生应用（macOS/iOS）也提供相同的 pin 获取/粘贴与 IPv6 主网络支持，Swift 部分需 macOS CI 验证（详见 [apple/README.md](apple/README.md)）。
-
-```toml
-[server]
-host = "vpn.example.com"
-port = 443
-
-[authentication]
-username = "user"
-password = "password"
-
-[transport]
-protocols = ["tcp"]
-
-[camouflage]
-mode = "turbo"
-target_sni = "www.microsoft.com"
-secret = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
-
-[log]
-level = "info"
+# Optional: a separate key for inner encryption
+openssl rand -hex 32
 ```
 
-服务端（pin 是客户端概念，服务端无需配置）：
+You also need a TLS certificate and key for the server. A self-signed one is fine, because clients pin it. The repository ships a **test-only** pair in `examples/cert/`; never use it for real. Then print the pin:
+
+```bash
+turbo pin --cert /etc/turbo/server_cert.pem
+# prints something like: sha256/<44 base64 characters>=
+```
+
+> [!WARNING]
+> `examples/cert/` contains a public test key pair used by the test suite. Never use it for a real server; generate your own certificate and key.
+
+### 2. Create a user (server)
+
+Passwords are stored hashed with Argon2.
+
+```bash
+turbo users --add /etc/turbo/users      # add a user (prompts for details)
+turbo users --delete /etc/turbo/users   # remove a user
+```
+
+The users file path is a positional argument and defaults to `./users`.
+
+Usernames must be non-empty and cannot contain `:` or control characters. The users file keeps one `username:hash` line per user, so those characters would corrupt it, and `turbo users --add` refuses them.
+
+### 3. Write the server config and start it
+
+Use the server example from the [configuration guide](#minimal-server-and-client) (or `examples/server.toml`), then:
+
+```bash
+turbo server --config /etc/turbo/server.toml
+```
+
+Don't forget the [network setup](#server-network-setup) (forwarding + NAT) so clients can reach the internet through the server.
+
+### 4. Write the client config and connect
+
+Put the user, the same `camouflage.secret`, and the pin into `client.toml`, then:
+
+```bash
+turbo client --config client.toml
+```
+
+Both `client` and `server` default to `--config client.toml` / `--config server.toml` in the current directory, and accept `--env-prefix` (default `TURBO_`).
+
+### 5. Or use a GUI
+
+- **Desktop (Linux / macOS / Windows):** run `turbo-client-gui` (daemon: `turbo-client-daemon`). It offers "Fetch server pin" and "Paste pin" buttons.
+- **macOS / iPhone / iPad:** the native SwiftUI app from [apple/Turbo](#iphone-ipad-and-the-native-macos-app).
+
+### Command reference
+
+```bash
+turbo client --config client.toml                 # run the client
+turbo server --config server.toml                 # run the server
+turbo users --add [users_file]                    # add a user (default file: ./users)
+turbo users --delete [users_file]                 # delete a user
+turbo pin --cert server_cert.pem                  # print a certificate's pin
+turbo pin --fetch vpn.example.com:443             # fetch a pin from a running server (TOFU, verify it!)
+turbo pin --fetch --config client.toml            # read host/port/SNI/camouflage from a client config
+turbo pin --fetch host:port --sni www.example.com # override the SNI used for the fetch
+```
+
+---
+
+## Configuration guide
+
+Full, commented examples live in [`examples/`](examples/) (`server.toml`, `client.toml`, `users`, and test-only certificates). When you upgrade from an older version (breaking config changes!), read **[MIGRATION.md](MIGRATION.md)**.
+
+> [!TIP]
+> **Global routing:** split the default route into `0.0.0.0/1` + `128.0.0.0/1`. Longest-prefix matching then reliably captures all traffic without touching the real default route.
+
+If your config fails to load or validate, the error shows only the location, error kind and field path. It never echoes secrets or values (passwords, `camouflage.secret`, pins). Some validation errors may legitimately mention a file path you configured. The CLI, desktop GUI/daemon and Apple apps all use the same sanitizer (`user_safe_config_error`).
+
+### Minimal server and client
+
+Server:
 
 ```toml
 name = "turbo0"
@@ -230,14 +323,7 @@ secret = "<output of: openssl rand -hex 32>"
 level = "info"
 ```
 
-> [!WARNING]
-> `transport.insecure = true` 会禁用证书校验（每次连接都会告警），仅用于测试：中间人可以冒充服务端，并读取认证交换中的密码。
-
-未通过伪装认证的连接会被转发到 `target_sni:443`（伪装回落）。回落使用共享连接池：启动时解析目标 DNS 并后台刷新（探测路径不做 DNS 查询）、预热连接、全局 256 并发上限、60 秒空闲 / 300 秒绝对超时、每连接 64 MiB 上限；这些是代码内常量，目前不可配置。
-
-### 内层加密 (Inner Encryption)
-
-在 `[obfuscation]` 中设置 `inner_encryption = true`，并在两端配置相同的 `camouflage.inner_key`（至少 32 字节）。双方每次连接交换 nonce 并派生独立密钥；启用后旧版本对端会被拒绝，MUX 也不会接受无密钥连接（绝无明文回退）。
+Client (pins are a client-side concept; the server needs none):
 
 ```toml
 [server]
@@ -246,7 +332,55 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
+
+[transport]
+protocols = ["tcp"]
+
+[camouflage]
+mode = "turbo"
+target_sni = "www.microsoft.com"
+secret = "<output of: openssl rand -hex 32>"
+server_pins = ["sha256/<your-server-pin>"]
+
+[log]
+level = "info"
+```
+
+> [!WARNING]
+> `<output of: openssl rand -hex 32>` is a placeholder. That literal string is public, so replace it with a freshly generated value.
+
+### Camouflage secret and pins
+
+- `camouflage.secret` is the shared camouflage key (at least 32 bytes, identical on both ends; `openssl rand -hex 32` gives 64). The server always needs it in turbo mode. The client needs it whenever it uses `tcp`, or `websocket`/`grpc` without an explicit `cdn = true`.
+- `camouflage.server_pins` is how the client trusts the server. In turbo mode a client needs **at least one pin** if its protocol list contains `tcp`, or a `websocket`/`grpc` without explicit `cdn = true`, and `transport.insecure = false`. Otherwise startup fails (fail closed). Pins are validated at load time, and error messages never echo them.
+- Clients where every stream protocol is an explicit `cdn = true` do not need pins. UDP-only clients pass load-time validation without pins, but QUIC then verifies against WebPKI, so a self-signed server needs a pin (or `transport.insecure = true`, testing only).
+- Pin rotation: keep both old and new pins in the list while you swap server keys.
+
+Fetching a pin from a running server:
+
+- `turbo pin --fetch host:port [--sni <name>]` connects and prints the pin (IPv6 targets are written `[addr]:port`). Without `--config` it carries no camouflage settings, so in turbo mode you may get the pin of the impersonated site. Always double-check.
+- `turbo pin --fetch --config client.toml` reads `server.host`/`server.port`, the SNI and the `[camouflage]` settings from the client config (an explicit `host:port` wins; `--config` and `--sni` require `--fetch`).
+- In turbo mode the fetch authenticates with `camouflage.secret` like a real client, so you get Turbo's certificate. Without a secret it refuses before connecting.
+- A fetched pin is **trust on first use**. Compare it with the output of `turbo pin --cert <server_cert.pem>` from the operator before using it.
+
+> [!WARNING]
+> `transport.insecure = true` disables certificate verification (with a warning on every connection). It is for testing only: a man in the middle can impersonate the server and read passwords in the authentication exchange.
+
+### Inner encryption
+
+Set `inner_encryption = true` under `[obfuscation]` and use the same `camouflage.inner_key` (at least 32 bytes) on both ends. Older peers are rejected when it is on, and MUX never accepts a keyless connection.
+
+Client:
+
+```toml
+[server]
+host = "vpn.example.com"
+port = 443
+
+[authentication]
+username = "user"
+password = "<your-password>"
 
 [transport]
 protocols = ["tcp"]
@@ -256,7 +390,7 @@ mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 inner_key = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+server_pins = ["sha256/<your-server-pin>"]
 
 [obfuscation]
 inner_encryption = true
@@ -266,7 +400,7 @@ tls_record_padding = true
 level = "info"
 ```
 
-服务端对应配置：
+Server:
 
 ```toml
 name = "turbo0"
@@ -292,15 +426,17 @@ inner_encryption = true
 level = "info"
 ```
 
-### WebSocket / gRPC 传输
+### QUIC (UDP) and JLS
 
-客户端在 `protocols` 中加入 `"websocket"` / `"grpc"`（顺序即优先级，可继续保留 `"tcp"` 作为回退；客户端不使用 `enabled` 字段），并用 `[transport.websocket]` / `[transport.grpc]` 配置路径与名字。服务端用 `[websocket] enabled` / `[grpc] enabled` 开启监听，`[fallback]` 控制未匹配请求返回的页面，`cdn_server_names` 列出 CDN 回源使用的 SNI（要求启用 websocket 或 grpc，且不能等于 `camouflage.target_sni`；空项或以点结尾的项会被忽略并记录警告）。
+QUIC uses JLS camouflage. On the server, `quic_enabled = true` and `quic_bind_port = 443` enable the listener. To enable JLS on UDP (turbo mode only), set `camouflage.jls_password` and `camouflage.jls_iv` identically on client and server (see the commented lines in `examples/*.toml`). When `camouflage.server_pins` is set, QUIC checks the server's SPKI against them, as TCP does. Without pins, QUIC verifies the certificate against the WebPKI roots, so a self-signed server is rejected unless `transport.insecure = true`. The server caps unauthenticated QUIC connections: the QUIC handshake and the first stream must arrive within `connection.timeout_s` clamped to 1 to 10 seconds; the whole login exchange (TCP and QUIC) must finish within 2 × that + 2 seconds (22 seconds at the default `timeout_s = 30`); each unauthenticated QUIC connection holds one pre-auth stream at a time; and connections that fail to authenticate are closed. On the client, `protocols = ["udp", "tcp"]` tries QUIC first. `transport.port_hopping_interval_s` (seconds, `0` = off, default `0`) rotates the UDP port periodically.
 
-命中 `cdn_server_names` 的连接只提供 WebSocket/gRPC：其他请求（包括普通 Turbo TCP 认证帧）一律返回 `[fallback]` 页面，绝不进入 Turbo 认证。`[fallback]` 是未匹配请求的回落页面（不含 `Server`/`Date`/版本头），WebSocket 握手不匹配、非 WS/gRPC 的 HTTP 请求以及 CDN SNI 上的其他流量使用它；注意 gRPC 路径的不匹配响应目前仍是固定的 `text/plain` 响应，只使用 `fallback.status`，不使用 `content_type`/`body`；非 CDN 域名上的普通 TCP 客户端不受影响，仍与 WS/gRPC 共存。
+### WebSocket and gRPC transport
 
-`cdn = false`（默认）时信任规则与 TCP 完全一致：turbo 模式 = pin + 伪装 session id。`cdn = true` 是显式 opt-in：必须同时设置 `host`（WebSocket）或 `authority`（gRPC），TLS 由该 CDN 主机以标准 WebPKI 校验，不再使用 pin，也不发送伪装 session id。
+On the client, add `"websocket"` / `"grpc"` to `protocols` (the order is priority; keep `"tcp"` as a fallback if you like) and configure `[transport.websocket]` / `[transport.grpc]`. The client ignores `enabled`; `transport.protocols` decides which transports it uses. On the server, switch listeners on with `[websocket] enabled` / `[grpc] enabled`. `[fallback]` controls the page returned for unmatched requests. `cdn_server_names` lists the SNIs your CDN uses to reach the origin (it requires websocket or grpc to be enabled, cannot equal `camouflage.target_sni`, and empty or dot-terminated entries are ignored with a warning).
 
-客户端：
+Connections that match `cdn_server_names` serve **only** WebSocket/gRPC: anything else, including a plain Turbo TCP authentication frame, gets the `[fallback]` page and never reaches Turbo authentication. The fallback page has no `Server`/`Date`/version headers. A mismatched gRPC path currently returns a fixed `text/plain` response and only uses `fallback.status` (not `content_type`/`body`). Plain TCP clients on non-CDN names are unaffected and coexist with WS/gRPC.
+
+Client (non-CDN, pinned like TCP):
 
 ```toml
 [server]
@@ -309,7 +445,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["websocket", "grpc", "tcp"]
@@ -326,13 +462,13 @@ authority = "vpn.example.com"
 mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
-server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
+server_pins = ["sha256/<your-server-pin>"]
 
 [log]
 level = "info"
 ```
 
-服务端：
+Server:
 
 ```toml
 name = "turbo0"
@@ -368,7 +504,7 @@ body = "<html><head><title>Welcome</title></head><body>OK</body></html>"
 level = "info"
 ```
 
-显式 CDN 的客户端（所有 turbo 流都由 CDN 终止时不需要 pin/secret）：
+Explicit CDN client (when every turbo stream is terminated by the CDN, no pin or secret is needed):
 
 ```toml
 [server]
@@ -377,7 +513,7 @@ port = 443
 
 [authentication]
 username = "user"
-password = "password"
+password = "<your-password>"
 
 [transport]
 protocols = ["websocket"]
@@ -395,15 +531,15 @@ level = "info"
 ```
 
 > [!WARNING]
-> CDN 终止 TLS 后能看到明文，包括认证交换中的用户名/密码：仅在信任该 CDN 时使用 `cdn = true`。
+> The protocol list doubles as the trust list, because failures fall back to the next protocol in order. Do not mix explicit-CDN (`cdn = true`) protocols and pinned protocols in the same list.
 
-### IPv6 主网络
+### IPv6 primary network
 
-`tunnel_network` 可以是 IPv4 或 IPv6（主网络）。IPv6 主网络时，`tunnel_network_v4` 配置可选的 IPv4 辅助网络；`tunnel_network_v6` 是旧拼写：V4 主网络时表示 IPv6 辅助网络，V6 主网络时填入 IPv4 值表示同一种 V4 辅助网络（不能与 `tunnel_network_v4` 同时设置）。同家族的辅助网络会被拒绝。
+`tunnel_network` can be IPv4 or IPv6 (the primary network). With an IPv6 primary, `tunnel_network_v4` configures an optional IPv4 secondary network. `tunnel_network_v6` is the legacy spelling: with a V4 primary it is the IPv6 secondary; with a V6 primary, an IPv4 value there means the same IPv4 secondary (it cannot be combined with `tunnel_network_v4`). A secondary network of the same family as the primary is rejected.
 
-旧客户端（未声明 IPv6-primary 能力）会拿到 IPv4 辅助网络作为其唯一地址；如果没有配置 IPv4 辅助网络，认证会被拒绝。
+Old clients that do not declare IPv6-primary capability get the IPv4 secondary as their only address. If no IPv4 secondary is configured, their authentication is rejected.
 
-客户端 `[server] host` 中的 IPv6 地址可写裸地址或方括号形式（`fd00::1` / `[fd00::1]`）：连接字符串始终输出 `[addr]:port`，SNI 不会使用 IP 字面量（此时证书按 IP SAN 校验），`turbo pin --fetch` 的目标写作 `[addr]:port`。
+In the client's `[server] host`, an IPv6 address can be written bare or bracketed (`fd00::1` / `[fd00::1]`). The connection string always prints `[addr]:port`, no IP literal is used as SNI (the certificate is then checked against the IP SAN), and `turbo pin --fetch` targets are written `[addr]:port`.
 
 ```toml
 name = "turbo0"
@@ -424,39 +560,116 @@ mode = "none"
 level = "info"
 ```
 
-### 单栈隧道捕获另一地址族（有限制）
+#### Single-stack tunnels capturing the other family (with limits)
 
-全隧道只承载一个地址族时，另一地址族原本会沿物理默认路由离开隧道（例如 IPv4-only 隧道下的 IPv6 流量），即使界面显示已连接。现在，该地址族的默认路由被捕获：
+Picture a tunnel that only carries IPv4. Without this fix, IPv6 would quietly take the old road outside it, so here is how Turbo closes that gap.
 
-- **桌面端（Linux、macOS CLI/daemon、Windows）**: `ClientRoutePlan` 在全隧道配置（任一地址族配置了 `/0` 或完整的一对 `/1`）下，为缺失地址族追加两条覆盖路由（IPv4-only 隧道为 `::/1` + `8000::/1`，IPv6-only 隧道为 `0.0.0.0/1` + `128.0.0.0/1`）并指向 TUN。已配置的该地址族 `/0` 会被这对 `/1` 替换（不依赖 metric，也不会删除系统默认路由）。TUN 读取路径在转发前丢弃该地址族的包，路由在断开时删除。仅配置拆分路由（没有 `/0` 或完整 `/1` 对）时行为不变：不安装合成路由，也不过滤；双栈隧道同样不变。两条 `/1` 不会覆盖更具体的路由：物理接口上已连接的 LAN 子网、链路本地（`fe80::/10`、`169.254/16`）、组播（如 `ff02::fb` mDNS）等前缀更长，发往这些目的地的该地址族流量仍从物理接口离开；桌面端 `excluded_routes` 中列出的前缀（不论地址族）也会被加回物理网关而绕过隧道。
-- **服务器与连接池地址**: Windows 为所有会被计划路由捕获的服务器/连接池地址添加物理主机路由；Linux/macOS 上通往服务器的出站 socket（包括 MUX 轮换/自愈连接）尝试绑定物理接口。这是尽力而为：物理接口探测或 socket 绑定失败时只告警并继续（Linux/macOS 不安装服务器排除路由，因此探测失败时没有该回退；Windows 主机路由失败同样只告警），正常情况下隧道不会捕获自己的传输流量。
-- **Apple（macOS/iOS）**: Network Extension 为缺失地址族安装占位设置（`fd00::/128` + `::/0` 或 `192.0.2.1/32` + `0.0.0.0/0`），在扩展内丢弃该地址族；两个地址都无法解析时启动失败。详见 [apple/README.md](apple/README.md)。
-- **DNS 服务器**: 所有平台都只安装被隧道承载地址族的解析器，并在配置的解析器全部属于未承载地址族时改用承载地址族的公共解析器。桌面端没有配置 DNS 服务器时保持系统 DNS 不变；Apple 应用在过滤后列表为空（未配置或全部被过滤）时使用承载地址族的公共解析器。
+If a full tunnel carries only one address family, the other family's traffic would otherwise leave through the physical default route even though the UI says "connected". Turbo now captures that default route:
 
-IPv6 被禁用的主机会被识别（Linux 读取 `disable_ipv6`，macOS 用 socket 探测，Windows 查询 `GetIpForwardTable2(AF_INET6)`），IPv6 路由失败时不会强行中止连接；Windows 上的实际返回值仍需 CI 确认。
+- **Desktop (Linux, macOS CLI/daemon, Windows):** for a full-tunnel config (a `/0`, or a complete pair of `/1` routes, in either family), `ClientRoutePlan` adds two override routes for the missing family pointing at the TUN (`::/1` + `8000::/1` for an IPv4-only tunnel; `0.0.0.0/1` + `128.0.0.0/1` for an IPv6-only tunnel).
+- **Replacing a /0:** A configured `/0` of that family is replaced by the `/1` pair (independent of metrics, and without deleting the system default route). The TUN read path drops that family's packets before forwarding, and the routes it added are removed on disconnect.
+- **Route conflicts:** If any tunnel or fail-closed `/1` route prefix already exists in the routing table, the client refuses to start with an error naming that prefix, rolls back any routes it just added, and leaves the pre-existing route untouched.
+- **Exclusion routes:** For exclusion routes (`excluded_routes` and Windows server host exclusions), a pre-existing route that does not match the physical target also fails startup, while a matching pre-existing exclusion route is left in place and is never deleted by Turbo. With only split routes (no `/0` or full `/1` pair), nothing changes: no synthetic routes, no filtering. Dual-stack tunnels are unchanged.
+- **The limits:** two `/1` routes do not override more specific routes. Connected LAN subnets on the physical interface, link-local (`fe80::/10`, `169.254/16`) and multicast (such as `ff02::fb` mDNS) have longer prefixes, so that family's traffic to those destinations still leaves via the physical interface. Prefixes listed in the desktop `excluded_routes` (either family) are also added back via the physical gateway and bypass the tunnel.
+- **Server and pool addresses:** Turbo tries to keep the connection to the server off the tunnel. On desktop, outbound sockets to the server (including MUX rotation and self-healing connections) try to bind the physical interface. For every address family where that binding can't be set up, Turbo installs host exclusion routes for the server and pool IPs of that family that the tunnel routes would capture. Windows has no socket binding and always does this. If the physical route for the family the connection actually uses can't be set up (no physical gateway, a failed route add, or a conflicting route), connecting fails closed.
+- **Apple (macOS/iOS):** the Network Extension installs placeholder settings for the missing family (`fd00::/128` + `::/0`, or `192.0.2.1/32` + `0.0.0.0/0`) and drops that family inside the extension. If neither address can be resolved, startup fails. On iOS, Android and the macOS Network Extension, routes are applied declaratively by the OS VPN API; Turbo doesn't edit the routing table there. See [apple/README.md](apple/README.md).
+- **DNS:** all platforms install only resolvers of the family the tunnel carries, and fall back to public resolvers of that family when all configured resolvers belong to the uncarried family. Desktop keeps the system DNS unchanged when no servers are configured; the Apple apps use public resolvers of the carried family when the filtered list is empty.
 
-仍需 CI/真机验证：Linux 的 netns 测试（需 root 与 `/dev/net/tun`，`cargo test -p turbo-vpn --lib linux_full_tunnel_blackhole_routes_in_private_netns -- --ignored`）目前只覆盖 IPv4-only 方向；macOS 需确认路由 socket 接受无该地址族地址的 utun 上的 on-link `/1` 路由、流量确实被捕获并丢弃、断开后路由被删除且主机连通性恢复；Windows 需确认 Wintun/`CreateIpForwardEntry2` 接受 unspecified next-hop 的 `/1` 对、metric 5 生效、断开时删除、跨地址族服务器排除，以及 IPv6 禁用时的查询结果；macOS/iOS CI 需确认 NetworkExtension 接受 Apple 的占位设置。
+Hosts with IPv6 disabled are detected (Linux reads `disable_ipv6`, macOS probes a socket, Windows queries `GetIpForwardTable2(AF_INET6)`), and IPv6 route failures there do not abort the connection. The Windows return values still need CI confirmation.
 
-### 混淆与填充校验
+Still needs CI or real-device verification: the Linux netns test (needs root and `/dev/net/tun`; `cargo test -p turbo-vpn --lib linux_full_tunnel_blackhole_routes_in_private_netns -- --ignored`) only covers the IPv4-only direction today. On macOS, confirm that the routing socket accepts on-link `/1` routes on a utun with no address of that family, that traffic is really captured and dropped, and that routes are removed and connectivity returns after disconnect. On Windows, confirm Wintun / `CreateIpForwardEntry2` accepts `/1` pairs with an unspecified next hop, metric 5 applies, routes are removed on disconnect, cross-family server exclusion works, and what the query returns with IPv6 disabled. macOS/iOS CI must confirm NetworkExtension accepts Apple's placeholder settings.
 
-`[obfuscation]` 在启动时校验：`padding_probability` 必须在 0.0–1.0 之间，`padding_min ≥ 1` 且 `padding_min ≤ padding_max`，`padding_max` 不超过 16000（或更小的帧上限），`jitter_min_ms ≤ jitter_max_ms` 且 `jitter_max_ms ≤ 1000`。`padding_distribution` 可选 `"uniform"` / `"triangular"`（默认 triangular）。
+### Routing, `excluded_routes` and fail-closed behaviour
 
-`tls_record_padding = true` 会把每次写入填充到 16KB TLS Record 的下一档（256/512/1024/1400/4096/16384 字节；恰好落在档位、距 16384 字节不足 4 字节或超过 16 KiB 的写入不填充），代价是带宽开销，收益是记录大小更均匀。
+Think of routes as road signs. A wrong sign sends traffic down a shortcut you never meant to take, so Turbo would rather stop than guess.
+
+On desktop, Turbo edits your routing table, so it is deliberately strict about it. The short version: if Turbo can't keep your traffic and the server's traffic where they belong, it stops instead of quietly running unrouted.
+
+```toml
+[network]
+routes = ["0.0.0.0/1", "128.0.0.0/1"]                 # send everything through the tunnel
+excluded_routes = ["192.168.0.0/16", "10.0.0.0/8"]    # keep these on the physical network
+```
+
+- **Excluded routes go around the tunnel.** Each `excluded_routes` prefix gets a route via your physical gateway. Duplicate entries are merged. `0.0.0.0/0` and `::/0` are rejected, so connecting fails with an error.
+- **No CAP_NET_RAW on Linux.** If the client can't bind sockets to the physical interface (SO_BINDTODEVICE needs CAP_NET_RAW), Turbo logs a warning and uses host exclusion routes for that address family instead. Grant CAP_NET_RAW if you want socket binding.
+- **Some excluded routes are skipped on purpose.** An entry in the IP family the tunnel doesn't carry (the blackholed family of a single-stack full tunnel) is skipped with a warning, because sending it out the physical interface would leak that traffic. IPv6 entries are skipped on hosts without IPv6.
+- **`excluded_routes` never carves holes in `routes`.** It only adds physical exceptions. If a route the tunnel needs already exists, or is shadowed by a route with a lower metric, connecting fails closed. Delete the conflicting route or change `routes`; `excluded_routes` cannot fix that.
+- **Metrics and cleanup.** On Linux, IPv6 tunnel and blackhole routes use metric 1, and IPv4 routes use metric 0. Turbo only ever deletes routes it created itself. A matching exclusion route that already existed is left in place.
+- **Mobile and the Apple Network Extension.** iOS, Android and the macOS Network Extension apply routes declaratively through the OS VPN API. Turbo doesn't edit the routing table there.
+
+### Obfuscation and padding validation
+
+`[obfuscation]` is validated at startup:
+
+- `padding_probability` must be between 0.0 and 1.0.
+- `padding_min >= 1` and `padding_min <= padding_max`.
+- `padding_max` must not exceed 16000 (or a smaller frame limit).
+- `jitter_min_ms <= jitter_max_ms` and `jitter_max_ms <= 1000`.
+- `padding_distribution` is `"uniform"` or `"triangular"` (default: triangular).
+
+Built-in defaults: `enabled = true`, `padding_probability = 0.15`, `padding_min = 40`, `padding_max = 1200`, `padding_distribution = "triangular"`, `jitter_min_ms = 0`, `jitter_max_ms = 20`. The values in `examples/*.toml` are examples, not necessarily the defaults (the examples set `jitter_max_ms = 0`).
+
+`tls_record_padding = true` pads each write up to the next 16 KB-record bucket (256 / 512 / 1024 / 1400 / 4096 / 16384 bytes). Writes that are already exactly on a bucket, within 3 bytes below 16384, or larger than 16 KiB are not padded. A write within 3 bytes below any other bucket is padded to the next bucket instead (a padding frame needs at least 4 bytes). You pay bandwidth for more uniform record sizes.
+
+### Connection and transport options
+
+From `examples/client.toml` (note: `examples/client.toml` sets `protocols = ["udp", "tcp"]`, while the built-in default when `protocols` is omitted is `["tcp"]`):
+
+```toml
+[transport]
+protocols = ["udp", "tcp"]       # ordered; first is preferred (code default: ["tcp"])
+parallel_connections = 1         # 1 or more
+dual_stack = false               # aggregate IPv4 + IPv6 connections
+insecure = false                 # testing only!
+tcp_nodelay = true
+port_hopping_interval_s = 0      # 0 = off (UDP/QUIC only)
+
+[connection]
+mtu = 1280
+outer_mtu = 1420
+timeout_s = 30
+retry_interval_s = 5
+keep_alive_interval_s = 25
+max_lifetime_s = 300             # rotate connections; 0 = off
+lifetime_jitter_s = 60
+mux_mode = "round_robin"         # or "active_standby"
+```
+
+The server clamps `connection.timeout_s` to the range 1 to 300 seconds and logs a warning when it has to adjust the value. Pre-authentication deadlines are capped at 10 seconds (see [QUIC (UDP) and JLS](#quic-udp-and-jls)).
+
+Server-side extras in `examples/server.toml`: `isolate_clients = true` (clients cannot reach each other), `[connection] tcp_nodelay`, and `interface_name` (below). A client can request a fixed address with `static_client_ip` / `static_client_ip_v6` as **top-level** client keys (before any `[section]`, not under `[server]`); if the address is taken, the connection is refused.
+
+### Environment variable overrides
+
+Any config key can be overridden by an environment variable with the `TURBO_` prefix, using `__` between nesting levels:
+
+```bash
+TURBO_LOG__LEVEL=debug turbo server --config server.toml
+```
+
+The prefix is configurable with `--env-prefix` (default `TURBO_`). The old `MIRAGE_*` variables are still read with a deprecation warning and will be removed in Turbo 1.0.0.
+
+### Lifecycle hooks and `interface_name`
+
+`post_up` and `post_down` run commands after the tunnel interface is created and before it is destroyed, just like WireGuard's PostUp/PostDown. `%i` is replaced by the TUN interface name (the `interface_name` you set; without it the OS assigns one, so set `interface_name` when you use `%i`). Names that are empty, longer than 15 characters, start with `-`, are `.` or `..`, or contain anything but letters, digits, `_`, `.`, `-` are rejected and no hooks run. Without them, Turbo does no automatic network setup. Both must sit at the **top level** of the TOML, before any `[section]`.
+
+Hooks are locked down for safety:
+
+- The interface name must be on an allowlist (at most 15 characters, only letters, digits, `_`, `.`, `-`, and not starting with `-`). Otherwise **no hooks run at all**.
+- Each command has a 10 second timeout (the whole process group is killed on timeout).
+- stdout and stderr are each truncated to 64 KiB.
 
 ---
 
-## 网络配置 (服务端)
+## Server network setup
 
-使用 `post_up` / `post_down` 生命周期脚本配置网络，与 WireGuard 的 PostUp/PostDown 用法一致。
-`%i` 会自动替换为 TUN 接口名（如 `turbo0` 或 `interface_name` 指定的名称）。
+For the server to route client traffic, it needs IP forwarding and NAT. Configure it with `post_up` / `post_down` so it comes and goes with the tunnel.
 
-> [!NOTE]
-> 生命周期钩子有安全限制：接口名必须在白名单内（≤ 15 字符，仅字母数字与 `_ . -`，不能以 `-` 开头），否则不执行任何钩子；每条命令 10 秒超时（超时终止整个进程组），stdout/stderr 各最多保留 64 KiB。
-
-### iptables (Debian 12 及以前 / Ubuntu 20.04)
+### iptables (Debian 12 and earlier / Ubuntu 20.04)
 
 ```toml
-# 指定 TUN 接口名（可选）
+# Name of the TUN interface (optional)
 interface_name = "turbo0"
 
 post_up = [
@@ -464,7 +677,7 @@ post_up = [
     "sysctl -w net.ipv6.conf.all.forwarding=1",
     "iptables -A FORWARD -i %i -j ACCEPT",
     "iptables -A FORWARD -o %i -j ACCEPT",
-    "iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE",
+    "iptables -t nat -A POSTROUTING -s 10.11.12.0/24 -o eth0 -j MASQUERADE",
     "ip6tables -A FORWARD -i %i -j ACCEPT",
     "ip6tables -A FORWARD -o %i -j ACCEPT",
     "ip6tables -t nat -A POSTROUTING -s fd00::/64 -o eth0 -j MASQUERADE",
@@ -472,7 +685,7 @@ post_up = [
 post_down = [
     "iptables -D FORWARD -i %i -j ACCEPT",
     "iptables -D FORWARD -o %i -j ACCEPT",
-    "iptables -t nat -D POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE",
+    "iptables -t nat -D POSTROUTING -s 10.11.12.0/24 -o eth0 -j MASQUERADE",
     "ip6tables -D FORWARD -i %i -j ACCEPT",
     "ip6tables -D FORWARD -o %i -j ACCEPT",
     "ip6tables -t nat -D POSTROUTING -s fd00::/64 -o eth0 -j MASQUERADE",
@@ -492,7 +705,7 @@ post_up = [
     "nft add rule inet turbo forward iifname %i accept",
     "nft add rule inet turbo forward oifname %i accept",
     "nft add chain inet turbo postrouting { type nat hook postrouting priority 100 \\; }",
-    "nft add rule inet turbo postrouting ip saddr 10.0.0.0/24 oifname eth0 masquerade",
+    "nft add rule inet turbo postrouting ip saddr 10.11.12.0/24 oifname eth0 masquerade",
     "nft add rule inet turbo postrouting ip6 saddr fd00::/64 oifname eth0 masquerade",
 ]
 post_down = [
@@ -501,36 +714,123 @@ post_down = [
 ```
 
 > [!TIP]
-> 不配置 `post_up` / `post_down` 则不进行任何自动网络配置。
-> nftables 的 `post_down` 只需一条命令即可清理所有规则，比 iptables 更简洁。
+> Adjust `-s 10.11.12.0/24` / `ip saddr 10.11.12.0/24`, `fd00::/64` and `eth0` to match your `tunnel_network` and your real outbound interface. nftables cleanup is a single command, which is neater than iptables.
 
 ---
 
-## 用户管理
+## Migrating from Mirage
 
-使用 `Argon2` 加密存储密码：
+Turbo is the new name of Mirage. In short:
 
-```bash
-turbo users --add /path/to/users      # 添加用户（users 为用户文件路径，默认 ./users）
-turbo users --delete /path/to/users   # 删除用户
-```
+- Crate `mirage` is now `turbo-vpn` (`cargo install turbo-vpn`); the binary is `turbo`. The GUI binaries are `turbo-client-gui` and `turbo-client-daemon`.
+- Server config directory `/etc/mirage/` is now `/etc/turbo/`; desktop GUI config moves from `~/.config/mirage` to `~/.config/turbo` (legacy fallbacks work until `1.0.0`).
+- Environment variables move from `MIRAGE_*` to `TURBO_*` (the old ones still work with a warning until `1.0.0`).
+- Apple bundle IDs changed (`com.mciart.turbo`, `com.mciart.turbo.tunnel`, App Group `group.com.mciart.turbo`), so you re-add or re-import your tunnels.
+- Version `0.1.0` also brings breaking security and transport changes: session-id camouflage authentication, mandatory server pins in turbo mode, per-connection inner keys, WebSocket/gRPC/CDN transports, IPv6-primary tunnels and single-stack no-leak routing.
 
----
-
-## 路线图
-
-- [x] **Phase 1**: TCP/TLS 隧道
-- [x] **Phase 2**: Turbo 伪装协议 (TCP 层 SNI 伪装 + 抗主动探测)
-- [x] **Phase 3**: 流量混淆 (Padding, Jitter, Heartbeat)
-- [x] **Phase 4**: QUIC 传输 (h3 伪装, 0-RTT, Port Hopping)
-- [x] **Phase 5**: 双栈聚合 + 连接轮换
-- [x] **Phase 6**: **JLS 集成** — QUIC 层 Turbo 伪装 (无需证书, 0-RTT, 抗主动探测)
-- [x] **Phase 7**: **Apple 原生 GUI** — SwiftUI (macOS + iOS/iPadOS) + Network Extension
-- [x] **Phase 7.5**: **纵深加密** — 应用层 ChaCha20-Poly1305 AEAD + TLS 记录填充 + 双向填充对称
-- [x] **Phase 8**: CDN 支持 (WebSocket, gRPC)
+The full guide, with the complete mapping table and step-by-step instructions, is in **[MIGRATION.md](MIGRATION.md)** (Persian: [MIGRATION.fa.md](MIGRATION.fa.md)).
 
 ---
 
-## 许可证
+## FAQ
 
-Turbo 使用 AGPL-3.0 许可证。
+**Why does probing my server show a real website (for example Microsoft's)?**
+That is the point. 🎭 A connection that does not carry a valid HMAC token in the ClientHello `legacy_session_id` is forwarded to `camouflage.target_sni:443`. A scanner, a censor or a curious browser sees the genuine site. If you see it while testing your own client, check that `camouflage.secret` matches on both sides and that the system clocks are close (the token has a +/-120 s window).
+
+**I get a certificate or pin mismatch error. What now?**
+The client pins the server's public key. Run `turbo pin --cert <server_cert.pem>` on the server and put the output into the client's `camouflage.server_pins`. If you regenerated the certificate key, the pin changed. During key rotation, keep both the old and new pins in the list. Be careful with `turbo pin --fetch`: it is trust-on-first-use, so compare it with the operator's value.
+
+**Startup fails saying a pin or secret is required. Why?**
+In turbo mode, clients using `tcp` (or `websocket`/`grpc` without `cdn = true`) must have `camouflage.secret` and at least one `server_pins` entry, unless `transport.insecure = true` (testing only). The failure is deliberate: Turbo refuses to run unprotected against man-in-the-middle attacks.
+
+**TCP or QUIC?**
+TCP+TLS works almost everywhere and is the best-camouflaged on networks that allow 443/TCP. QUIC (UDP, JLS) has lower latency (no TCP+TLS handshake stack), but some networks throttle or block long UDP flows (port hopping helps). A good default is `protocols = ["udp", "tcp"]`: QUIC first, TCP as fallback.
+
+**How do I put Turbo behind a CDN?**
+Enable `[websocket]` and/or `[grpc]` on the server, list the CDN origin names in `cdn_server_names`, and on the client use `protocols = ["websocket"]` with `[transport.websocket] host = "<cdn domain>"` and `cdn = true` (or `authority` for gRPC). See [WebSocket and gRPC transport](#websocket-and-grpc-transport). Remember the CDN sees plaintext authentication unless you trust it. Inner encryption protects the data stream, not the login exchange.
+
+**Why is the gRPC path still `/mirage.MirageTunnel/Stream`?**
+It is kept for wire compatibility with existing deployments. Renaming it would break old clients and servers, so it stays.
+
+**Does it work on iPhone and iPad?**
+Yes, through the native SwiftUI app in `apple/Turbo`, but you have to build it yourself with Xcode and your own signing team. There is no App Store version. See [iPhone, iPad and the native macOS app](#iphone-ipad-and-the-native-macos-app).
+
+**Does the Docker image run as root?**
+No. It runs as the `turbo` user with only `cap_net_admin` and `cap_net_bind_service`. `/etc/turbo` is `root:turbo` mode `0750`, so make sure mounted config files are readable by that user. For admin commands that write files, use `docker exec -u root <container> turbo users ...`.
+
+**Where are the logs?**
+The CLI (`turbo client` / `turbo server`) logs to the terminal; control the verbosity with `[log] level` (`trace`, `debug`, `info`, `warn`, `error`) or `TURBO_LOG__LEVEL`. The desktop daemon writes `turbo-<instance>.log` in `$XDG_STATE_HOME`, else `$XDG_RUNTIME_DIR`, else `<tmp>/turbo-<uid>/` (directory mode 0700, log mode 0600; the log is root-owned when the elevated daemon creates it, so read it with `sudo`). See [MIGRATION.md](MIGRATION.md). On macOS, the Apple/FFI tunnel writes `turbo_tunnel.log` into the directory named by `TURBO_LOG_DIR` (default `/tmp`). On iOS, Rust `tracing` file logging is disabled to stay within the Network Extension memory limit, so diagnostics come from Swift system logging (`Logger` / `NSLog`).
+
+**The server starts but clients have no internet.**
+You probably need forwarding and NAT. See [Server network setup](#server-network-setup), and check that `post_up` sits at the top level of the TOML and the interface name passes the allowlist.
+
+---
+
+## Security notes
+
+> [!NOTE]
+> The full analysis, known issues, improvement plan and detection-countermeasure matrix are in **[SECURITY_ANALYSIS.md](SECURITY_ANALYSIS.md)** (written in Chinese). To report a vulnerability, follow **[SECURITY.md](SECURITY.md)**: use a [GitHub private security advisory](https://github.com/aliheidari3650-arch/mirage/security/advisories/new), not a public issue.
+
+**Against the attacks in *Killing the Parrot*:**
+
+| Attack | Reality (Go/uTLS) | **Turbo** |
+|---|---|---|
+| JA3/JA4 fingerprint | uTLS imitation | BoringSSL, native |
+| CCS counter threshold | Fatal (16 vs 32) | Resists (32 end to end) |
+| Warning alert counter | Exposed | Native behavior |
+| Injection attacks (4.5) | Go behaves differently | BoringSSL handles this differently |
+| ECH GREASE leak | uTLS bug | BoringSSL, native |
+| Replay attacks (4.4) | Go TLS differs from the real server | Mitigated by proxy fallback |
+
+**Protections in this version:**
+
+- **Camouflage authentication:** HMAC-SHA256 in the ClientHello `legacy_session_id`, constant-time check, replay cache, +/-120 s window.
+- **Certificate pinning is required for turbo-mode clients** (unless `transport.insecure = true` or all stream protocols are explicit `cdn = true`; a UDP-only client is not checked at load time, but its QUIC handshake still needs a pin or `transport.insecure = true` for a self-signed server). Self-signed certificates are fine here, as long as you got the pin through a trusted channel (the pin is what stops a MITM).
+- **Per-connection inner keys:** nonce exchange plus HKDF; peers lacking the key or nonce are rejected, and there is never a plaintext fallback.
+- **Bounded camouflage fallback:** shared pool, startup DNS, pre-warmed connections, global 256 concurrency limit, 60 s idle / 300 s absolute timeouts, 64 MiB per-connection cap.
+- **Hardened lifecycle hooks:** interface-name allowlist, 10 s timeout with process-group kill, 64 KiB output cap.
+- **Single-stack tunnels are designed not to leak** the other family (with the limits described above).
+- **Fail-closed routing:** if the server's addresses can't be kept off the tunnel, or a route the tunnel needs is already taken, connecting stops rather than running unrouted. Turbo only removes routes it created itself. Details are in [Routing, `excluded_routes` and fail-closed behaviour](#routing-excluded_routes-and-fail-closed-behaviour).
+- **Sanitized config errors:** no secrets echoed.
+
+**Practical advice:**
+
+- Keep `camouflage.secret` and `camouflage.inner_key` at **32 bytes or more** and generate them yourself (`openssl rand -hex 32` gives 64). Never use the placeholder text from the examples, and never reuse the `examples/cert/` test certificate.
+- Run the server **as a non-root user** (the Docker image already does).
+- Verify every fetched pin against the operator's `turbo pin --cert` output.
+- Use `cdn = true` only with a CDN you trust: it terminates TLS and can see credentials.
+- Treat `transport.insecure = true` as a test switch only.
+
+**Known open items (honest list):**
+
+- Proxy fallback has a timing difference from a genuine origin (medium risk, priority P1 in `SECURITY_ANALYSIS.md`).
+- Several routing behaviors still need CI or real-device verification (macOS, Windows, Apple Network Extension; see [above](#single-stack-tunnels-capturing-the-other-family-with-limits)).
+- The Swift side of the Apple app needs macOS CI verification.
+- The project is in development and testing; it has not had an independent security audit that we can point to.
+
+---
+
+## Roadmap
+
+- [x] **Phase 1:** TCP/TLS tunnel
+- [x] **Phase 2:** Turbo camouflage protocol (TCP-layer SNI camouflage + active-probe resistance)
+- [x] **Phase 3:** Traffic obfuscation (padding, jitter, heartbeat)
+- [x] **Phase 4:** QUIC transport (h3 camouflage, port hopping)
+- [x] **Phase 5:** Dual-stack aggregation + connection rotation
+- [x] **Phase 6:** **JLS integration** (QUIC-layer Turbo camouflage: no certificate, no extra round trips, active-probe resistance)
+- [x] **Phase 7:** **Native Apple GUI** (SwiftUI for macOS and iOS/iPadOS, with a Network Extension)
+- [x] **Phase 7.5:** **Defense in depth** (application-layer ChaCha20-Poly1305, TLS record padding, symmetric padding)
+- [x] **Phase 8:** CDN support (WebSocket, gRPC)
+- [ ] Close the open items from [SECURITY_ANALYSIS.md](SECURITY_ANALYSIS.md), starting with the fallback timing difference
+- [ ] CI/real-device verification of the routing and Apple Network Extension behaviors listed above
+- [ ] Android client (the `android/` skeleton is frozen and not shipped)
+
+---
+
+## License and credits
+
+Turbo is licensed under **AGPL-3.0-or-later**; see [LICENCE](LICENCE).
+
+Turbo grew out of the Mirage project (authors listed in `Cargo.toml`: `mciart`), which itself started as a fork of [Quincy](https://github.com/quincy-rs/quincy) by Jakub Kubík. It builds on BoringSSL, rustls-jls (JLS) and the wider Rust networking ecosystem. Thank you to everyone whose work made this possible. 💙
+
+Other languages: [فارسی](README.fa.md) | [简体中文](README.zh-CN.md)

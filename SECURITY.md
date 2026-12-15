@@ -4,7 +4,7 @@
 
 Only the latest _minor_ version of Turbo is supported.
 
-If the latest version is `0.13.3`, then a reported vulnerability will only get patched for `0.13.X` versions. 
+For example, if the latest version is `0.2.1`, a reported vulnerability will only get patched for `0.2.X` versions. 
 Any other versions affected by the vulnerability will get yanked on crates.io and marked as yanked on their respective GitHub release pages.
 
 ## Reporting a Vulnerability
