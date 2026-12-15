@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
-# TODO(owner): Pin base images by digest once the digests can be verified, e.g.
-#   FROM rust:1-slim-bookworm@sha256:<verified-digest> AS builder
-#   FROM debian:bookworm-slim@sha256:<verified-digest> AS runner
-# Digests are deliberately not invented here (no offline source was available).
+# Base images are pinned by multi-arch index digest (tag kept for readability).
+# Resolved 2026-12-15 from Docker Hub. To refresh, re-resolve the digest of each
+# tag (e.g. `docker buildx imagetools inspect rust:1-slim-bookworm`) and update
+# both lines; consider Dependabot or Renovate to automate this.
 
 # ---- Build stage -----------------------------------------------------------
 # Use a glibc (Debian) toolchain: boring-sys needs cmake/clang/llvm/perl/go/nasm,
 # and musl introduces friction with jemalloc and BoringSSL.
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -31,20 +31,25 @@ ARG FEATURES=jemalloc,offload
 RUN cargo build --release -p turbo-vpn --bin turbo --no-default-features --features "${FEATURES}"
 
 # ---- Runtime stage ---------------------------------------------------------
-FROM debian:bookworm-slim AS runner
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runner
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user owning its config and data directories. Mount a server.toml at
-# /etc/turbo/server.toml (or override CMD) at runtime.
-# /etc/mirage is kept owned by turbo:turbo for legacy bind-mount compatibility.
+# Non-root service user. Config directories (/etc/turbo and the legacy
+# /etc/mirage, which the binary falls back to) are root-owned and group-readable
+# by turbo (root:turbo 0750): the server only reads config, so a compromised
+# process cannot plant or alter it. Only the state/data dirs are turbo-owned.
+# Mount a server.toml at /etc/turbo/server.toml (or override CMD) at runtime;
+# mounted files must be readable by group turbo (or world).
 RUN groupadd --system turbo \
     && useradd --system --gid turbo --home-dir /var/lib/turbo turbo \
-    && mkdir -p /etc/turbo /var/lib/turbo /usr/srv/turbo /etc/mirage \
-    && chown -R turbo:turbo /etc/turbo /var/lib/turbo /usr/srv/turbo /etc/mirage
+    && mkdir -p /etc/turbo /etc/mirage /var/lib/turbo /usr/srv/turbo \
+    && chown root:turbo /etc/turbo /etc/mirage \
+    && chmod 0750 /etc/turbo /etc/mirage \
+    && chown -R turbo:turbo /var/lib/turbo /usr/srv/turbo
 
 COPY --from=builder /tmp/turbo-build/target/release/turbo /usr/local/bin/turbo
 

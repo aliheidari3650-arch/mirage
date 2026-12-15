@@ -55,7 +55,7 @@ All legacy compatibility shims below remain active through `0.1.x` and `0.2.x` w
 - **CLI `--config` path fallback**: If a requested `/etc/turbo/<file>` or `~/.config/turbo/<file>` file does not exist, `turbo` checks `/etc/mirage/<file>` or `~/.config/mirage/<file>` and loads it with a deprecation warning (explicit custom paths elsewhere are not rewritten).
 - **Desktop GUI config directory**: When `--config-dir` is not explicitly passed and `~/.config/turbo` (Unix) or `%AppData%/turbo` (Windows) is missing or has no `.toml` files while `~/.config/mirage` (`%AppData%/mirage`) contains `.toml` files, `turbo-client-gui` reads from the legacy directory and logs a warning. User files are never moved or deleted automatically.
 - **TOML `camouflage.mode = "mirage"`**: Accepted identically to `mode = "turbo"` with a deprecation warning during config validation.
-- **Docker container compatibility**: The image keeps an empty `/etc/mirage` directory owned by `turbo:turbo` (so `-v ./config:/etc/mirage` continues to work via the CLI fallback) and ships `/usr/local/bin/mirage` (a wrapper script without `setcap` that warns on stderr and `exec`s `/usr/local/bin/turbo "$@"`).
+- **Docker container compatibility**: The image keeps an empty `/etc/mirage` directory (`root:turbo`, mode `0750`, like `/etc/turbo`; mounted config must be readable by the container's `turbo` user) (so `-v ./config:/etc/mirage` continues to work via the CLI fallback) and ships `/usr/local/bin/mirage` (a wrapper script without `setcap` that warns on stderr and `exec`s `/usr/local/bin/turbo "$@"`).
 
 ### Wire Compatibility Kept
 

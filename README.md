@@ -156,6 +156,7 @@ docker run --rm \
 - `--cap-add=NET_ADMIN` 与 `--device=/dev/net/tun` 用于创建 TUN 接口；`cap_net_bind_service` 让非 root 进程可以绑定 443。
 - 把 `server.toml`（以及证书、私钥、users 文件）放在挂载的 `config/` 目录，容器内路径为 `/etc/turbo/`。
 - 运行客户端时覆盖默认命令：`ghcr.io/aliheidari3650-arch/turbo-vpn:latest client --config /etc/turbo/client.toml`。
+- 镜像内 `/etc/turbo` 为 `root:turbo` `0750`，服务进程只读配置；挂载的文件必须能被容器内的 `turbo` 用户读取（用 `docker run --rm --entrypoint id ghcr.io/aliheidari3650-arch/turbo-vpn:latest turbo` 查看其 uid/gid）。需要写配置的管理命令（如 `turbo users`）请以 root 运行：`docker exec -u root <容器> turbo users ...`。
 
 ---
 
