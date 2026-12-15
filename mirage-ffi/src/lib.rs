@@ -51,8 +51,14 @@
 //!   fit, whole trailing entries are dropped (with a warning in the Rust
 //!   log) so the string always remains valid JSON.
 
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub mod android_interface;
 pub mod config;
+#[cfg(any(target_os = "android", test))]
+pub mod handle_registry;
 pub mod interface;
+#[cfg(target_os = "android")]
+pub mod jni;
 pub mod runtime;
 pub mod toml_pins;
 pub mod types;
@@ -309,7 +315,9 @@ pub unsafe extern "C" fn mirage_free_string(s: *mut c_char) {
 /// Error strings are rendered through mirage's
 /// [`user_safe_config_error`](mirage::config::error_display::user_safe_config_error)
 /// and never echo TOML source text or secret values.
-fn parse_config_from_toml(toml_str: &str) -> Result<mirage::config::ClientConfig, String> {
+pub(crate) fn parse_config_from_toml(
+    toml_str: &str,
+) -> Result<mirage::config::ClientConfig, String> {
     use figment::providers::{Format, Toml};
     use figment::Figment;
     use mirage::config::error_display::{user_safe_config_error, ConfigErrorOrigin};

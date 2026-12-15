@@ -1,17 +1,96 @@
-//! Cross-platform socket protection — binds outbound sockets to physical interfaces.
+//! Cross-platform socket protection — keeps outbound sockets off the TUN.
 //!
 //! Prevents VPN traffic loops by ensuring server-bound sockets always use
 //! the physical NIC, never the TUN interface. Replaces exclusion routes with
 //! a more robust, per-socket approach.
+//!
+//! Desktop binds sockets to the detected physical interface. Android cannot
+//! do that (an unprivileged app has no `CAP_NET_RAW`): its sanctioned
+//! mechanism is `VpnService.protect(fd)`, so a [`ProtectHook`] registered by
+//! the embedding app is applied instead. Android is fail-closed: without a
+//! hook (or when the hook reports failure) the outbound socket is refused.
 
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use tracing::{debug, info, warn};
 
 #[cfg(not(target_os = "ios"))]
 use crate::error::RouteError;
 use crate::Result;
+
+#[cfg(unix)]
+pub type RawFd = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawFd = std::os::windows::io::RawSocket;
+
+/// A process-wide callback which protects one outbound socket descriptor.
+///
+/// Returns `true` only when the platform confirmed the socket bypasses the
+/// VPN (on Android: `VpnService.protect(fd)`). A hook must be a leaf call:
+/// no re-entry into the native library and no locks shared with the tunnel.
+pub type ProtectHook = Arc<dyn Fn(RawFd) -> bool + Send + Sync>;
+
+static PROTECT_HOOK: OnceLock<Mutex<Option<ProtectHook>>> = OnceLock::new();
+
+fn protect_hook_slot() -> &'static Mutex<Option<ProtectHook>> {
+    PROTECT_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers (or clears, with `None`) the process-wide protect hook.
+///
+/// The Android app registers the hook before starting its tunnel; desktop
+/// callers never register one and keep the interface-binding behaviour.
+pub fn set_protect_hook(hook: Option<ProtectHook>) {
+    match protect_hook_slot().lock() {
+        Ok(mut slot) => *slot = hook,
+        Err(poisoned) => *poisoned.into_inner() = hook,
+    }
+}
+
+/// Protects an outbound socket before it is connected (or first used).
+///
+/// - Android: delegates to the registered [`ProtectHook`] and fails closed
+///   (`Err`) when no hook is registered or the hook reports failure. The
+///   `interface` argument is meaningless there and is ignored.
+/// - Linux/macOS/other Unix: binds the socket to `interface` when one was
+///   detected; `None` is a no-op preserving the desktop best-effort path.
+/// - iOS/Windows: as before (`iOS` is implicit, Windows binds the local IP).
+///
+/// Returns `Ok(true)` when the socket is protected (or protection is not
+/// needed on this platform).
+pub fn protect_outbound(fd: RawFd, interface: Option<&str>, is_ipv6: bool) -> Result<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (interface, is_ipv6);
+        let hook = match protect_hook_slot().lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(hook) = hook else {
+            return Err(RouteError::PlatformError {
+                message: format!("no Android socket-protect hook registered for fd {fd}"),
+            }
+            .into());
+        };
+        if hook(fd) {
+            Ok(true)
+        } else {
+            Err(RouteError::PlatformError {
+                message: format!("VpnService.protect failed for fd {fd}"),
+            }
+            .into())
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        match interface {
+            Some(interface) => protect_socket(fd, interface, is_ipv6).map(|()| true),
+            None => Ok(true),
+        }
+    }
+}
 
 // ─── Detect outbound interface ────────────────────────────────────────
 
@@ -19,7 +98,7 @@ use crate::Result;
 /// Must be called BEFORE TUN is created (while default route still
 /// points to the physical NIC).
 /// If `tun_name` is provided, any match is rejected (stale route from previous session).
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 pub fn detect_outbound_interface(target: IpAddr, tun_name: Option<&str>) -> Result<String> {
     use crate::network::route::{get_gateway_for, RouteTarget};
 
@@ -55,7 +134,7 @@ pub fn detect_outbound_interface(target: IpAddr, tun_name: Option<&str>) -> Resu
 }
 
 /// Fallback: detect the default outbound interface.
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 fn detect_default_interface() -> Result<String> {
     // Try to detect via 8.8.8.8 route (common approach)
     use crate::network::route::{get_gateway_for, RouteTarget};
@@ -72,12 +151,19 @@ fn detect_default_interface() -> Result<String> {
     }
 }
 
+/// iOS/Android: no interface to detect. iOS protects implicitly; Android
+/// uses the protect hook instead, so callers skip detection entirely.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn detect_outbound_interface(_target: IpAddr) -> Result<String> {
+    Ok(String::new())
+}
+
 // ─── Socket Protection ───────────────────────────────────────────────
 
 /// Bind a raw file descriptor to a specific network interface.
 /// This ensures traffic on this socket NEVER enters the TUN.
 #[cfg(target_os = "macos")]
-pub fn protect_socket(fd: std::os::fd::RawFd, interface: &str, is_ipv6: bool) -> Result<()> {
+pub fn protect_socket(fd: RawFd, interface: &str, is_ipv6: bool) -> Result<()> {
     let if_index = unsafe {
         let c_name = std::ffi::CString::new(interface).map_err(|_| RouteError::PlatformError {
             message: "Invalid interface name".into(),
@@ -130,7 +216,7 @@ pub fn protect_socket(fd: std::os::fd::RawFd, interface: &str, is_ipv6: bool) ->
 }
 
 #[cfg(target_os = "linux")]
-pub fn protect_socket(fd: std::os::fd::RawFd, interface: &str, _is_ipv6: bool) -> Result<()> {
+pub fn protect_socket(fd: RawFd, interface: &str, _is_ipv6: bool) -> Result<()> {
     let c_name = std::ffi::CString::new(interface).map_err(|_| RouteError::PlatformError {
         message: "Invalid interface name".into(),
     })?;
@@ -158,16 +244,17 @@ pub fn protect_socket(fd: std::os::fd::RawFd, interface: &str, _is_ipv6: bool) -
     Ok(())
 }
 
-/// iOS: NEPacketTunnelProvider automatically protects sockets.
-#[cfg(target_os = "ios")]
-pub fn protect_socket(_fd: std::os::fd::RawFd, _interface: &str, _is_ipv6: bool) -> Result<()> {
-    Ok(())
+/// Android: protection is `VpnService.protect(fd)` through the registered
+/// hook; the interface name is not usable by an unprivileged app.
+#[cfg(target_os = "android")]
+pub fn protect_socket(fd: RawFd, interface: &str, is_ipv6: bool) -> Result<()> {
+    protect_outbound(fd, Some(interface), is_ipv6).map(|_| ())
 }
 
-/// iOS: Not needed.
+/// iOS: NEPacketTunnelProvider automatically protects sockets.
 #[cfg(target_os = "ios")]
-pub fn detect_outbound_interface(_target: IpAddr) -> Result<String> {
-    Ok(String::new())
+pub fn protect_socket(_fd: RawFd, _interface: &str, _is_ipv6: bool) -> Result<()> {
+    Ok(())
 }
 
 /// Windows: Bind socket to the physical interface's local IP address.
@@ -265,4 +352,105 @@ pub fn protect_udp_socket(
 ) -> Result<()> {
     use std::os::windows::io::AsRawSocket;
     protect_socket(socket.as_raw_socket(), interface, is_ipv6)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{protect_outbound, set_protect_hook, ProtectHook};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+
+    /// One test at a time: the hook registry is process-global.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn hook_is_called_on_android_and_desktop_noop_stays_noop() {
+        let _guard = lock();
+        let seen = Arc::new(AtomicI32::new(-1));
+        let seen_hook = seen.clone();
+        let hook: ProtectHook = Arc::new(move |fd| {
+            seen_hook.store(fd, Ordering::SeqCst);
+            true
+        });
+        set_protect_hook(Some(hook));
+
+        let protected = protect_outbound(42, None, false).expect("protect_outbound succeeded");
+        assert!(protected);
+        // Android delegates to the hook; desktop `iface = None` is the
+        // documented best-effort no-op and never consults it.
+        #[cfg(target_os = "android")]
+        assert_eq!(seen.load(Ordering::SeqCst), 42);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(seen.load(Ordering::SeqCst), -1);
+
+        set_protect_hook(None);
+    }
+
+    #[test]
+    fn hook_false_fails_closed_on_android() {
+        let _guard = lock();
+        let hook: ProtectHook = Arc::new(|_fd| false);
+        set_protect_hook(Some(hook));
+
+        let result = protect_outbound(7, None, false);
+
+        #[cfg(target_os = "android")]
+        assert!(result.is_err(), "a refusing hook must fail the socket");
+        #[cfg(not(target_os = "android"))]
+        assert!(result.expect("desktop ignores the hook"));
+
+        set_protect_hook(None);
+    }
+
+    #[test]
+    fn missing_hook_fails_closed_on_android_and_noops_on_desktop() {
+        let _guard = lock();
+        set_protect_hook(None);
+
+        let result = protect_outbound(9, None, false);
+
+        #[cfg(target_os = "android")]
+        assert!(result.is_err(), "Android must refuse an unprotected socket");
+        #[cfg(not(target_os = "android"))]
+        assert!(result.expect("desktop iface=None is a no-op"));
+    }
+
+    #[test]
+    fn desktop_keeps_interface_binding_behaviour() {
+        // The hook is never consulted on desktop: with an interface the
+        // existing setsockopt path runs (and fails on this invalid fd/name),
+        // with None it is a no-op. This pins the semantics the call sites rely on.
+        let _guard = lock();
+        let called = Arc::new(AtomicI32::new(0));
+        let called_hook = called.clone();
+        let hook: ProtectHook = Arc::new(move |_fd| {
+            called_hook.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        set_protect_hook(Some(hook));
+
+        #[cfg(not(target_os = "android"))]
+        {
+            assert!(protect_outbound(-1, None, false).unwrap());
+            // A bogus interface on a bogus fd fails in the platform layer,
+            // exactly as before this change.
+            let result = protect_outbound(-1, Some("definitely-not-an-iface"), false);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert!(result.is_err());
+            let _ = result;
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                0,
+                "desktop must never consult the Android hook"
+            );
+        }
+
+        set_protect_hook(None);
+    }
 }

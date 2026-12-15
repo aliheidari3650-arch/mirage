@@ -7,9 +7,9 @@ pub enum RouteTarget {
     GatewayOnInterface(IpAddr, String),
 }
 
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
 mod posix;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
 pub use posix::{
     add_routes, delete_routes, get_default_gateway, get_default_gateway_for, get_gateway_for,
     ipv6_is_disabled,
@@ -62,6 +62,43 @@ pub fn get_gateway_for(_target: IpAddr) -> crate::Result<RouteTarget> {
 pub fn get_default_gateway_for(_family: IpAddr) -> crate::Result<IpAddr> {
     Err(crate::MirageError::system(
         "get_default_gateway_for not supported on iOS",
+    ))
+}
+
+// Android: routes are managed by VpnService.Builder; the Rust route layer has
+// no business touching the routing table of an unprivileged app.
+#[cfg(target_os = "android")]
+pub fn add_routes(
+    _networks: &[ipnet::IpNet],
+    _target: &RouteTarget,
+    _iface: &str,
+) -> crate::Result<()> {
+    Ok(())
+}
+#[cfg(target_os = "android")]
+pub fn delete_routes(
+    _networks: &[ipnet::IpNet],
+    _target: &RouteTarget,
+    _iface: &str,
+) -> crate::Result<()> {
+    Ok(())
+}
+#[cfg(target_os = "android")]
+pub fn get_default_gateway() -> crate::Result<IpAddr> {
+    Err(crate::MirageError::system(
+        "get_default_gateway not supported on Android",
+    ))
+}
+#[cfg(target_os = "android")]
+pub fn get_gateway_for(_target: IpAddr) -> crate::Result<RouteTarget> {
+    Err(crate::MirageError::system(
+        "get_gateway_for not supported on Android",
+    ))
+}
+#[cfg(target_os = "android")]
+pub fn get_default_gateway_for(_family: IpAddr) -> crate::Result<IpAddr> {
+    Err(crate::MirageError::system(
+        "get_default_gateway_for not supported on Android",
     ))
 }
 

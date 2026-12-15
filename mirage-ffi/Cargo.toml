@@ -26,10 +26,21 @@ bytes = { workspace = true }
 # (mirage_insert_pin). Same version as mirage-gui's toml_pins module.
 toml_edit = "0.22"
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Hand-written JNI layer (design decision §4) and the injected-TUN-fd device.
+jni = { workspace = true }
+tun-rs = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# fcntl(F_DUPFD_CLOEXEC) for the Android TUN fd ownership rule.
+libc = { workspace = true }
+
 [dev-dependencies]
 # Loopback TLS acceptor for the mirage_fetch_server_pin unit tests.
 boring = { workspace = true }
 tokio-boring = { workspace = true }
+# Host spike: does tun-rs `AsyncDevice::from_fd` accept an injected fd?
+tun-rs = { workspace = true }
 
 [build-dependencies]
 cbindgen = "0.27"

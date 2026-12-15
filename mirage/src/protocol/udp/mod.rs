@@ -10,6 +10,15 @@ use crate::transport::udp::common_transport_config;
 
 use tracing::{debug, info, warn};
 
+/// True when the bundled Mozilla root store must replace the platform store.
+///
+/// Only Android ships the bundle, and only when the native store is empty
+/// (an Android app sandbox has no OpenSSL-style CA path). Desktop and iOS
+/// always keep their native store, even when it is empty.
+fn select_bundled_roots(target_is_android: bool, native_root_count: usize) -> bool {
+    target_is_android && native_root_count == 0
+}
+
 /// Builds a `rustls::ClientConfig` for QUIC connections.
 ///
 /// This handles system root cert loading, user-specified cert loading,
@@ -25,13 +34,35 @@ pub fn build_rustls_config(config: &ClientConfig) -> Result<rustls::ClientConfig
             native_certs.errors
         );
     }
+
+    // Android app sandboxes have no OpenSSL-style CA path (openssl-probe only
+    // knows Termux), so an empty native store falls back to the bundled
+    // Mozilla roots there. Desktop and iOS keep native-only loading (owner
+    // decision Q12; recorded in reports/m7a_author.md).
+    let use_bundled_roots =
+        select_bundled_roots(cfg!(target_os = "android"), native_certs.certs.len());
+
     let mut loaded_count = 0;
-    for cert in native_certs.certs {
-        if roots.add(cert).is_ok() {
-            loaded_count += 1;
-        }
+    #[cfg(target_os = "android")]
+    if use_bundled_roots {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        loaded_count = roots.roots.len();
+        debug!(
+            "Loaded {} bundled Mozilla root certificates for QUIC (native store empty on Android)",
+            loaded_count
+        );
     }
-    debug!("Loaded {} system root certificates for QUIC", loaded_count);
+    #[cfg(not(target_os = "android"))]
+    let _ = use_bundled_roots;
+
+    if !use_bundled_roots {
+        for cert in native_certs.certs {
+            if roots.add(cert).is_ok() {
+                loaded_count += 1;
+            }
+        }
+        debug!("Loaded {} system root certificates for QUIC", loaded_count);
+    }
 
     // Load user-specified certificates from files
     for path in &config.authentication.trusted_certificate_paths {
@@ -220,12 +251,27 @@ fn create_platform_endpoint(
             MirageError::connection_failed(format!("Failed to bind UDP socket: {e}"))
         })?;
 
-        // Protect socket if interface is specified
-        if let Some(iface) = protect_interface {
-            if let Err(e) =
-                crate::network::socket_protect::protect_udp_socket(&socket, iface, is_ipv6)
-            {
-                warn!("QUIC socket protect failed ({}): {}", iface, e);
+        // Protect before first use. Android goes through the VpnService hook
+        // (fatal on failure, fail closed); desktop keeps binding to the
+        // detected interface when there is one, and is a no-op otherwise.
+        #[cfg(unix)]
+        let raw_fd = {
+            use std::os::fd::AsRawFd;
+            socket.as_raw_fd()
+        };
+        match crate::network::socket_protect::protect_outbound(raw_fd, protect_interface, is_ipv6) {
+            Ok(_) => {}
+            Err(e) => {
+                if cfg!(target_os = "android") {
+                    // Fail closed on Android (see tcp_connect_raw).
+                    return Err(MirageError::system(format!(
+                        "android: QUIC socket protect failed: {e}"
+                    )));
+                }
+                warn!(
+                    "QUIC socket protect failed ({:?}): {}",
+                    protect_interface, e
+                );
             }
         }
 
@@ -393,6 +439,17 @@ mod tests {
     use super::*;
     use figment::providers::{Format, Toml};
     use figment::Figment;
+
+    #[test]
+    fn bundled_roots_only_replace_an_empty_store_on_android() {
+        // Android app sandbox, native store empty: bundle is used.
+        assert!(select_bundled_roots(true, 0));
+        // Android with native roots: native wins.
+        assert!(!select_bundled_roots(true, 3));
+        // Desktop/iOS never use the Android bundle, even with an empty store.
+        assert!(!select_bundled_roots(false, 0));
+        assert!(!select_bundled_roots(false, 3));
+    }
 
     /// Minimal client TOML containing only the fields `ClientConfig` requires.
     /// `[transport]` is omitted so `transport.insecure` takes its default.

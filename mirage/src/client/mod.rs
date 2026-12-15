@@ -18,7 +18,7 @@ use crate::auth::users_file::UsersFileClientAuthenticator;
 
 use crate::config::ClientConfig;
 use crate::network::interface::{Interface, InterfaceIO};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::network::socket_protect;
 use crate::Result;
 use tokio::sync::oneshot;
@@ -116,7 +116,9 @@ impl MirageClient {
 
         // 2. Detect physical interface BEFORE connecting (for socket binding anti-loop)
         //    This must happen before TUN is created, while default route is on physical NIC.
-        #[cfg(not(target_os = "ios"))]
+        //    iOS protects implicitly; Android uses VpnService.protect through the hook
+        //    registry, so there is no interface to detect on either.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             // In macOS Network Extension sandbox, socket bind/protect is denied.
             // Skip detect_outbound_interface and rely on exclusion routes instead.
@@ -190,6 +192,16 @@ impl MirageClient {
                 || matches!(session.client_address_v6, Some(IpNet::V4(_)));
             let carries_ipv6 = matches!(session.client_address, IpNet::V6(_))
                 || matches!(session.client_address_v6, Some(IpNet::V6(_)));
+            // Android's Builder owns DNS and needs a final list (owner Q5:
+            // Apple parity, i.e. fallback resolvers even for an empty
+            // configuration). Desktop keeps its documented empty-stays-empty rule.
+            #[cfg(target_os = "android")]
+            let plan = crate::network::dns::plan_android_dns(
+                carries_ipv4,
+                carries_ipv6,
+                &self.config.network.dns_servers,
+            );
+            #[cfg(not(target_os = "android"))]
             let plan = crate::network::dns::plan_desktop_dns(
                 carries_ipv4,
                 carries_ipv6,

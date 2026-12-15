@@ -95,6 +95,12 @@ thiserror = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 jemallocator = { workspace = true, optional = true }
 
+# Android: the native root store is empty in an app sandbox (openssl-probe
+# only knows Termux paths), so QUIC in `none` mode falls back to the Mozilla
+# bundle. Owner decision Q12; desktop/iOS keep native roots only.
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots = { workspace = true }
+
 # WinTun & Windows Native
 [target.'cfg(windows)'.dependencies]
 wintun-bindings = { workspace = true }

@@ -63,6 +63,9 @@ pub const fn make_queue_pair() -> LazyLock<(TestSender, TestReceiver)> {
 /// Polls every 10 ms for up to 10 s and panics with the last connect error if
 /// the listener never comes up, so a server that fails to bind fails the test
 /// immediately instead of surfacing as a confusing client-side error.
+// Each integration-test binary compiles this module separately and not every
+// binary needs this helper; allow it instead of silencing whole modules.
+#[allow(dead_code)]
 pub async fn wait_for_server_ready(port: u16) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 

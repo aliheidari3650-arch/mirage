@@ -27,6 +27,7 @@ use super::apply_session_auth;
 use crate::config::CamouflageConfig;
 use crate::constants::TLS_ALPN_PROTOCOLS;
 use crate::error::{MirageError, Result};
+use crate::network::socket_protect::ProtectHook;
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use boring::x509::X509Ref;
 use sha2::{Digest, Sha256};
@@ -115,6 +116,24 @@ pub async fn fetch_server_pin(
     camouflage: Option<&CamouflageConfig>,
     timeout: Duration,
 ) -> Result<(String, String)> {
+    fetch_server_pin_with_protect(host, port, sni, camouflage, timeout, None).await
+}
+
+/// [`fetch_server_pin`] with an optional outbound-socket protect hook.
+///
+/// Android passes its `VpnService.protect(fd)` hook here so the fetch's TCP
+/// socket bypasses the VPN exactly like every other outbound socket. Desktop
+/// callers pass `None` and keep the plain dial. The hook is applied before
+/// `connect()`, and a hook that refuses the socket aborts the fetch (fail
+/// closed) instead of dialing unprotected.
+pub async fn fetch_server_pin_with_protect(
+    host: &str,
+    port: u16,
+    sni: Option<&str>,
+    camouflage: Option<&CamouflageConfig>,
+    timeout: Duration,
+    protect: Option<&ProtectHook>,
+) -> Result<(String, String)> {
     // `[::1]` is only a display form: TCP connect and SNI both need the bare
     // host, and BoringSSL must never receive an IP literal as SNI.
     let host = crate::config::ServerEndpoint::strip_brackets(host);
@@ -189,12 +208,7 @@ pub async fn fetch_server_pin(
 
     // Connect only after the settings were validated: a mirage-mode fetch
     // without a secret is refused without opening a socket.
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| MirageError::connection_failed(format!("connection to {target} timed out")))?
-        .map_err(|e| {
-            MirageError::connection_failed(format!("failed to connect to {target}: {e}"))
-        })?;
+    let tcp = connect_fetch_socket(host, port, timeout, protect).await?;
 
     let tls = tokio::time::timeout(timeout, tokio_boring::connect(ssl_config, domain, tcp))
         .await
@@ -240,6 +254,94 @@ fn display_target(host: &str, port: u16) -> String {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+/// Opens the pin fetch's TCP socket, optionally through a protect hook.
+///
+/// Without a hook this is the historical `TcpStream::connect`. With one the
+/// address is resolved first, then each candidate gets a fresh socket whose
+/// descriptor is protected *before* `connect()`; a refused socket is skipped
+/// and never dialed unprotected.
+async fn connect_fetch_socket(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    protect: Option<&ProtectHook>,
+) -> Result<TcpStream> {
+    let target = display_target(host, port);
+
+    let Some(hook) = protect else {
+        return tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| {
+                MirageError::connection_failed(format!("connection to {target} timed out"))
+            })?
+            .map_err(|e| {
+                MirageError::connection_failed(format!("failed to connect to {target}: {e}"))
+            });
+    };
+
+    // Protect hooks are an Android/unix mechanism. Refuse rather than dial
+    // unprotected on a platform which cannot apply the hook.
+    #[cfg(not(unix))]
+    {
+        let _ = hook;
+        return Err(MirageError::config_error(format!(
+            "socket protect hooks are not supported on this platform (fetch to {target})"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| MirageError::connection_failed(format!("resolving {target} timed out")))?
+            .map_err(|e| {
+                MirageError::connection_failed(format!("failed to resolve {target}: {e}"))
+            })?;
+
+        let mut last_error = None;
+        for addr in addrs {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .map_err(|e| {
+                MirageError::connection_failed(format!(
+                    "failed to create TCP socket for {addr}: {e}"
+                ))
+            })?;
+
+            {
+                use std::os::fd::AsRawFd;
+                if !hook(socket.as_raw_fd()) {
+                    last_error = Some(MirageError::connection_failed(format!(
+                        "socket protect failed for {addr}"
+                    )));
+                    continue;
+                }
+            }
+
+            match tokio::time::timeout(timeout, socket.connect(addr)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => {
+                    last_error = Some(MirageError::connection_failed(format!(
+                        "failed to connect to {addr}: {e}"
+                    )))
+                }
+                Err(_) => {
+                    last_error = Some(MirageError::connection_failed(format!(
+                        "connection to {addr} timed out"
+                    )))
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            MirageError::connection_failed(format!("no address available for {target}"))
+        }))
     }
 }
 
@@ -700,6 +802,72 @@ mod tests {
             "summary: {summary}"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fetch_server_pin_uses_the_protect_hook_for_its_dial() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::Arc;
+
+        let cert = X509::from_pem(TEST_CERT_PEM).unwrap();
+        let pkey = PKey::private_key_from_pem(TEST_CERT_KEY).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut builder =
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+            builder.set_certificate(&cert).unwrap();
+            builder.set_private_key(&pkey).unwrap();
+            let acceptor = builder.build();
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = tokio_boring::accept(&acceptor, stream).await;
+        });
+
+        let seen_fd = Arc::new(AtomicI32::new(-1));
+        let seen_hook = seen_fd.clone();
+        let hook: ProtectHook = Arc::new(move |fd| {
+            seen_hook.store(fd, Ordering::SeqCst);
+            true
+        });
+
+        let (pin, _) = fetch_server_pin_with_protect(
+            "127.0.0.1",
+            addr.port(),
+            Some("localhost"),
+            None,
+            Duration::from_secs(5),
+            Some(&hook),
+        )
+        .await
+        .expect("fetch through a protecting hook must succeed");
+
+        assert_eq!(pin, TEST_CERT_PIN);
+        assert!(
+            seen_fd.load(Ordering::SeqCst) >= 0,
+            "the hook must see the dialed socket fd"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_server_pin_refuses_a_socket_the_hook_rejects() {
+        use std::sync::Arc;
+
+        // Fail closed: a refusing hook aborts the dial before connecting.
+        let hook: ProtectHook = Arc::new(|_fd| false);
+        let err = fetch_server_pin_with_protect(
+            "127.0.0.1",
+            1,
+            None,
+            None,
+            Duration::from_secs(1),
+            Some(&hook),
+        )
+        .await
+        .expect_err("an unprotected socket must not be dialed");
+        assert!(err.to_string().contains("protect"), "{err}");
     }
 
     #[tokio::test]

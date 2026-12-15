@@ -5,6 +5,7 @@
 
 use mirage::client::MirageClient;
 use mirage::config::ClientConfig;
+use mirage::MirageError;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,14 +13,31 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
+#[cfg(target_os = "android")]
+use crate::android_interface::{
+    set_init_state as set_android_init_state, take_tunnel_config, try_acquire_android_instance,
+    AndroidIOInit, AndroidInterfaceIO,
+};
+#[cfg(target_os = "android")]
+use crate::jni::AndroidCallbacks;
+
+#[cfg(not(target_os = "android"))]
 use crate::interface::{
     json_string_array_fitting, set_init_state, try_acquire_apple_instance, AppleIOInit,
     AppleInterfaceIO,
 };
+#[cfg(not(target_os = "android"))]
+use crate::types::MirageTunnelConfig;
 use crate::types::*;
-use crate::types::{
-    copy_str_to_buf, MirageMetrics, MirageStatus, MirageTunnelConfig, MirageTunnelConfigCallback,
-};
+use crate::types::{copy_str_to_buf, MirageMetrics, MirageStatus, MirageTunnelConfigCallback};
+
+/// Result of a JNI start request, reported to Kotlin after the per-handle lock
+/// is released.
+#[cfg(target_os = "android")]
+pub(crate) enum AndroidStartOutcome {
+    Accepted,
+    Rejected(&'static str),
+}
 
 /// Internal state managed by the FFI handle.
 pub struct MirageRuntime {
@@ -64,10 +82,25 @@ impl Default for MirageMetricsInner {
 impl MirageRuntime {
     /// Creates a new runtime with parsed configuration.
     pub fn new(config: ClientConfig) -> Result<Self, String> {
+        // Android: forward tracing to Kotlin's onLog ring buffer (no filesystem
+        // log directory exists in the app sandbox). The level comes from
+        // `log.level` because Android apps have no environment variables.
+        #[cfg(target_os = "android")]
+        {
+            use tracing_subscriber::layer::SubscriberExt;
+
+            let filter = tracing_subscriber::EnvFilter::try_new(&config.log.level)
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            let subscriber = tracing_subscriber::registry()
+                .with(filter)
+                .with(crate::jni::JniLogLayer);
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        }
+
         // iOS: skip tracing entirely to save ~1-2 MB of formatter/writer memory.
         // On iOS we rely on NSLog from Swift for diagnostics.
-        // macOS: write to file since stderr is invisible in sandboxed app extensions.
-        #[cfg(not(target_os = "ios"))]
+        // macOS/desktop: write to file since stderr is invisible in sandboxed app extensions.
+        #[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
         {
             let log_dir = std::env::var("MIRAGE_LOG_DIR").unwrap_or_else(|_| "/tmp".to_string());
             let log_path = format!("{}/mirage_tunnel.log", log_dir);
@@ -148,9 +181,37 @@ impl MirageRuntime {
 
     /// Starts the VPN connection on the Tokio runtime.
     ///
+    /// C ABI entry point for the Apple platforms. Android uses the JNI layer
+    /// ([`MirageRuntime::start_android`]); the C start is rejected there.
+    pub fn start(
+        &mut self,
+        write_cb: MiragePacketWriteCallback,
+        status_cb: MirageStatusCallback,
+        tunnel_config_cb: MirageTunnelConfigCallback,
+        context: *mut c_void,
+    ) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (write_cb, tunnel_config_cb);
+            self.status
+                .store(MirageStatus::Error as u8, Ordering::Relaxed);
+            report_status(
+                status_cb,
+                MirageStatus::Error,
+                "The C start API is not supported on Android; use the JNI API",
+                context,
+            );
+        }
+        #[cfg(not(target_os = "android"))]
+        self.start_apple(write_cb, status_cb, tunnel_config_cb, context);
+    }
+
+    /// Starts the VPN connection on the Tokio runtime.
+    ///
     /// This is non-blocking — it spawns the connection task and returns immediately.
     /// Status changes are reported via the `status_cb` callback.
-    pub fn start(
+    #[cfg(not(target_os = "android"))]
+    fn start_apple(
         &mut self,
         write_cb: MiragePacketWriteCallback,
         status_cb: MirageStatusCallback,
@@ -358,6 +419,119 @@ impl MirageRuntime {
         });
     }
 
+    /// Starts the VPN connection for the Android JNI layer.
+    ///
+    /// Same skeleton as the Apple path, but the interface is
+    /// [`AndroidInterfaceIO`] (TUN fd from Kotlin, no packet channel) and the
+    /// process-global slots are Android's. No Kotlin upcall happens here: the
+    /// JNI caller holds the per-handle lock and reports the outcome afterwards
+    /// (Rust never upcalls while holding a handle lock).
+    #[cfg(target_os = "android")]
+    pub(crate) fn start_android(&mut self, callbacks: AndroidCallbacks) -> AndroidStartOutcome {
+        if self.status() != MirageStatus::Disconnected {
+            return AndroidStartOutcome::Rejected(
+                "ERR_ANDROID: handle is not disconnected; destroy it and create a new handle",
+            );
+        }
+
+        let Some(android_guard) = try_acquire_android_instance() else {
+            error!(
+                "nativeStart rejected: another tunnel instance is already active in this process"
+            );
+            self.status
+                .store(MirageStatus::Error as u8, Ordering::Relaxed);
+            return AndroidStartOutcome::Rejected(
+                "ERR_ANDROID: Another tunnel instance is already active",
+            );
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        self.shutdown_tx = Some(shutdown_tx);
+
+        self.status
+            .store(MirageStatus::Connecting as u8, Ordering::Relaxed);
+
+        // Init state must be set before the async task runs; on failure the
+        // guard is dropped, releasing the instance claim.
+        if let Err(_init) = set_android_init_state(AndroidIOInit {
+            callbacks: callbacks.clone(),
+            metrics: self.metrics.clone(),
+            excluded_routes: self.config.network.excluded_routes.clone(),
+        }) {
+            error!("nativeStart rejected: Android interface init state is already set");
+            self.status
+                .store(MirageStatus::Error as u8, Ordering::Relaxed);
+            return AndroidStartOutcome::Rejected("ERR_ANDROID: Tunnel start already in progress");
+        }
+
+        let config = self.config.clone();
+        let status = self.status.clone();
+        let metrics_for_proto = self.metrics.clone();
+        let metrics_for_uptime_clear = self.metrics.clone();
+
+        self.runtime.spawn(async move {
+            // Held for the whole connection; releases the process-global slot.
+            let _android_guard = android_guard;
+            // First upcall of the task, so it is ordered before Connected.
+            callbacks.on_status(MirageStatus::Connecting, Some("Connecting..."));
+            let mut client = MirageClient::new(config);
+
+            let (event_tx, event_rx) = oneshot::channel::<()>();
+            let shutdown_future = async {
+                let _ = shutdown_rx.await;
+            };
+
+            // Waits for the connection-ready signal: tunnel config first,
+            // then Connected (Apple ordering).
+            let status_clone = status.clone();
+            let callbacks_for_event = callbacks.clone();
+            tokio::spawn(async move {
+                if event_rx.await.is_ok() {
+                    if let Ok(mut start) = metrics_for_proto.start_time.lock() {
+                        *start = Some(std::time::Instant::now());
+                    }
+                    let active_protocol = mirage::client::get_active_protocol();
+                    if let Ok(mut protocol) = metrics_for_proto.active_protocol.lock() {
+                        *protocol = active_protocol;
+                    }
+
+                    if let Some(info) = take_tunnel_config() {
+                        callbacks_for_event.on_tunnel_config(&info);
+                    }
+
+                    status_clone.store(MirageStatus::Connected as u8, Ordering::Relaxed);
+                    callbacks_for_event.on_status(MirageStatus::Connected, Some("Connected"));
+                }
+            });
+
+            let result = client
+                .start::<AndroidInterfaceIO, _>(Some(shutdown_future), Some(event_tx))
+                .await;
+
+            match result {
+                Ok(()) => {
+                    info!("Android VPN connection ended normally");
+                    if let Ok(mut start) = metrics_for_uptime_clear.start_time.lock() {
+                        *start = None;
+                    }
+                    status.store(MirageStatus::Disconnected as u8, Ordering::Relaxed);
+                    callbacks.on_status(MirageStatus::Disconnected, Some("Disconnected"));
+                }
+                Err(e) => {
+                    error!("Android VPN connection failed: {e}");
+                    if let Ok(mut start) = metrics_for_uptime_clear.start_time.lock() {
+                        *start = None;
+                    }
+                    status.store(MirageStatus::Error as u8, Ordering::Relaxed);
+                    let message = error_message_with_kind(&e);
+                    callbacks.on_status(MirageStatus::Error, Some(&message));
+                }
+            }
+        });
+
+        AndroidStartOutcome::Accepted
+    }
+
     /// Stops the VPN connection.
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -404,6 +578,45 @@ impl MirageRuntime {
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
+
+    /// Active transport protocol as last reported by the client ("TCP",
+    /// "UDP", …); empty before a connection is made.
+    pub fn active_protocol(&self) -> String {
+        self.metrics
+            .active_protocol
+            .lock()
+            .map(|protocol| protocol.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Stable error-kind tag for the asynchronous status message (§6.2).
+///
+/// Kotlin maps the tag to a localized string; the raw message goes to the log
+/// ring. `ERR_ANDROID` is reserved for Android integration failures, which the
+/// Android interface reports as `System` messages starting with `android:`.
+#[allow(dead_code)] // used by the Android start path and the unit tests
+pub(crate) fn error_kind_tag(err: &MirageError) -> &'static str {
+    match err {
+        MirageError::Auth(_) => "AUTH",
+        MirageError::Config(_) => "CONFIG",
+        MirageError::Network(_) => "NETWORK",
+        MirageError::Certificate(_) => "CERT",
+        MirageError::Quic(_) => "QUIC",
+        MirageError::Interface(_) => "INTERFACE",
+        MirageError::Dns(_)
+        | MirageError::Route(_)
+        | MirageError::Socket(_)
+        | MirageError::Io(_) => "NETWORK",
+        MirageError::System { message } if message.starts_with("android:") => "ANDROID",
+        MirageError::System { .. } => "SYSTEM",
+    }
+}
+
+/// `ERR_<KIND>: <error>` for `onStatus(Error, message)`.
+#[allow(dead_code)] // used by the Android start path and the unit tests
+pub(crate) fn error_message_with_kind(err: &MirageError) -> String {
+    format!("ERR_{}: {err}", error_kind_tag(err))
 }
 
 /// Reports status to the Swift callback (for use outside async blocks).
@@ -422,6 +635,7 @@ fn report_status(
 }
 
 /// Reports status to the Swift callback (for use inside async blocks with SendPtr).
+#[cfg(not(target_os = "android"))]
 fn report_status_sendptr(
     cb: MirageStatusCallback,
     status: MirageStatus,
@@ -433,6 +647,57 @@ fn report_status_sendptr(
 
 /// Wrapper to send `*mut c_void` across thread boundaries.
 /// Safety: The caller guarantees the pointer remains valid.
+#[cfg(not(target_os = "android"))]
 struct SendPtr(*mut c_void);
+#[cfg(not(target_os = "android"))]
 unsafe impl Send for SendPtr {}
+#[cfg(not(target_os = "android"))]
 unsafe impl Sync for SendPtr {}
+
+#[cfg(test)]
+mod tests {
+    use super::{error_kind_tag, error_message_with_kind};
+    use mirage::error::{
+        AuthError, CertificateError, ConfigError, DnsError, InterfaceError, NetworkError,
+        QuicError, RouteError, SocketError,
+    };
+    use mirage::MirageError;
+
+    #[test]
+    fn every_mirage_error_variant_gets_a_stable_tag() {
+        let cases: Vec<(MirageError, &str)> = vec![
+            (MirageError::Auth(AuthError::InvalidCredentials), "AUTH"),
+            (
+                MirageError::Config(ConfigError::MissingField {
+                    field: "server.host".to_string(),
+                }),
+                "CONFIG",
+            ),
+            (MirageError::Network(NetworkError::Timeout), "NETWORK"),
+            (MirageError::Certificate(CertificateError::Expired), "CERT"),
+            (MirageError::Quic(QuicError::IdleTimeout), "QUIC"),
+            (
+                MirageError::Interface(InterfaceError::PermissionDenied),
+                "INTERFACE",
+            ),
+            (MirageError::Dns(DnsError::QueryTimeout), "NETWORK"),
+            (MirageError::Route(RouteError::QueryFailed), "NETWORK"),
+            (MirageError::Socket(SocketError::CreationFailed), "NETWORK"),
+            (MirageError::Io(std::io::Error::other("boom")), "NETWORK"),
+            (MirageError::system("plain failure"), "SYSTEM"),
+            (
+                MirageError::system("android: protect failed for fd 7"),
+                "ANDROID",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(error_kind_tag(&error), expected, "{error}");
+            let message = error_message_with_kind(&error);
+            assert!(
+                message.starts_with(&format!("ERR_{expected}: ")),
+                "{message}"
+            );
+        }
+    }
+}

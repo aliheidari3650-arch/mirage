@@ -32,9 +32,12 @@ pub(super) async fn tcp_connect_raw(
     }
     .map_err(|e| MirageError::connection_failed(format!("Failed to create TCP socket: {e}")))?;
 
-    // Bind socket to physical interface (anti-loop protection)
+    // Protect the socket before connect (anti-loop). On Android this is the
+    // VpnService.protect hook and a failure is fatal (fail closed); on desktop
+    // it binds to the detected interface when there is one and stays
+    // best-effort as before.
     #[cfg(not(target_os = "ios"))]
-    if let Some(iface) = physical_interface {
+    {
         #[cfg(unix)]
         let raw_fd = {
             use std::os::fd::AsRawFd;
@@ -45,11 +48,21 @@ pub(super) async fn tcp_connect_raw(
             use std::os::windows::io::AsRawSocket;
             tcp_socket.as_raw_socket()
         };
-        if let Err(e) = socket_protect::protect_socket(raw_fd, iface, addr.is_ipv6()) {
-            warn!(
-                "Socket protect failed ({}), continuing without binding: {}",
-                iface, e
-            );
+        match socket_protect::protect_outbound(raw_fd, physical_interface, addr.is_ipv6()) {
+            Ok(_) => {}
+            Err(e) => {
+                if cfg!(target_os = "android") {
+                    // Fail closed: an unprotected socket would re-enter the
+                    // TUN once it is up (the "works sometimes" loop).
+                    return Err(MirageError::system(format!(
+                        "android: protect failed before connecting to {addr}: {e}"
+                    )));
+                }
+                warn!(
+                    "Socket protect failed ({:?}), continuing without binding: {}",
+                    physical_interface, e
+                );
+            }
         }
     }
 
