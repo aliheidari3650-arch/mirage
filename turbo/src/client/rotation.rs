@@ -714,11 +714,14 @@ mod tests {
 
     /// Regression for the Stage 6E rotation gap: an IPv6 server which would
     /// be captured by a v4-only plan must still be dialed through the physical
-    /// interface. Use a real loopback socket and verify SO_BINDTODEVICE rather
-    /// than merely checking that a connection eventually succeeded.
+    /// interface. Loopback destinations are deliberately exempt from binding,
+    /// so the test proves two halves: (1) the binding decision for a
+    /// non-loopback v6 server is the bound interface, and (2) the real
+    /// rotation dial of a loopback v6 server leaves SO_BINDTODEVICE empty and
+    /// still connects.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn rotation_v6_server_on_v4_only_plan_uses_bound_tcp_path() {
+    async fn rotation_v6_loopback_dial_on_v4_only_plan_stays_unbound() {
         use crate::network::route::{ClientRoutePlan, IpFamily};
         use std::os::fd::AsRawFd;
 
@@ -729,18 +732,23 @@ mod tests {
         );
         assert_eq!(plan.dropped_family(), Some(IpFamily::Ipv6));
 
+        // (1) A non-loopback v6 server keeps the v6 binding on this plan.
+        let binding =
+            crate::network::socket_protect::SocketBinding::new(Some("lo".into()), true, true);
+        assert_eq!(
+            binding.for_destination("[2001:db8::1]:443".parse().unwrap()),
+            Some("lo")
+        );
+
         let listener = tokio::net::TcpListener::bind("[::1]:0")
             .await
             .expect("bind IPv6 loopback listener");
         let target_addr = listener.local_addr().expect("listener address");
         let accept_task = tokio::spawn(async move { listener.accept().await });
 
-        let stream = TurboClient::create_rotation_tcp_stream(
-            target_addr,
-            &crate::network::socket_protect::SocketBinding::new(Some("lo".into()), true, true),
-        )
-        .await
-        .expect("rotation TCP stream through bound path");
+        let stream = TurboClient::create_rotation_tcp_stream(target_addr, &binding)
+            .await
+            .expect("rotation TCP stream to loopback must connect");
         let mut interface = [0u8; libc::IFNAMSIZ];
         let mut interface_len = interface.len() as libc::socklen_t;
         let result = unsafe {
@@ -762,7 +770,8 @@ mod tests {
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(interface.len());
-        assert_eq!(&interface[..used], b"lo");
+        // (2) Loopback dials are exempt: the socket must stay unbound.
+        assert_eq!(&interface[..used], b"");
 
         drop(stream);
         accept_task

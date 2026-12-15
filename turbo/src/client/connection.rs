@@ -40,7 +40,7 @@ pub(super) async fn tcp_connect_raw(
     {
         // Bind only when this socket's family is protected; the other family
         // is covered by a physical exclusion route.
-        let physical_interface = binding.for_family(addr.is_ipv6());
+        let physical_interface = binding.for_destination(addr);
         #[cfg(unix)]
         let raw_fd = {
             use std::os::fd::AsRawFd;

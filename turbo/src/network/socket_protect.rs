@@ -119,6 +119,19 @@ impl SocketBinding {
         let protected = if is_ipv6 { self.v6 } else { self.v4 };
         self.interface.as_deref().filter(|_| protected)
     }
+
+    /// The interface to bind a socket dialing `dest` to. Loopback
+    /// destinations never traverse the TUN, so there is nothing to protect;
+    /// binding to the physical NIC would also break them (on Windows the
+    /// bind to the NIC's source IP makes a connect to 127.0.0.1/::1 fail).
+    /// Returning `None` leaves the Android protect hook behaviour unchanged.
+    pub fn for_destination(&self, dest: std::net::SocketAddr) -> Option<&str> {
+        if dest.ip().to_canonical().is_loopback() {
+            None
+        } else {
+            self.for_family(dest.is_ipv6())
+        }
+    }
 }
 
 /// Whether a failed [`protect_outbound`] must abort the connection.
@@ -440,6 +453,25 @@ mod tests {
     };
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn loopback_destinations_are_never_bound_to_the_physical_interface() {
+        let b = SocketBinding::new(Some("eth0".into()), true, true);
+        assert_eq!(b.for_destination("127.0.0.1:443".parse().unwrap()), None);
+        assert_eq!(b.for_destination("[::1]:443".parse().unwrap()), None);
+        assert_eq!(
+            b.for_destination("[::ffff:127.0.0.1]:443".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            b.for_destination("203.0.113.5:443".parse().unwrap()),
+            Some("eth0")
+        );
+        assert_eq!(
+            b.for_destination("[2001:db8::1]:443".parse().unwrap()),
+            Some("eth0")
+        );
+    }
 
     #[test]
     fn bind_interface_is_selected_per_family() {

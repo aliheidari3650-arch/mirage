@@ -235,7 +235,7 @@ pub fn create_endpoint_with_protect(
     };
 
     // Bind only when this family is protected (others use exclusion routes).
-    let protect_interface = binding.for_family(target_addr.is_ipv6());
+    let protect_interface = binding.for_destination(target_addr);
     let mut endpoint =
         create_platform_endpoint(bind_addr, protect_interface, target_addr.is_ipv6())?;
     endpoint.set_default_client_config(client_config);
