@@ -19,6 +19,10 @@ use crate::validation;
 use mirage::config::error_display::ConfigErrorOrigin;
 use mirage::error::Result;
 
+/// Default client configuration written when the user adds a new config.
+/// Kept inside the crate (not `../examples`) so the packaged crate builds.
+const CLIENT_CONFIG_TEMPLATE: &str = include_str!("../../resources/client.toml");
+
 /// Loads a config file with mirage's real `ClientConfig` loader (no validation).
 fn load_config(path: &Path) -> Result<ClientConfig> {
     ClientConfig::from_path(path, "MIRAGE_")
@@ -254,7 +258,10 @@ impl MirageGui {
             new_config_name = format!("client_config_{config_idx}");
         }
 
-        let template_content = include_str!("../../../examples/client.toml");
+        // The template ships inside this crate so the packaged crate
+        // (cargo package / cargo publish) compiles; a unit test keeps it
+        // identical to examples/client.toml.
+        let template_content = CLIENT_CONFIG_TEMPLATE;
         let config_path = self.config_dir.join(format!("{}.toml", new_config_name));
 
         // Save to disk
@@ -1098,6 +1105,17 @@ async fn exit() -> Message {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn client_config_template_matches_example() {
+        // The GUI template is a copy of the workspace example; it lives in
+        // the crate so the published package builds on its own.
+        assert_eq!(
+            CLIENT_CONFIG_TEMPLATE,
+            include_str!("../../../examples/client.toml"),
+            "mirage-gui/resources/client.toml must stay identical to examples/client.toml"
+        );
+    }
 
     fn write_temp_config(content: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
