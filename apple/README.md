@@ -1,29 +1,29 @@
-# Mirage for Apple (macOS + iOS)
+# Turbo for Apple (macOS + iOS)
 
-Native Mirage VPN client for macOS and iOS, built on the same Rust core as
-the CLI and the desktop GUI. The app lives in `apple/Mirage` and contains two
+Native Turbo VPN client for macOS and iOS, built on the same Rust core as
+the CLI and the desktop GUI. The app lives in `apple/Turbo` and contains two
 targets:
 
 | Target | Role |
 | --- | --- |
-| **Mirage** (app) | SwiftUI UI: import/edit whole TOML configs, validate them, fetch or paste server pins, start/stop tunnels via `NETunnelProviderManager`. |
-| **MirageTunnel** (Network Extension) | `NEPacketTunnelProvider` that runs the Rust core (`libmirage_ffi.a`) and bridges packets to `packetFlow`. |
+| **Turbo** (app) | SwiftUI UI: import/edit whole TOML configs, validate them, fetch or paste server pins, start/stop tunnels via `NETunnelProviderManager`. |
+| **TurboTunnel** (Network Extension) | `NEPacketTunnelProvider` that runs the Rust core (`libturbo_ffi.a`) and bridges packets to `packetFlow`. |
 
 ## Build
 
 ```sh
 # 1. Rust static library for all Apple platforms
-#    (also regenerates mirage-ffi/include/mirage_ffi.h via cbindgen)
+#    (also regenerates turbo-ffi/include/turbo_ffi.h via cbindgen)
 ./resources/scripts/build-apple.sh          # release, all 4 targets
 ./resources/scripts/build-apple.sh --debug
 
 # 2. Xcode project (optional; the committed project.pbxproj also works)
-cd apple/Mirage && xcodegen generate
+cd apple/Turbo && xcodegen generate
 
-# 3. Open apple/Mirage/Mirage.xcodeproj, pick a signing team, ⌘R
+# 3. Open apple/Turbo/Turbo.xcodeproj, pick a signing team, ⌘R
 ```
 
-`apple/Mirage/build.sh` runs a plain host `cargo build -p mirage-ffi` (host
+`apple/Turbo/build.sh` runs a plain host `cargo build -p turbo-ffi` (host
 architecture only; it does not populate the per-triple iOS device/simulator
 library paths that `CrossPlatform.xcconfig` expects — use
 `resources/scripts/build-apple.sh` for those) and, when `xcodegen` is
@@ -38,7 +38,7 @@ committed `project.pbxproj` in sync when targets change.
 The app edits **whole TOML configs** and exposes everything the new client
 config allows, mirroring the desktop GUI:
 
-- **Validation on save/import/connect** via `mirage_validate_config` (parse +
+- **Validation on save/import/connect** via `turbo_validate_config` (parse +
   `ClientConfig::validate`). The error text is sanitised by the library — it
   never contains the password or `camouflage.secret` — and is shown inline in
   the tunnel's detail view.
@@ -51,24 +51,24 @@ config allows, mirroring the desktop GUI:
   reports its public-key pin (`sha256/<base64>`) plus a sanitised certificate
   subject. The confirmation dialog shows the TOFU warning *first*: a fetched
   pin is trust-on-first-use and must be compared with the operator's
-  `mirage pin --cert <server_cert.pem>` output before it is inserted into
-  `camouflage.server_pins`. In mirage mode the fetch authenticates with
+  `turbo pin --cert <server_cert.pem>` output before it is inserted into
+  `camouflage.server_pins`. In turbo mode the fetch authenticates with
   `camouflage.secret`, exactly like a real client connection.
 - **Paste pin** validates and inserts a pin printed by the server operator;
-  both insertion paths use `mirage_insert_pin`, which preserves comments and
+  both insertion paths use `turbo_insert_pin`, which preserves comments and
   formatting and re-validates the edited config.
 - Pin and TOML edits are disabled while the tunnel is running; the stored VPN
   profile is re-synced after an edit so the next start uses the new TOML.
 
 The three helpers are one-shot FFI calls that need no tunnel instance, so the
-**app target links `libmirage_ffi.a`** (through `MirageConfigBridge.swift`).
-`MirageBridge.swift` (full tunnel instance) remains extension-only: the
+**app target links `libturbo_ffi.a`** (through `TurboConfigBridge.swift`).
+`TurboBridge.swift` (full tunnel instance) remains extension-only: the
 extension process does not exist while the tunnel is disconnected, so the
 app cannot use `NETunnelProviderSession` IPC for validation or pin fetches.
 
 ## Tunnel address families
 
-`MirageTunnelConfig.client_address` is the *primary* tunnel network and
+`TurboTunnelConfig.client_address` is the *primary* tunnel network and
 `client_address_v6` the *secondary* network of the opposite family (`_v6` is
 a legacy field name): an IPv6-primary server puts e.g. `fd00::2/64` in the
 primary field and `10.9.8.17/24` in the secondary. The provider classifies
@@ -96,14 +96,28 @@ leak. macOS/iOS CI must verify NetworkExtension accepts these placeholder
 settings.
 
 Uptime in the app's statistics comes from the Rust core
-(`mirage_get_metrics().uptime_seconds`), which counts from the
+(`turbo_get_metrics().uptime_seconds`), which counts from the
 tunnel-connected event and resets when the connection ends.
+
+## Clean-break identifiers & migration from Mirage
+
+Turbo uses clean-break Apple identifiers:
+
+- App bundle ID: `com.mciart.turbo` (was `com.mciart.mirage`)
+- Network Extension bundle ID: `com.mciart.turbo.tunnel` (was `com.mciart.mirage.tunnel`)
+- App Group ID: `group.com.mciart.turbo` (was `group.com.mciart.mirage`)
+
+Changing the bundle IDs and App Group ID creates a new macOS/iOS sandbox and
+App Group container, so existing Mirage users should re-import their `.toml`
+tunnel profiles into Turbo and remove the old Mirage VPN profile in System
+Settings / iOS Settings. Profiles are not migrated automatically: the old
+`group.com.mciart.mirage` App Group container is not readable by the new app.
 
 ## What macOS CI must verify (Swift cannot be compiled off-Apple)
 
-1. `xcodebuild` builds the **Mirage** app and **MirageTunnel** extension for
+1. `xcodebuild` builds the **Turbo** app and **TurboTunnel** extension for
    macOS (arm64 + x86_64) and iOS (device + simulator), with the app target
-   linking `-lmirage_ffi` (see `OTHER_LDFLAGS` in `project.pbxproj` /
+   linking `-lturbo_ffi` (see `OTHER_LDFLAGS` in `project.pbxproj` /
    `project.yml`).
 2. `xcodegen generate` from `project.yml` reproduces the committed
    `project.pbxproj` semantics (per-SDK `LIBRARY_SEARCH_PATHS`, both
@@ -129,20 +143,20 @@ tunnel-connected event and resets when the connection ends.
    while connected.
 6. Secrets never appear in logs, alerts or the UI (manual review of Console
    output while fetching/validating configs containing secrets — config
-   errors are rendered by mirage's `user_safe_config_error`, which reports
+   errors are rendered by Turbo's `user_safe_config_error`, which reports
    only location/kind/key-path, never source text).
 
 ## Layout
 
 ```
-apple/Mirage/
+apple/Turbo/
 ├── project.yml                 # XcodeGen spec (mirrors the committed .xcodeproj)
-├── CrossPlatform.xcconfig      # per-SDK libmirage_ffi.a search paths
-├── BridgingHeader.h           # imports mirage_ffi.h
-├── Sources/MirageApp/         # app target (UI + config helpers)
+├── CrossPlatform.xcconfig      # per-SDK libturbo_ffi.a search paths
+├── BridgingHeader.h           # imports turbo_ffi.h
+├── Sources/TurboApp/          # app target (UI + config helpers)
 │   ├── Models/                # TunnelConfig (TOML display fields), TunnelStore
 │   ├── Views/                 # list/detail/menu-bar/editor + pin sheets
-│   └── Managers/              # VPNManager (NE manager), MirageConfigBridge (FFI)
-├── Sources/MirageTunnel/      # PacketTunnelProvider (Rust core ↔ packetFlow)
+│   └── Managers/              # VPNManager (NE manager), TurboConfigBridge (FFI)
+├── Sources/TurboTunnel/       # PacketTunnelProvider (Rust core ↔ packetFlow)
 └── Sources/Shared/            # Constants (app group, bundle IDs)
 ```

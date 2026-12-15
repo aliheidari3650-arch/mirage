@@ -1,0 +1,127 @@
+name: Turbo
+# XcodeGen spec for Turbo.xcodeproj. Keep in sync with:
+# - CrossPlatform.xcconfig (SDK-conditional libturbo_ffi search paths;
+#   referenced below via configFiles instead of duplicating paths here)
+# - resources/scripts/build-apple.sh (per-arch libturbo_ffi.a targets and
+#   IPHONEOS_DEPLOYMENT_TARGET=17.0 / MACOSX_DEPLOYMENT_TARGET exports;
+#   note the script currently exports MACOSX_DEPLOYMENT_TARGET=13.0 while
+#   the Xcode macOS target is 14.0 — harmonize on a macOS host)
+# Regenerating with xcodegen must preserve iOS support: deployment targets
+# for both platforms below plus SUPPORTED_PLATFORMS / SDKROOT=auto target
+# settings (the hand-maintained project.pbxproj uses the same settings).
+options:
+  bundleIdPrefix: com.mciart.turbo
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateSchemes: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    DEVELOPMENT_TEAM: 99MSH62BM8
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+
+targets:
+  Turbo:
+    type: application
+    platform: macOS
+    # SDK-conditional LIBRARY_SEARCH_PATHS live in CrossPlatform.xcconfig;
+    # do not duplicate them here (they previously pointed at host
+    # target/{release,debug} only and broke iOS/per-arch linking).
+    configFiles:
+      Debug: CrossPlatform.xcconfig
+      Release: CrossPlatform.xcconfig
+    sources:
+      - path: Sources/TurboApp
+        exclude:
+          # TurboBridge.swift drives a full tunnel instance (packet flow +
+          # status callbacks) and stays extension-only. The host app still
+          # links libturbo_ffi, but solely for the one-shot config helpers
+          # in TurboConfigBridge.swift (validate / fetch-pin / insert-pin),
+          # which need no tunnel instance and must work while no tunnel is
+          # running (the extension process does not exist while
+          # disconnected, so NETunnelProviderSession IPC cannot serve them).
+          - "**/TurboBridge.swift"
+      - path: Sources/Shared
+    dependencies:
+      - target: TurboTunnel
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mciart.turbo
+        INFOPLIST_KEY_CFBundleDisplayName: Turbo
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        CODE_SIGN_ENTITLEMENTS: TurboApp.entitlements
+        PRODUCT_NAME: Turbo
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: true
+        SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
+        SDKROOT: auto
+        SUPPORTED_PLATFORMS: "macosx iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: "NO"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../turbo-ffi/include"
+        OTHER_LDFLAGS:
+          # One-shot config helpers (turbo_validate_config,
+          # turbo_fetch_server_pin, turbo_insert_pin) — see the exclusion
+          # comment under sources above.
+          - "-lturbo_ffi"
+          - "-lresolv"
+
+  TurboTunnel:
+    type: app-extension
+    platform: macOS
+    # Per-SDK libturbo_ffi search paths (macOS arm64+x86_64, iOS device,
+    # iOS simulator) come from CrossPlatform.xcconfig, as in the
+    # hand-maintained project.pbxproj (baseConfigurationReference).
+    configFiles:
+      Debug: CrossPlatform.xcconfig
+      Release: CrossPlatform.xcconfig
+    sources:
+      - path: Sources/TurboTunnel
+      - path: Sources/Shared
+      - path: Sources/TurboApp/Managers/TurboBridge.swift
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mciart.turbo.tunnel
+        INFOPLIST_KEY_CFBundleDisplayName: TurboTunnel
+        CODE_SIGN_ENTITLEMENTS: TurboTunnel.entitlements
+        PRODUCT_NAME: TurboTunnel
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: true
+        SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
+        SDKROOT: auto
+        SUPPORTED_PLATFORMS: "macosx iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: "NO"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../turbo-ffi/include"
+        OTHER_LDFLAGS:
+          - "-lturbo_ffi"
+          - "-lresolv"
+    info:
+      path: TurboTunnel-Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+
+schemes:
+  Turbo:
+    build:
+      targets:
+        Turbo: all
+        TurboTunnel: all
+    run:
+      config: Debug
+      executable: Turbo
