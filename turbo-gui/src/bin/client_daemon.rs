@@ -615,11 +615,17 @@ async fn main() -> Result<()> {
 }
 
 fn initialize_logging(log_level: &str, log_path: &Path) {
-    use std::fs::OpenOptions;
-
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
 
-    if let Ok(log_file) = OpenOptions::new().create(true).append(true).open(log_path) {
+    #[cfg(unix)]
+    let opened = turbo_gui::ipc::open_log_file_safely(log_path);
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path);
+
+    if let Ok(log_file) = opened {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)

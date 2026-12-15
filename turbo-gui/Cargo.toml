@@ -62,6 +62,9 @@ privesc = { workspace = true }
 regex = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 iced = { workspace = true, features = ["image"] }
 

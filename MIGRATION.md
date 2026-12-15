@@ -25,7 +25,7 @@ The project has been renamed from **Mirage** to **Turbo** (the GitHub repository
 | **Docker data/state directories** | `/var/lib/mirage`, `/usr/srv/mirage` | `/var/lib/turbo`, `/usr/srv/turbo` | Empty `/etc/mirage` kept for mount compat |
 | **Desktop GUI config dir (Unix)** | `~/.config/mirage` | `~/.config/turbo` | Legacy fallback until `1.0.0` |
 | **Desktop GUI config dir (Windows)** | `%AppData%/mirage` | `%AppData%/turbo` | Legacy fallback until `1.0.0` |
-| **IPC socket / named pipe & daemon log** | `$XDG_RUNTIME_DIR/mirage-{instance}.sock`, `\\.\pipe\mirage-{instance}.sock`, `$XDG_STATE_HOME/mirage-{instance}.log` | `turbo-{instance}.sock`, `turbo-{instance}.log` | GUI & daemon upgrade together |
+| **IPC socket / named pipe & daemon log** | `$XDG_RUNTIME_DIR/mirage-{instance}.sock`, `\\.\pipe\mirage-{instance}.sock`, `$XDG_STATE_HOME/mirage-{instance}.log` | `turbo-{instance}.sock`, `turbo-{instance}.log` | GUI & daemon upgrade together. Without `$XDG_RUNTIME_DIR` the socket now lives in a private per-user directory, `<tmp>/turbo-<uid>/` (mode `0700`), instead of directly in the temp dir (`$TMPDIR`, default `/tmp`); the daemon log there is root-owned `0600`, so read it with `sudo` |
 | **Env var prefix (CLI, GUI, daemon)** | `MIRAGE_*` (e.g. `MIRAGE_LOG__LEVEL`) | `TURBO_*` (default `--env-prefix TURBO_`) | `MIRAGE_*` read with warning until `1.0.0` |
 | **FFI log directory env var & file** | `MIRAGE_LOG_DIR`, `mirage_tunnel.log` | `TURBO_LOG_DIR`, `turbo_tunnel.log` | `MIRAGE_LOG_DIR` fallback until `1.0.0` |
 | **TOML `camouflage.mode`** | `"mirage"` | `"turbo"` (default) | `"mirage"` accepted with warning until `1.0.0` |
