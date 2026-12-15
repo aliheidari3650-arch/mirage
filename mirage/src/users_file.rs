@@ -88,32 +88,73 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
             ));
         }
 
-        // Handle IPv4 allocation
-        let client_address_v4 = if let Some(static_ip) = payload.static_client_ip {
-            self.address_pool
-                .try_reserve(static_ip)
-                .ok_or(AuthError::IpUnavailable)?
+        // Allocate the primary address from whichever family the tunnel uses.
+        // Static requests are honoured by family: a static IP in the "wrong"
+        // legacy field is still used when its family matches the slot.
+        let primary_is_v4 = matches!(self.address_pool.primary_network(), IpNet::V4(_));
+        let static_primary = if primary_is_v4 {
+            payload
+                .static_client_ip
+                .filter(|ip| ip.is_ipv4())
+                .or_else(|| payload.static_client_ip_v6.filter(|ip| ip.is_ipv4()))
         } else {
-            self.address_pool
-                .allocate_dynamic_v4()
-                .ok_or(AuthError::StoreUnavailable)?
+            payload
+                .static_client_ip_v6
+                .filter(|ip| ip.is_ipv6())
+                .or_else(|| payload.static_client_ip.filter(|ip| ip.is_ipv6()))
+        };
+        let static_secondary = if primary_is_v4 {
+            payload
+                .static_client_ip_v6
+                .filter(|ip| ip.is_ipv6())
+                .or_else(|| payload.static_client_ip.filter(|ip| ip.is_ipv6()))
+        } else {
+            payload
+                .static_client_ip
+                .filter(|ip| ip.is_ipv4())
+                .or_else(|| payload.static_client_ip_v6.filter(|ip| ip.is_ipv4()))
         };
 
-        // Handle IPv6 allocation
-        let client_address_v6 = if let Some(static_ip_v6) = payload.static_client_ip_v6 {
-            Some(
+        let client_address_primary = match static_primary {
+            Some(static_ip) => self
+                .address_pool
+                .try_reserve(static_ip)
+                .ok_or(AuthError::IpUnavailable)?,
+            None => self
+                .address_pool
+                .allocate_dynamic_primary()
+                .ok_or(AuthError::StoreUnavailable)?,
+        };
+
+        // Reserve the secondary in a fallible step. If it fails, the primary
+        // reserved above must be released: no successful session means no
+        // disconnect cleanup will ever release it, so every failed attempt
+        // would otherwise leak one primary address (authenticated pool DoS).
+        let reserve_secondary = || -> Result<Option<IpNet>> {
+            match static_secondary {
+                Some(static_ip) => self
+                    .address_pool
+                    .try_reserve(static_ip)
+                    .map(Some)
+                    .ok_or_else(|| AuthError::IpUnavailable.into()),
+                // No secondary configured is valid: single-stack session.
+                None => Ok(self.address_pool.allocate_dynamic_secondary()),
+            }
+        };
+
+        let client_address_secondary = match reserve_secondary() {
+            Ok(address) => address,
+            Err(e) => {
                 self.address_pool
-                    .try_reserve(static_ip_v6)
-                    .ok_or(AuthError::IpUnavailable)?,
-            )
-        } else {
-            self.address_pool.allocate_dynamic_v6()
+                    .release_address(&client_address_primary.addr());
+                return Err(e);
+            }
         };
 
         Ok((
             payload.username.clone(),
-            client_address_v4,
-            client_address_v6,
+            client_address_primary,
+            client_address_secondary,
         ))
     }
 }
@@ -232,11 +273,17 @@ pub fn save_users_file(users_file: &Path, users: DashMap<String, User>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use crate::users_file::{User, UserDatabase};
+    use crate::auth::ServerAuthenticator;
+    use crate::config::{AuthType, ServerAuthenticationConfig};
+    use crate::server::address_pool::AddressPool;
+    use crate::users_file::{User, UserDatabase, UsersFileServerAuthenticator};
     use argon2::password_hash::SaltString;
     use argon2::{Argon2, PasswordHasher};
     use dashmap::DashMap;
+    use ipnet::IpNet;
     use rand_core::OsRng;
+    use serde_json::json;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn test_authentication() {
@@ -257,5 +304,100 @@ mod tests {
             .authenticate(&username, password)
             .await
             .expect("Credentials are valid");
+    }
+
+    fn authenticator_for(
+        primary: IpNet,
+        secondary: Option<IpNet>,
+    ) -> (tempfile::TempDir, UsersFileServerAuthenticator) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let users_file = dir.path().join("users");
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"password", &salt)
+            .unwrap()
+            .to_string();
+        std::fs::write(&users_file, format!("user:{hash}\n")).unwrap();
+        let config = ServerAuthenticationConfig {
+            auth_type: AuthType::UsersFile,
+            users_file,
+        };
+        let pool = Arc::new(AddressPool::new(primary, secondary));
+        let auth = UsersFileServerAuthenticator::new(&config, pool).unwrap();
+        (dir, auth)
+    }
+
+    #[tokio::test]
+    async fn v6_primary_allocates_static_and_dynamic_ips_by_family() {
+        let (_dir, auth) = authenticator_for(
+            "fd00::1/64".parse().unwrap(),
+            Some("10.11.12.1/24".parse().unwrap()),
+        );
+
+        // Static requests are honoured by family even when placed in the
+        // legacy field names: V4 -> primary's opposite (secondary), V6 -> primary.
+        let (user, primary, secondary) = auth
+            .authenticate_user(
+                json!({
+                    "username": "user",
+                    "password": "password",
+                    "static_client_ip": "10.11.12.9",
+                    "static_client_ip_v6": "fd00::9",
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(user, "user");
+        assert_eq!(
+            primary.addr(),
+            "fd00::9".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            secondary.unwrap().addr(),
+            "10.11.12.9".parse::<std::net::IpAddr>().unwrap()
+        );
+
+        // With no static request, each family is drawn from its own slot.
+        let (_, primary, secondary) = auth
+            .authenticate_user(json!({ "username": "user", "password": "password" }), false)
+            .await
+            .unwrap();
+        assert!(primary.addr().is_ipv6());
+        assert!(secondary.unwrap().addr().is_ipv4());
+    }
+
+    /// A failed static-secondary reservation must roll back the just-reserved
+    /// primary, so repeated failures cannot exhaust the pool.
+    #[tokio::test]
+    async fn failed_static_secondary_does_not_leak_the_primary() {
+        let (_dir, auth) = authenticator_for(
+            "fd00::1/64".parse().unwrap(),
+            Some("10.11.12.1/24".parse().unwrap()),
+        );
+
+        for _ in 0..8 {
+            // Valid credentials, no static primary, but a secondary address
+            // outside the configured V4 network: try_reserve must refuse it.
+            assert!(auth
+                .authenticate_user(
+                    json!({
+                        "username": "user",
+                        "password": "password",
+                        "static_client_ip": "192.168.0.9",
+                    }),
+                    false,
+                )
+                .await
+                .is_err());
+        }
+
+        // The first dynamic address is still free: nothing was leaked by the
+        // eight failed attempts.
+        let (_, primary, _) = auth
+            .authenticate_user(json!({ "username": "user", "password": "password" }), false)
+            .await
+            .unwrap();
+        assert_eq!(primary, "fd00::2/64".parse::<IpNet>().unwrap());
     }
 }

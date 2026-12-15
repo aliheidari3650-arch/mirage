@@ -7,13 +7,66 @@ use crate::network::route::{add_routes, RouteTarget};
 use crate::Result;
 use bytes::BytesMut;
 use ipnet::IpNet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info};
-use tun_rs::{AsyncDevice, DeviceBuilder, ToIpv4Address};
+use tun_rs::{AsyncDevice, DeviceBuilder};
+
+/// Pure planning helper: maps a primary network (either family) and an optional
+/// secondary network of the *other* family into the two address slots the
+/// `tun-rs` `DeviceBuilder` accepts.
+///
+/// Returns `(v4, v6)` where
+/// `v4 = Some((address, netmask, destination))` and
+/// `v6 = Some((address, prefix_len))`.
+///
+/// A secondary whose family does not fill the missing slot is ignored: config
+/// validation rejects it, and the builder must never receive a mismatched
+/// address. Keeping this pure makes the family routing unit-testable without a
+/// real TUN device.
+#[allow(clippy::type_complexity)] // Signature is fixed by the Stage C design.
+fn addr_plan(
+    primary: IpNet,
+    secondary: Option<IpNet>,
+    gw: Option<IpAddr>,
+) -> (
+    Option<(Ipv4Addr, Ipv4Addr, Option<Ipv4Addr>)>,
+    Option<(Ipv6Addr, u8)>,
+) {
+    // Point-to-point destination only applies to the IPv4 side, and Windows
+    // does not use it (preserving the previous behaviour).
+    let v4_dest = if cfg!(not(target_os = "windows")) {
+        gw.and_then(|addr| match addr {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+    } else {
+        None
+    };
+
+    let mut v4 = None;
+    let mut v6 = None;
+
+    match primary {
+        IpNet::V4(net) => {
+            v4 = Some((net.addr(), net.netmask(), v4_dest));
+            if let Some(IpNet::V6(net)) = secondary {
+                v6 = Some((net.addr(), net.prefix_len()));
+            }
+        }
+        IpNet::V6(net) => {
+            v6 = Some((net.addr(), net.prefix_len()));
+            if let Some(IpNet::V4(net)) = secondary {
+                v4 = Some((net.addr(), net.netmask(), v4_dest));
+            }
+        }
+    }
+
+    (v4, v6)
+}
 
 pub struct TunRsInterface {
     inner: Arc<AsyncDevice>,
@@ -42,32 +95,17 @@ impl InterfaceIO for TunRsInterface {
             builder = builder.name(interface_name);
         }
 
-        let builder = match interface_address {
-            IpNet::V4(interface_address) => {
-                let addr = interface_address.addr();
-                let netmask = interface_address.netmask();
-
-                let destination = if cfg!(not(target_os = "windows")) {
-                    tunnel_gateway.and_then(|addr| addr.ipv4().ok())
-                } else {
-                    None
-                };
-
-                let mut b = builder.ipv4(addr, netmask, destination);
-
-                if let Some(IpNet::V6(v6_net)) = interface_address_v6 {
-                    b = b.ipv6(v6_net.addr(), v6_net.prefix_len());
-                }
-                b
-            }
-            IpNet::V6(_) => {
-                return Err(InterfaceError::ConfigurationFailed {
-                    reason: "Primary interface address must be IPv4 in dual-stack mode (for now)"
-                        .to_string(),
-                }
-                .into());
-            }
-        };
+        // Either family may be primary. `addr_plan` routes the primary and the
+        // optional opposite-family secondary into the correct builder slots;
+        // `DeviceBuilder` chains `.ipv4(..)`/`.ipv6(..)` in either order.
+        let (v4, v6) = addr_plan(interface_address, interface_address_v6, tunnel_gateway);
+        if let Some((addr, netmask, destination)) = v4 {
+            builder = builder.ipv4(addr, netmask, destination);
+        }
+        if let Some((addr, prefix_len)) = v6 {
+            builder = builder.ipv6(addr, prefix_len);
+        }
+        let builder = builder;
 
         #[cfg(unix)]
         let builder = builder.packet_information(false);
@@ -483,4 +521,146 @@ fn zeroed_bytes_mut(capacity: usize) -> BytesMut {
     let mut buf = BytesMut::with_capacity(capacity);
     buf.resize(capacity, 0);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::addr_plan;
+    use ipnet::IpNet;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn net(s: &str) -> IpNet {
+        s.parse().unwrap()
+    }
+
+    /// The IPv4 point-to-point destination is deliberately dropped on Windows.
+    fn expected_v4_destination(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
+        if cfg!(not(target_os = "windows")) {
+            Some(gateway)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn addr_plan_v6_only() {
+        let (v4, v6) = addr_plan(net("fd00::1/64"), None, None);
+        assert_eq!(v4, None);
+        assert_eq!(v6, Some(("fd00::1".parse::<Ipv6Addr>().unwrap(), 64)));
+    }
+
+    #[test]
+    fn addr_plan_v6_primary_with_v4_secondary() {
+        // Gateway is V6, so the V4 side has no point-to-point destination.
+        let (v4, v6) = addr_plan(
+            net("fd00::1/64"),
+            Some(net("10.11.12.1/24")),
+            Some(IpAddr::V6("fd00::1".parse().unwrap())),
+        );
+        assert_eq!(
+            v4,
+            Some((
+                Ipv4Addr::new(10, 11, 12, 1),
+                Ipv4Addr::new(255, 255, 255, 0),
+                None,
+            ))
+        );
+        assert_eq!(v6, Some(("fd00::1".parse().unwrap(), 64)));
+
+        // A V4 gateway still supplies the destination for the V4 side.
+        let (v4, _) = addr_plan(
+            net("fd00::1/64"),
+            Some(net("10.11.12.1/24")),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 11, 12, 254))),
+        );
+        assert_eq!(
+            v4,
+            Some((
+                Ipv4Addr::new(10, 11, 12, 1),
+                Ipv4Addr::new(255, 255, 255, 0),
+                expected_v4_destination(Ipv4Addr::new(10, 11, 12, 254)),
+            ))
+        );
+    }
+
+    #[test]
+    fn addr_plan_v4_only() {
+        let (v4, v6) = addr_plan(
+            net("10.0.0.1/24"),
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254))),
+        );
+        assert_eq!(
+            v4,
+            Some((
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(255, 255, 255, 0),
+                expected_v4_destination(Ipv4Addr::new(10, 0, 0, 254)),
+            ))
+        );
+        assert_eq!(v6, None);
+    }
+
+    #[test]
+    fn addr_plan_v4_primary_with_v6_legacy_secondary() {
+        let (v4, v6) = addr_plan(
+            net("10.0.0.1/24"),
+            Some(net("fd00::1/64")),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254))),
+        );
+        assert!(v4.is_some());
+        assert_eq!(v6, Some(("fd00::1".parse().unwrap(), 64)));
+    }
+
+    #[test]
+    fn addr_plan_ignores_same_family_secondary() {
+        let (v4, v6) = addr_plan(net("10.0.0.1/24"), Some(net("10.1.0.1/24")), None);
+        assert!(v4.is_some());
+        assert_eq!(v6, None);
+
+        let (v4, v6) = addr_plan(net("fd00::1/64"), Some(net("fd01::1/64")), None);
+        assert_eq!(v4, None);
+        assert!(v6.is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn addr_plan_v4_destination_is_none_on_windows() {
+        let (v4, v6) = addr_plan(
+            net("10.0.0.1/24"),
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254))),
+        );
+        assert_eq!(
+            v4,
+            Some((
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(255, 255, 255, 0),
+                None,
+            ))
+        );
+        assert_eq!(v6, None);
+    }
+
+    /// Manual probe for owner decision #5 / task requirement: does tun-rs 2.7.3
+    /// accept a device with an IPv6 address and no IPv4 address?
+    ///
+    /// Ignored by default because it needs root and `/dev/net/tun`. Run once
+    /// with `cargo test -p mirage --lib ipv6_only_tun_device -- --ignored`.
+    #[tokio::test]
+    #[ignore = "requires root and /dev/net/tun; run manually with --ignored"]
+    async fn ipv6_only_tun_device() {
+        let builder = tun_rs::DeviceBuilder::new()
+            .name("mirage-v6-probe")
+            .mtu(1420)
+            .ipv6("fd00:1234:5678::1".parse::<Ipv6Addr>().unwrap(), 64u8);
+
+        match builder.build_async() {
+            Ok(device) => {
+                // Dropping the handle closes the fd and removes the device.
+                drop(device);
+            }
+            Err(e) => panic!("IPv6-only TUN device creation failed: {e}"),
+        }
+    }
 }

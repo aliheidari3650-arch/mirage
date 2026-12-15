@@ -31,9 +31,16 @@ pub struct ServerConfig {
     /// Whether to reuse the socket (default = false)
     #[serde(default = "default_false_fn")]
     pub reuse_socket: bool,
-    /// The network address of this tunnel (IPv4, address + mask)
+    /// The primary network address of this tunnel (address + mask).
+    /// May be IPv4 or IPv6; existing IPv4 TOMLs parse unchanged.
     pub tunnel_network: IpNet,
-    /// The network address of this tunnel (IPv6, address + mask)
+    /// Optional IPv4 secondary network. Meaningful only when `tunnel_network`
+    /// is IPv6; used as the V4 side of a V6-primary dual-stack tunnel.
+    #[serde(default)]
+    pub tunnel_network_v4: Option<IpNet>,
+    /// The secondary network address of this tunnel (address + mask).
+    /// Historically this held an IPv6 side for a V4-primary tunnel; when the
+    /// primary is V6 it is also honoured as a V4 secondary (legacy spelling).
     #[serde(default)]
     pub tunnel_network_v6: Option<IpNet>,
     /// Whether to isolate clients from each other (default = true)
@@ -93,6 +100,28 @@ pub struct ServerAuthenticationConfig {
 }
 
 impl ServerConfig {
+    /// Returns the primary tunnel network (either family).
+    pub fn primary_network(&self) -> IpNet {
+        self.tunnel_network
+    }
+
+    /// Returns the secondary network of the opposite family, if configured.
+    ///
+    /// - V4 primary: the V6 side comes from `tunnel_network_v6`.
+    /// - V6 primary: the V4 side comes from `tunnel_network_v4`, or from a
+    ///   V4-valued `tunnel_network_v6` (legacy spelling of the same field).
+    pub fn secondary_network(&self) -> Option<IpNet> {
+        match self.tunnel_network {
+            IpNet::V4(_) => self
+                .tunnel_network_v6
+                .filter(|net| matches!(net, IpNet::V6(_))),
+            IpNet::V6(_) => self.tunnel_network_v4.or_else(|| {
+                self.tunnel_network_v6
+                    .filter(|net| matches!(net, IpNet::V4(_)))
+            }),
+        }
+    }
+
     /// Validates configuration at startup, returning a descriptive error for any misconfiguration.
     pub fn validate(&self) -> crate::error::Result<()> {
         use crate::error::MirageError;
@@ -125,6 +154,50 @@ impl ServerConfig {
                 "quic_bind_port must be > 0 when quic_enabled is true",
             ));
         }
+
+        // IPv6-primary / secondary network consistency. The primary field
+        // keeps its name and either family, so old TOMLs validate unchanged.
+        let primary_is_v4 = matches!(self.tunnel_network, IpNet::V4(_));
+
+        // tunnel_network_v4 is only meaningful with a V6 primary: with a V4
+        // primary it would conflict with tunnel_network itself.
+        if primary_is_v4 && self.tunnel_network_v4.is_some() {
+            return Err(MirageError::config_error(
+                "tunnel_network_v4 is only valid when tunnel_network is IPv6 \
+                 (use tunnel_network_v6 for the IPv6 side)",
+            ));
+        }
+
+        // Any explicitly configured secondary must be of the opposite family
+        // to the primary. A V4 value in tunnel_network_v6 is allowed when the
+        // primary is V6 (legacy spelling), but rejected when the primary is V4.
+        for (field, net) in [
+            ("tunnel_network_v4", self.tunnel_network_v4),
+            ("tunnel_network_v6", self.tunnel_network_v6),
+        ] {
+            if let Some(net) = net {
+                if matches!(net, IpNet::V4(_)) == primary_is_v4 {
+                    return Err(MirageError::config_error(format!(
+                        "{field} must be a different IP family than the primary tunnel_network"
+                    )));
+                }
+            }
+        }
+        // Both spellings of the V4 secondary (with a V6 primary) must not be
+        // set at once: secondary_network() could only silently pick one.
+        if matches!(self.tunnel_network, IpNet::V6(_))
+            && self.tunnel_network_v4.is_some()
+            && self
+                .tunnel_network_v6
+                .is_some_and(|net| matches!(net, IpNet::V4(_)))
+        {
+            return Err(MirageError::config_error(
+                "tunnel_network_v4 and tunnel_network_v6 must not both specify an IPv4 secondary",
+            ));
+        }
+
+        // At least one network is always present: tunnel_network is required.
+        // A V6-only config (no secondary) is intentionally valid.
 
         // JLS requires both password and IV
         let has_pwd = self.camouflage.jls_password.is_some();

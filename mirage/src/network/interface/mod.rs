@@ -92,6 +92,21 @@ pub trait InterfaceIO: Send + Sync + 'static {
     }
 }
 
+/// Splits the two optional gateway slots by IP family instead of by position.
+///
+/// The primary gateway was historically assumed to be IPv4; with an
+/// IPv6-primary tunnel the first slot can hold a V6 address and the second a
+/// V4 secondary. Routing must therefore select gateways by family.
+fn gateways_by_family(
+    first: Option<IpAddr>,
+    second: Option<IpAddr>,
+) -> (Option<IpAddr>, Option<IpAddr>) {
+    let ips = [first, second];
+    let gateway_v4 = ips.iter().flatten().find(|ip| ip.is_ipv4()).copied();
+    let gateway_v6 = ips.iter().flatten().find(|ip| ip.is_ipv6()).copied();
+    (gateway_v4, gateway_v6)
+}
+
 pub struct Interface<I: InterfaceIO> {
     inner: Arc<I>,
     routes: Option<Vec<IpNet>>,
@@ -122,12 +137,14 @@ impl<I: InterfaceIO> Interface<I> {
             dns_servers.as_deref(),
         )?;
 
+        let (gateway_v4, gateway_v6) = gateways_by_family(tunnel_gateway, tunnel_gateway_v6);
+
         Ok(Interface {
             inner: Arc::new(interface),
             routes,
             dns_servers,
-            gateway_v4: tunnel_gateway,
-            gateway_v6: tunnel_gateway_v6,
+            gateway_v4,
+            gateway_v6,
         })
     }
 
@@ -207,5 +224,40 @@ impl<I: InterfaceIO> Drop for Interface<I> {
         if let Err(e) = self.inner.down() {
             error!("Failed to bring down TUN interface: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gateways_by_family;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn v4() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    }
+
+    fn v6() -> IpAddr {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    }
+
+    #[test]
+    fn gateways_are_assigned_by_family_not_position() {
+        // Legacy V4-primary dual-stack: (V4, V6) stays as before.
+        assert_eq!(
+            gateways_by_family(Some(v4()), Some(v6())),
+            (Some(v4()), Some(v6()))
+        );
+
+        // IPv6-primary with a V4 secondary: the slots are swapped, but routing
+        // must still see the V4 gateway as V4 and the V6 gateway as V6.
+        assert_eq!(
+            gateways_by_family(Some(v6()), Some(v4())),
+            (Some(v4()), Some(v6()))
+        );
+
+        // V6-only and V4-only.
+        assert_eq!(gateways_by_family(Some(v6()), None), (None, Some(v6())));
+        assert_eq!(gateways_by_family(Some(v4()), None), (Some(v4()), None));
+        assert_eq!(gateways_by_family(None, None), (None, None));
     }
 }

@@ -70,6 +70,7 @@ impl FromPath<ClientConfig> for ClientConfig {}
 mod tests {
     use super::*;
     use figment::providers::{Format, Toml};
+    use ipnet::IpNet;
 
     #[test]
     fn parse_server_config_full() {
@@ -665,5 +666,172 @@ mod tests {
             !err.contains(sentinel),
             "error must not echo the entry: {err}"
         );
+    }
+
+    /// Builds a server config with caller-supplied tunnel network lines so
+    /// Stage C's family validation can be exercised independently of the
+    /// fixture's V4-only default.
+    fn server_config_for_network(network_lines: &str) -> (tempfile::TempDir, ServerConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        let users = dir.path().join("users");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+        std::fs::write(&users, b"user:hash\n").unwrap();
+        let toml = format!(
+            r#"
+            name = "mirage-server"
+            certificate_file = {cert:?}
+            certificate_key_file = {key:?}
+            bind_address = "127.0.0.1"
+            bind_port = 443
+            {network_lines}
+
+            [authentication]
+            users_file = {users:?}
+
+            [camouflage]
+            mode = "none"
+
+            [log]
+            level = "info"
+            "#
+        );
+        let config: ServerConfig = Figment::new()
+            .merge(Toml::string(&toml))
+            .extract()
+            .expect("server config should parse");
+        (dir, config)
+    }
+
+    #[test]
+    fn parse_v6_primary_server_config() {
+        let toml = r#"
+            name = "mirage-server"
+            certificate_file = "/path/to/cert.pem"
+            certificate_key_file = "/path/to/key.pem"
+            tunnel_network = "fd00::1/64"
+
+            [authentication]
+            users_file = "/path/to/users"
+
+            [log]
+            level = "info"
+        "#;
+        let config: ServerConfig = Figment::new()
+            .merge(Toml::string(toml))
+            .extract()
+            .expect("V6-primary config should parse");
+        assert_eq!(
+            config.primary_network(),
+            "fd00::1/64".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(config.tunnel_network, config.primary_network());
+        assert!(config.secondary_network().is_none());
+        assert!(config.tunnel_network_v4.is_none());
+    }
+
+    #[test]
+    fn parse_v4_primary_toml_unchanged() {
+        let toml = r#"
+            name = "mirage-server"
+            certificate_file = "/path/to/cert.pem"
+            certificate_key_file = "/path/to/key.pem"
+            tunnel_network = "10.0.0.1/24"
+            tunnel_network_v6 = "fd00::1/64"
+
+            [authentication]
+            users_file = "/path/to/users"
+
+            [log]
+            level = "info"
+        "#;
+        let config: ServerConfig = Figment::new()
+            .merge(Toml::string(toml))
+            .extract()
+            .expect("legacy V4-primary config should parse unchanged");
+        assert_eq!(
+            config.tunnel_network,
+            "10.0.0.1/24".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(
+            config.tunnel_network_v6,
+            Some("fd00::1/64".parse::<IpNet>().unwrap())
+        );
+        assert_eq!(config.tunnel_network_v4, None);
+        assert_eq!(config.primary_network(), config.tunnel_network);
+        assert_eq!(config.secondary_network(), config.tunnel_network_v6);
+    }
+
+    #[test]
+    fn parse_v6_primary_with_v4_secondary_variants() {
+        // New explicit field.
+        let (_dir, config) = server_config_for_network(
+            "tunnel_network = \"fd00::1/64\"\ntunnel_network_v4 = \"10.11.12.1/24\"",
+        );
+        assert_eq!(
+            config.secondary_network(),
+            Some("10.11.12.1/24".parse().unwrap())
+        );
+        assert!(config.validate().is_ok());
+
+        // Legacy spelling: a V4-valued tunnel_network_v6 with a V6 primary.
+        let (_dir, config) = server_config_for_network(
+            "tunnel_network = \"fd00::1/64\"\ntunnel_network_v6 = \"10.11.12.1/24\"",
+        );
+        assert_eq!(
+            config.secondary_network(),
+            Some("10.11.12.1/24".parse().unwrap())
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn server_validate_accepts_v6_only_and_rejects_same_family_secondary() {
+        // No secondary at all is valid (V6-only).
+        let (_dir, config) = server_config_for_network("tunnel_network = \"fd00::1/64\"");
+        assert!(config.validate().is_ok());
+
+        // Same family as primary is rejected in every spelling.
+        for lines in [
+            "tunnel_network = \"10.0.0.1/24\"\ntunnel_network_v6 = \"10.1.0.1/24\"",
+            "tunnel_network = \"fd00::1/64\"\ntunnel_network_v4 = \"fd01::1/64\"",
+            "tunnel_network = \"fd00::1/64\"\ntunnel_network_v6 = \"fd01::1/64\"",
+        ] {
+            let (_dir, config) = server_config_for_network(lines);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("different IP family"), "{err}");
+        }
+
+        // tunnel_network_v4 is forbidden with a V4 primary.
+        let (_dir, config) = server_config_for_network(
+            "tunnel_network = \"10.0.0.1/24\"\ntunnel_network_v4 = \"10.1.0.1/24\"",
+        );
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("tunnel_network_v4"), "{err}");
+    }
+
+    #[test]
+    fn server_rejects_both_v4_secondary_spellings() {
+        // V6 primary with both a new-style V4 secondary and a legacy V4 value
+        // in tunnel_network_v6 is ambiguous and must be rejected.
+        let (_dir, config) = server_config_for_network(
+            "tunnel_network = \"fd00::1/64\"\n\
+             tunnel_network_v4 = \"10.11.12.1/24\"\n\
+             tunnel_network_v6 = \"10.11.13.1/24\"",
+        );
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("tunnel_network_v4"), "{err}");
+        assert!(err.contains("tunnel_network_v6"), "{err}");
+
+        // A V6-valued tunnel_network_v6 alongside tunnel_network_v4 is still
+        // caught by the same-family rule, not by the both-spellings rule.
+        let (_dir, config) = server_config_for_network(
+            "tunnel_network = \"fd00::1/64\"\n\
+             tunnel_network_v4 = \"10.11.12.1/24\"\n\
+             tunnel_network_v6 = \"fd01::1/64\"",
+        );
+        assert!(config.validate().is_err());
     }
 }

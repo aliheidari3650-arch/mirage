@@ -240,8 +240,10 @@ pub fn get_gateway_for(target: IpAddr) -> Result<RouteTarget> {
     Ok(RouteTarget::Gateway(next_hop))
 }
 
-pub fn get_default_gateway() -> Result<IpAddr> {
-    if let Ok(RouteTarget::Gateway(ip)) = get_gateway_for("1.1.1.1".parse().unwrap()) {
+/// Returns the default gateway reached by probing an address of the given
+/// family (V4: `1.1.1.1`, V6: `2606:4700:4700::1111`).
+pub fn get_default_gateway_for(family: IpAddr) -> Result<IpAddr> {
+    if let Ok(RouteTarget::Gateway(ip)) = get_gateway_for(family) {
         Ok(ip)
     } else {
         Err(RouteError::PlatformError {
@@ -249,6 +251,10 @@ pub fn get_default_gateway() -> Result<IpAddr> {
         }
         .into())
     }
+}
+
+pub fn get_default_gateway() -> Result<IpAddr> {
+    get_default_gateway_for("1.1.1.1".parse().unwrap())
 }
 
 // --- Helper functions ---

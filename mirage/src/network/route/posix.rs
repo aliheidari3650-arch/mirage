@@ -70,14 +70,21 @@ pub fn get_gateway_for(target: IpAddr) -> Result<RouteTarget> {
     get_gateway_by_exec(target)
 }
 
-pub fn get_default_gateway() -> Result<IpAddr> {
-    match get_gateway_for("8.8.8.8".parse().unwrap())? {
+/// Returns the default gateway reached by probing an address of the given
+/// family. Use a V6 probe (e.g. `2606:4700:4700::1111`) for IPv6-primary
+/// tunnels; the old `get_default_gateway` keeps probing V4.
+pub fn get_default_gateway_for(family: IpAddr) -> Result<IpAddr> {
+    match get_gateway_for(family)? {
         RouteTarget::Gateway(gw) => Ok(gw),
         _ => Err(RouteError::PlatformError {
             message: "Default gateway is not an IP".into(),
         }
         .into()),
     }
+}
+
+pub fn get_default_gateway() -> Result<IpAddr> {
+    get_default_gateway_for("8.8.8.8".parse().unwrap())
 }
 
 fn get_gateway_by_exec(target: IpAddr) -> Result<RouteTarget> {

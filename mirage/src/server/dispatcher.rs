@@ -413,6 +413,7 @@ mod tests {
             bind_port: 0,
             reuse_socket: false,
             tunnel_network: "10.0.0.1/24".parse().unwrap(),
+            tunnel_network_v4: None,
             tunnel_network_v6: None,
             isolate_clients: true,
             authentication: ServerAuthenticationConfig {

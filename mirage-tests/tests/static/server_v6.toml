@@ -1,0 +1,26 @@
+name = "tun0"
+certificate_file = "tests/static/server_cert.pem"
+certificate_key_file = "tests/static/server_key.pem"
+# IPv6 primary: `tunnel_network` keeps its name and type, so existing V4 TOMLs
+# are unaffected. No secondary network is configured (V6-only).
+tunnel_network = "fd00::1/64"
+# Legacy alternative for a V4 secondary:
+# tunnel_network_v6 = "10.11.12.1/24"
+# New explicit field:
+# tunnel_network_v4 = "10.11.12.1/24"
+# Test servers must only ever listen on the loopback interface: the fixture
+# credentials (test/test) are public.
+bind_address = "127.0.0.1"
+bind_port = 55155
+
+[authentication]
+users_file = "tests/static/users"
+
+[connection]
+mtu = 1420
+
+[log]
+level = "info"
+
+[camouflage]
+mode = "none"
