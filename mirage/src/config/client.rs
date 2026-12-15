@@ -138,21 +138,42 @@ impl ClientConfig {
             ));
         }
 
-        let uses_tcp_camouflage = self.transport.protocols.iter().any(|protocol| {
-            matches!(
-                protocol,
-                super::TransportProtocol::Tcp
-                    | super::TransportProtocol::WebSocket
-                    | super::TransportProtocol::Grpc
-            )
-        });
+        // CDN/WebPKI is an explicit per-protocol opt-in. A host/SNI override
+        // never changes trust: only `camouflage.mode` and `*.cdn` decide it.
+        if self.transport.websocket.cdn && self.transport.websocket.host.is_none() {
+            return Err(MirageError::config_error(
+                "transport.websocket.cdn = true requires transport.websocket.host to be set \
+                 (the CDN name whose WebPKI certificate is verified)",
+            ));
+        }
+        if self.transport.grpc.cdn && self.transport.grpc.authority.is_none() {
+            return Err(MirageError::config_error(
+                "transport.grpc.cdn = true requires transport.grpc.authority to be set \
+                 (the CDN name whose WebPKI certificate is verified)",
+            ));
+        }
+
+        // Pins and the camouflage secret are required for every mirage-mode
+        // stream that stays pinned: plain TCP and websocket/grpc with the CDN
+        // opt-in off. A deployment where every such stream is explicitly CDN
+        // needs neither (WebPKI verifies the CDN host instead).
+        let uses_pinned_camouflage =
+            self.transport
+                .protocols
+                .iter()
+                .any(|protocol| match protocol {
+                    super::TransportProtocol::Tcp => true,
+                    super::TransportProtocol::WebSocket => !self.transport.websocket.cdn,
+                    super::TransportProtocol::Grpc => !self.transport.grpc.cdn,
+                    super::TransportProtocol::Udp => false,
+                });
         self.obfuscation.validate()?;
 
         // A mirage client over TLS transports must pin the server's public
         // key unless verification is explicitly disabled (insecure).
         self.camouflage.validate(
             self.obfuscation.inner_encryption,
-            uses_tcp_camouflage,
+            uses_pinned_camouflage,
             !self.transport.insecure,
         )?;
 

@@ -3,7 +3,7 @@
 //! Handles TCP (with Happy Eyeballs RFC 8305), TLS, and QUIC connection
 //! establishment, DNS resolution, and endpoint caching.
 
-use crate::config::TransportProtocol;
+use crate::config::{ClientConfig, TransportProtocol};
 #[cfg(not(target_os = "ios"))]
 use crate::network::socket_protect;
 use crate::transport::udp::QuicStream;
@@ -12,6 +12,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio_boring::SslStream;
 use tracing::{debug, info, warn};
 
 use super::{MirageClient, TransportStream};
@@ -222,6 +223,141 @@ async fn poll_any<T>(futures: &mut Vec<std::pin::Pin<Box<dyn Future<Output = T> 
     .await
 }
 
+// ─── Shared TCP+TLS setup (TCP / WebSocket / gRPC) ──────────────────────────
+
+/// Which TLS trust decision applies to a connection over a TCP-based transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TlsTrustMode {
+    /// The Mirage server terminates TLS. Impersonate `camouflage.target_sni`,
+    /// pin the server's SPKI and authenticate via the ClientHello session id.
+    Camouflage,
+    /// A real host (normally a CDN fronting the Mirage origin) terminates TLS.
+    /// Verify it with WebPKI against the connection host and send no
+    /// camouflage session id — neither the pin nor the session token could
+    /// reach the Mirage server through a TLS-terminating CDN.
+    WebPki,
+}
+
+/// Chooses the TLS trust mode. CDN/WebPKI is an explicit per-protocol opt-in
+/// and is never inferred from a host/SNI mismatch: `transport.sni`,
+/// `websocket.host` and `grpc.authority` only name a host, they never change
+/// the trust anchor. Without the opt-in, trust follows `camouflage.mode`
+/// exactly as plain TCP does — mirage means pin + session-id auth, `none`
+/// means ordinary WebPKI.
+pub(super) fn tls_trust_mode(config: &ClientConfig, cdn: bool) -> TlsTrustMode {
+    if cdn {
+        TlsTrustMode::WebPki
+    } else if config.camouflage.is_mirage() {
+        TlsTrustMode::Camouflage
+    } else {
+        TlsTrustMode::WebPki
+    }
+}
+
+/// Wire-format ALPN list for a single transport attempt.
+///
+/// TCP keeps its historical `[h2, http/1.1]` offer; WebSocket and gRPC each
+/// offer exactly one protocol so the server's ALPN selection cannot disagree
+/// with the adapter the client runs on that connection. QUIC has its own ALPN
+/// and never goes through this helper.
+pub(super) fn alpn_for_protocol(protocol: &TransportProtocol) -> &'static [u8] {
+    match protocol {
+        TransportProtocol::Tcp => b"\x02h2\x08http/1.1",
+        TransportProtocol::WebSocket => b"\x08http/1.1",
+        TransportProtocol::Grpc => b"\x02h2",
+        TransportProtocol::Udp => b"",
+    }
+}
+
+/// Resolves the host/authority used in the WS `Host` header or the gRPC
+/// `:authority` header: the per-protocol override, then `transport.sni`, then
+/// the SNI derived from the server host. This is only the HTTP-layer name; it
+/// never influences the TLS trust decision (that is the explicit `cdn` flag).
+pub(super) fn connection_name(
+    config: &ClientConfig,
+    conn_string: &str,
+    override_name: Option<&str>,
+) -> String {
+    override_name
+        .map(str::to_owned)
+        .or_else(|| config.transport.sni.clone())
+        .unwrap_or_else(|| crate::protocol::tcp::resolve_sni(config, conn_string).to_owned())
+}
+
+/// Performs the TCP + BoringSSL TLS setup shared by the TCP, WebSocket and
+/// gRPC transports.
+///
+/// `alpn` is the wire-format ALPN list for this attempt. `cdn_host` is `Some`
+/// only for an explicitly opted-in CDN connection (the required `host` /
+/// `authority`), and its presence is the opt-in — a derived server host or
+/// `transport.sni` never switches trust. Without it, trust follows
+/// `camouflage.mode` exactly like plain TCP. `handshake_timeout` bounds the
+/// TLS handshake itself, so a peer that accepts TCP then stalls the ClientHello
+/// cannot hang the connection task.
+pub(super) async fn connect_tls_stream(
+    config: &ClientConfig,
+    tcp_stream: TcpStream,
+    conn_string: &str,
+    alpn: &[u8],
+    cdn_host: Option<&str>,
+    handshake_timeout: Duration,
+) -> Result<SslStream<TcpStream>> {
+    let trust = tls_trust_mode(config, cdn_host.is_some());
+    let mut connector_builder = crate::protocol::tcp::build_connector(config)?;
+
+    let sni = match trust {
+        TlsTrustMode::Camouflage => {
+            // Pinning + Chrome fingerprint + target SNI, exactly as TCP.
+            let sni = crate::protocol::camouflage::configure(&mut connector_builder, config)?;
+            // `configure` offers both h2 and http/1.1; this connection runs a
+            // single adapter, so narrow the offer to this attempt's protocol.
+            connector_builder.set_alpn_protos(alpn)?;
+            sni
+        }
+        TlsTrustMode::WebPki => {
+            // In CDN mode the verified host is the explicitly configured CDN
+            // name; otherwise it is the historical `resolve_sni` (which may
+            // read `transport.sni`, but only as a *name*, never as a trust
+            // switch).
+            let sni = cdn_host.map(str::to_owned).unwrap_or_else(|| {
+                crate::protocol::tcp::resolve_sni(config, conn_string).to_owned()
+            });
+            connector_builder.set_alpn_protos(alpn)?;
+            sni
+        }
+    };
+
+    let connector = connector_builder.build();
+    let mut ssl_config = connector
+        .configure()
+        .map_err(|e| MirageError::system(format!("Failed to configure SSL: {e}")))?;
+
+    if trust == TlsTrustMode::Camouflage || config.transport.insecure {
+        ssl_config.set_verify_hostname(false);
+        debug!("Hostname verification replaced by pinning or disabled");
+    }
+
+    // Camouflage: load the HMAC authentication token into the ClientHello
+    // legacy_session_id (after configure(), before connect()). A CDN/WebPKI
+    // connection sends no token — TLS terminates before the Mirage server.
+    if trust == TlsTrustMode::Camouflage {
+        crate::protocol::camouflage::apply_session_auth(&mut ssl_config, config, &sni)?;
+    }
+
+    tokio::time::timeout(
+        handshake_timeout,
+        tokio_boring::connect(ssl_config, &sni, tcp_stream),
+    )
+    .await
+    .map_err(|_| {
+        MirageError::connection_failed(format!(
+            "TLS handshake timed out after {}s",
+            handshake_timeout.as_secs()
+        ))
+    })?
+    .map_err(|e| MirageError::connection_failed(format!("TLS handshake failed: {e}")))
+}
+
 // ─── MirageClient Connection Methods ────────────────────────────────────────
 
 impl MirageClient {
@@ -321,53 +457,16 @@ impl MirageClient {
 
                             debug!("TCP connection established to {}", winner_addr);
 
-                            // TLS handshake
-                            let mut connector_builder =
-                                crate::protocol::tcp::build_connector(&self.config)?;
-
-                            let sni = if self.config.camouflage.is_mirage() {
-                                crate::protocol::camouflage::configure(
-                                    &mut connector_builder,
-                                    &self.config,
-                                )?
-                            } else {
-                                let host = crate::protocol::tcp::resolve_sni(
-                                    &self.config,
-                                    &connection_string,
-                                );
-                                connector_builder.set_alpn_protos(b"\x02h2\x08http/1.1")?;
-                                host.to_string()
-                            };
-
-                            let connector = connector_builder.build();
-                            let mut ssl_config = connector.configure().map_err(|e| {
-                                MirageError::system(format!("Failed to configure SSL: {e}"))
-                            })?;
-
-                            if self.config.camouflage.is_mirage() || self.config.transport.insecure
-                            {
-                                ssl_config.set_verify_hostname(false);
-                                debug!("Hostname verification disabled");
-                            }
-
-                            // Camouflage: load the HMAC authentication token into
-                            // the ClientHello legacy_session_id (must run after
-                            // configure() and before connect()).
-                            if self.config.camouflage.is_mirage() {
-                                crate::protocol::camouflage::apply_session_auth(
-                                    &mut ssl_config,
-                                    &self.config,
-                                    &sni,
-                                )?;
-                            }
-
-                            let tls_stream = tokio_boring::connect(ssl_config, &sni, tcp_stream)
-                                .await
-                                .map_err(|e| {
-                                    MirageError::connection_failed(format!(
-                                        "TLS handshake failed: {e}"
-                                    ))
-                                })?;
+                            // TLS handshake (shared with WebSocket / gRPC).
+                            let tls_stream = connect_tls_stream(
+                                &self.config,
+                                tcp_stream,
+                                &connection_string,
+                                alpn_for_protocol(protocol),
+                                None,
+                                Duration::from_secs(self.config.connection.timeout_s),
+                            )
+                            .await?;
 
                             info!(
                                 "TLS connection established: {} (Protocol: TCP, Winner: {})",
@@ -422,15 +521,125 @@ impl MirageClient {
                         }
                     }
                 }
-                TransportProtocol::WebSocket => {
-                    last_error = Some(MirageError::config_error(
-                        "WebSocket transport is not yet implemented",
-                    ));
-                }
-                TransportProtocol::Grpc => {
-                    last_error = Some(MirageError::config_error(
-                        "gRPC transport is not yet implemented",
-                    ));
+                TransportProtocol::WebSocket | TransportProtocol::Grpc => {
+                    // ── WebSocket / gRPC over TCP+TLS: Happy Eyeballs + single ALPN ──
+                    info!(
+                        "{}: racing {} addresses with 250ms stagger",
+                        protocol,
+                        resolved_addrs.len()
+                    );
+
+                    let override_name = match protocol {
+                        TransportProtocol::WebSocket => {
+                            self.config.transport.websocket.host.as_deref()
+                        }
+                        TransportProtocol::Grpc => self.config.transport.grpc.authority.as_deref(),
+                        _ => None,
+                    };
+
+                    match happy_eyeballs_tcp(
+                        resolved_addrs,
+                        self.physical_interface.as_deref(),
+                        Duration::from_millis(250), // RFC 8305 §5: 250ms stagger
+                        connect_timeout,
+                    )
+                    .await
+                    {
+                        Ok((tcp_stream, winner_addr)) => {
+                            crate::transport::tcp::apply_all_optimizations(
+                                &tcp_stream,
+                                self.config.transport.tcp_nodelay,
+                            );
+
+                            // Only the explicit per-protocol `cdn` opt-in can
+                            // select WebPKI; the override host is then both the
+                            // verified CDN name and the HTTP Host/authority.
+                            let cdn_host = match protocol {
+                                TransportProtocol::WebSocket
+                                    if self.config.transport.websocket.cdn =>
+                                {
+                                    override_name
+                                }
+                                TransportProtocol::Grpc if self.config.transport.grpc.cdn => {
+                                    override_name
+                                }
+                                _ => None,
+                            };
+                            let name =
+                                connection_name(&self.config, &connection_string, override_name);
+                            let tls_stream = connect_tls_stream(
+                                &self.config,
+                                tcp_stream,
+                                &connection_string,
+                                alpn_for_protocol(protocol),
+                                cdn_host,
+                                Duration::from_secs(self.config.connection.timeout_s),
+                            )
+                            .await;
+
+                            let tls_stream = match tls_stream {
+                                Ok(tls) => tls,
+                                Err(e) => {
+                                    warn!("{} TLS handshake failed: {}", protocol, e);
+                                    last_error = Some(e);
+                                    continue;
+                                }
+                            };
+
+                            let handshake_timeout =
+                                Duration::from_secs(self.config.connection.timeout_s);
+                            let adapter: TransportStream = match protocol {
+                                TransportProtocol::WebSocket => {
+                                    let path = self.config.transport.websocket.path.clone();
+                                    match crate::transport::ws::client_handshake_with_timeout(
+                                        tls_stream,
+                                        &name,
+                                        &path,
+                                        handshake_timeout,
+                                    )
+                                    .await
+                                    {
+                                        Ok(ws) => Box::new(ws),
+                                        Err(e) => {
+                                            warn!("WebSocket handshake failed: {}", e);
+                                            last_error = Some(e);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                TransportProtocol::Grpc => {
+                                    let path = self.config.transport.grpc.path.clone();
+                                    match crate::transport::grpc::client_handshake_with_timeout(
+                                        tls_stream,
+                                        &name,
+                                        &path,
+                                        handshake_timeout,
+                                    )
+                                    .await
+                                    {
+                                        Ok(grpc) => Box::new(grpc),
+                                        Err(e) => {
+                                            warn!("gRPC handshake failed: {}", e);
+                                            last_error = Some(e);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => unreachable!("only WebSocket and gRPC reach this arm"),
+                            };
+
+                            info!(
+                                "TLS connection established: {} (Protocol: {}, Winner: {})",
+                                connection_string, protocol, winner_addr
+                            );
+
+                            return Ok((adapter, winner_addr, protocol.to_string()));
+                        }
+                        Err(e) => {
+                            warn!("{} Happy Eyeballs failed: {}", protocol, e);
+                            last_error = Some(e);
+                        }
+                    }
                 }
             }
         }
@@ -585,5 +794,153 @@ impl MirageClient {
 
         let stream = QuicStream::new(send, recv);
         Ok(Box::new(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_config(mode: &str, sni: Option<&str>) -> ClientConfig {
+        let mut config: ClientConfig = serde_json::from_str(
+            r#"{
+                "server": {"host": "127.0.0.1", "port": 9},
+                "authentication": {"username": "u", "password": "p"},
+                "log": {}
+            }"#,
+        )
+        .expect("minimal client config must parse");
+        config.camouflage.mode = mode.to_string();
+        config.camouflage.target_sni = "www.microsoft.com".to_string();
+        config.transport.sni = sni.map(str::to_owned);
+        config
+    }
+
+    /// Decodes a wire-format ALPN list (`[len][name]…`) into its protocol names.
+    fn alpn_names(wire: &[u8]) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut pos = 0;
+        while pos < wire.len() {
+            let len = wire[pos] as usize;
+            pos += 1;
+            assert!(pos + len <= wire.len(), "truncated ALPN entry");
+            names.push(std::str::from_utf8(&wire[pos..pos + len]).expect("ASCII ALPN name"));
+            pos += len;
+        }
+        names
+    }
+
+    #[test]
+    fn alpn_offers_exactly_one_protocol_per_tls_transport() {
+        assert_eq!(
+            alpn_names(alpn_for_protocol(&TransportProtocol::WebSocket)),
+            vec!["http/1.1"]
+        );
+        assert_eq!(
+            alpn_names(alpn_for_protocol(&TransportProtocol::Grpc)),
+            vec!["h2"]
+        );
+    }
+
+    #[test]
+    fn alpn_keeps_tcp_historical_offer() {
+        assert_eq!(
+            alpn_names(alpn_for_protocol(&TransportProtocol::Tcp)),
+            vec!["h2", "http/1.1"]
+        );
+    }
+
+    #[test]
+    fn trust_mode_mirage_without_opt_in_is_pinned() {
+        let config = client_config("mirage", None);
+        assert_eq!(tls_trust_mode(&config, false), TlsTrustMode::Camouflage);
+    }
+
+    #[test]
+    fn trust_mode_explicit_cdn_opt_in_is_webpki() {
+        let config = client_config("mirage", None);
+        assert_eq!(tls_trust_mode(&config, true), TlsTrustMode::WebPki);
+        let config = client_config("none", None);
+        assert_eq!(tls_trust_mode(&config, true), TlsTrustMode::WebPki);
+    }
+
+    #[test]
+    fn trust_mode_uses_webpki_when_camouflage_is_disabled() {
+        let config = client_config("none", None);
+        assert_eq!(tls_trust_mode(&config, false), TlsTrustMode::WebPki);
+    }
+
+    #[test]
+    fn transport_sni_does_not_disable_pin_or_session_auth() {
+        // Security rule: a `transport.sni` carried over from a `mode = "none"`
+        // setup must NOT silently downgrade mirage WS/gRPC to WebPKI. With no
+        // explicit CDN opt-in the trust mode stays Camouflage, so the pin
+        // callback and `apply_session_auth` still run; the SNI only names the
+        // HTTP Host/authority.
+        let config = client_config("mirage", Some("vpn.example.com"));
+        assert_eq!(tls_trust_mode(&config, false), TlsTrustMode::Camouflage);
+        assert_eq!(
+            connection_name(&config, "127.0.0.1:443", None),
+            "vpn.example.com"
+        );
+        // Even an explicit host override (the HTTP-layer field) is inert for
+        // trust unless the caller passes the CDN opt-in.
+        assert_eq!(tls_trust_mode(&config, false), TlsTrustMode::Camouflage);
+    }
+
+    #[test]
+    fn connection_name_prefers_override_then_sni_then_server_host() {
+        let config = client_config("none", Some("sni.example.com"));
+        assert_eq!(
+            connection_name(&config, "server.example:443", None),
+            "sni.example.com"
+        );
+        assert_eq!(
+            connection_name(&config, "server.example:443", Some("cdn.example.com")),
+            "cdn.example.com"
+        );
+        let config = client_config("none", None);
+        assert_eq!(
+            connection_name(&config, "server.example:443", None),
+            "server.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_times_out_when_peer_stalls() {
+        // A TCP listener that accepts the connection but never answers the
+        // ClientHello must not hang connect_tls_stream: the handshake timeout
+        // closes the stream and surfaces a connection error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local address");
+        let held_open = tokio::spawn(async move {
+            let (_socket, _peer) = listener.accept().await.expect("accept TCP connection");
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let mut config = client_config("none", None);
+        config.transport.insecure = true; // WebPKI still runs, no root loading needed.
+        let tcp_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the stalled listener");
+
+        let result = connect_tls_stream(
+            &config,
+            tcp_stream,
+            &addr.to_string(),
+            alpn_for_protocol(&TransportProtocol::Tcp),
+            None,
+            Duration::from_millis(150),
+        )
+        .await;
+
+        let err = result.expect_err("stalled TLS handshake must fail");
+        assert!(
+            err.to_string().contains("TLS handshake timed out"),
+            "unexpected error: {err}"
+        );
+        held_open.abort();
     }
 }

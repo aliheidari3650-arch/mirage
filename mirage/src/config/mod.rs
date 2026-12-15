@@ -357,9 +357,11 @@ mod tests {
         assert!(!config.transport.websocket.enabled);
         assert_eq!(config.transport.websocket.path, "/ws");
         assert_eq!(config.transport.websocket.host, None);
+        assert!(!config.transport.websocket.cdn);
         assert!(!config.transport.grpc.enabled);
         assert_eq!(config.transport.grpc.path, "/mirage.MirageTunnel/Stream");
         assert_eq!(config.transport.grpc.authority, None);
+        assert!(!config.transport.grpc.cdn);
     }
 
     #[test]
@@ -577,6 +579,221 @@ mod tests {
 
     fn mirage_client_with_protocol(protocol: &str, secret: Option<&str>) -> ClientConfig {
         mirage_client(protocol, "mirage", secret, &[GOOD_PIN], false)
+    }
+
+    /// Mirage client config with knobs for the explicit CDN opt-in. Empty
+    /// `cdn` sections are omitted so the TOML stays minimal.
+    fn client_with_cdn(
+        protocols: &str,
+        ws_cdn: bool,
+        ws_host: Option<&str>,
+        grpc_cdn: bool,
+        grpc_authority: Option<&str>,
+        secret: Option<&str>,
+        pins: &[&str],
+    ) -> ClientConfig {
+        let mut transport_extra = String::new();
+        if ws_cdn || ws_host.is_some() {
+            transport_extra.push_str("\n[transport.websocket]\n");
+            if let Some(host) = ws_host {
+                transport_extra.push_str(&format!("host = \"{host}\"\n"));
+            }
+            if ws_cdn {
+                transport_extra.push_str("cdn = true\n");
+            }
+        }
+        if grpc_cdn || grpc_authority.is_some() {
+            transport_extra.push_str("\n[transport.grpc]\n");
+            if let Some(authority) = grpc_authority {
+                transport_extra.push_str(&format!("authority = \"{authority}\"\n"));
+            }
+            if grpc_cdn {
+                transport_extra.push_str("cdn = true\n");
+            }
+        }
+        let secret_line = secret
+            .map(|value| format!("secret = \"{value}\""))
+            .unwrap_or_default();
+        let pins_line = if pins.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "server_pins = [{}]",
+                pins.iter()
+                    .map(|p| format!("\"{p}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let toml = format!(
+            r#"
+            [server]
+            host = "example.com"
+
+            [authentication]
+            username = "user"
+            password = "pass"
+
+            [transport]
+            protocols = {protocols}
+            {transport_extra}
+            [camouflage]
+            mode = "mirage"
+            target_sni = "www.google.com"
+            {secret_line}
+            {pins_line}
+
+            [log]
+            level = "info"
+            "#
+        );
+        Figment::new()
+            .merge(Toml::string(&toml))
+            .extract()
+            .expect("client config with CDN opt-in should parse")
+    }
+
+    #[test]
+    fn cdn_opt_in_requires_the_protocol_host() {
+        // `cdn = true` without a host is a config error, not a silent trust
+        // downgrade: WebPKI needs the CDN name for SNI + hostname checking.
+        let cfg = client_with_cdn(
+            r#"["websocket"]"#,
+            true,
+            None,
+            false,
+            None,
+            Some(GOOD),
+            &[GOOD_PIN],
+        );
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("transport.websocket.host"), "{err}");
+
+        let cfg = client_with_cdn(
+            r#"["grpc"]"#,
+            false,
+            None,
+            true,
+            None,
+            Some(GOOD),
+            &[GOOD_PIN],
+        );
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("transport.grpc.authority"), "{err}");
+
+        // With the CDN name present both are valid, and no pins/secret are
+        // needed when every stream protocol opts in (see next test).
+        assert!(client_with_cdn(
+            r#"["websocket", "grpc"]"#,
+            true,
+            Some("cdn.example.com"),
+            true,
+            Some("cdn.example.com"),
+            None,
+            &[]
+        )
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn mirage_all_cdn_protocols_require_no_pins_or_secret() {
+        // Every mirage-mode stream is explicitly CDN, so WebPKI verifies the
+        // CDN host and neither server_pins nor the secret are required.
+        let cfg = client_with_cdn(
+            r#"["websocket", "grpc"]"#,
+            true,
+            Some("cdn.example.com"),
+            true,
+            Some("cdn.example.com"),
+            None,
+            &[],
+        );
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn mirage_non_cdn_stream_protocol_still_requires_pins_and_secret() {
+        // websocket with the default `cdn = false` is pinned like TCP.
+        let cfg = client_with_cdn(
+            r#"["websocket"]"#,
+            false,
+            None,
+            false,
+            None,
+            Some(GOOD),
+            &[],
+        );
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("camouflage.server_pins"), "{err}");
+        assert!(client_with_cdn(
+            r#"["websocket"]"#,
+            false,
+            None,
+            false,
+            None,
+            Some(GOOD),
+            &[GOOD_PIN]
+        )
+        .validate()
+        .is_ok());
+
+        // One non-CDN protocol among CDN ones is enough to require pins.
+        let cfg = client_with_cdn(
+            r#"["websocket", "grpc"]"#,
+            true,
+            Some("cdn.example.com"),
+            false,
+            None,
+            Some(GOOD),
+            &[],
+        );
+        assert!(cfg.validate().is_err());
+        assert!(client_with_cdn(
+            r#"["websocket", "grpc"]"#,
+            true,
+            Some("cdn.example.com"),
+            false,
+            None,
+            Some(GOOD),
+            &[GOOD_PIN]
+        )
+        .validate()
+        .is_ok());
+
+        // Plain TCP always requires pins, independent of the CDN opt-ins.
+        let cfg = client_with_cdn(
+            r#"["tcp", "websocket", "grpc"]"#,
+            true,
+            Some("cdn.example.com"),
+            true,
+            Some("cdn.example.com"),
+            Some(GOOD),
+            &[],
+        );
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cdn_opt_in_does_not_require_pins_in_mode_none() {
+        // `mode = "none"` is WebPKI regardless of the flag; a CDN host is
+        // still required when the opt-in is set.
+        let mut cfg = client_with_cdn(
+            r#"["websocket"]"#,
+            true,
+            Some("cdn.example.com"),
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert!(cfg.transport.websocket.cdn);
+        assert_eq!(
+            cfg.transport.websocket.host.as_deref(),
+            Some("cdn.example.com")
+        );
+        cfg.camouflage.mode = "none".to_string();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

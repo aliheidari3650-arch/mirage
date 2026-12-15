@@ -5,7 +5,7 @@
 
 use crate::auth::client_auth::AuthClient;
 use crate::auth::users_file::UsersFileClientAuthenticator;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, TransportConfig, TransportProtocol};
 use crate::network::interface::{Interface, InterfaceIO};
 use crate::transport::crypto::{require_connection_keys, ConnectionNonces, KeyPair};
 use crate::transport::udp::QuicStream;
@@ -13,8 +13,10 @@ use crate::Result;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio_boring::SslStream;
 use tracing::{info, warn};
 
+use super::connection::{alpn_for_protocol, connect_tls_stream, connection_name};
 use super::relayer::ClientRelayer;
 use super::{MirageClient, TransportStream};
 
@@ -201,21 +203,42 @@ impl MirageClient {
 
                 let stream: Option<TransportStream> =
                     match tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                        if active_protocol == "udp" {
-                            Self::create_quic_rotation_stream(
-                                &config_clone,
-                                target_addr,
-                                &conn_string,
-                            )
-                            .await
-                        } else {
-                            Self::create_tcp_rotation_stream(
-                                &config_clone,
-                                &transport_config,
-                                target_addr,
-                                &conn_string,
-                            )
-                            .await
+                        match active_protocol.as_str() {
+                            "udp" => {
+                                Self::create_quic_rotation_stream(
+                                    &config_clone,
+                                    target_addr,
+                                    &conn_string,
+                                )
+                                .await
+                            }
+                            "websocket" => {
+                                Self::create_ws_rotation_stream(
+                                    &config_clone,
+                                    &transport_config,
+                                    target_addr,
+                                    &conn_string,
+                                )
+                                .await
+                            }
+                            "grpc" => {
+                                Self::create_grpc_rotation_stream(
+                                    &config_clone,
+                                    &transport_config,
+                                    target_addr,
+                                    &conn_string,
+                                )
+                                .await
+                            }
+                            _ => {
+                                Self::create_tcp_rotation_stream(
+                                    &config_clone,
+                                    &transport_config,
+                                    target_addr,
+                                    &conn_string,
+                                )
+                                .await
+                            }
                         }
                     })
                     .await
@@ -330,14 +353,16 @@ impl MirageClient {
         }
     }
 
-    /// Creates a TCP+TLS stream for connection rotation.
+    /// Establishes a plain TCP connection and wraps it in TLS using the same
+    /// setup as the primary connection path (see `connection::connect_tls_stream`).
     /// Self-contained — does not require &mut self.
-    pub(super) async fn create_tcp_rotation_stream(
+    async fn create_tls_rotation_stream(
         config: &ClientConfig,
-        transport_config: &crate::config::TransportConfig,
+        transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
-    ) -> Option<TransportStream> {
+        protocol: &TransportProtocol,
+    ) -> Option<SslStream<TcpStream>> {
         let tcp_stream = match TcpStream::connect(target_addr).await {
             Ok(s) => s,
             Err(e) => {
@@ -348,82 +373,130 @@ impl MirageClient {
 
         crate::transport::tcp::apply_all_optimizations(&tcp_stream, transport_config.tcp_nodelay);
 
-        let use_camouflage = config.camouflage.is_mirage();
+        let override_name = match protocol {
+            TransportProtocol::WebSocket => transport_config.websocket.host.as_deref(),
+            TransportProtocol::Grpc => transport_config.grpc.authority.as_deref(),
+            _ => None,
+        };
 
-        if use_camouflage {
-            let mut builder = match crate::protocol::tcp::build_connector(config) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("Rotation connector build failed: {}", e);
-                    return None;
-                }
-            };
-            let sni = match crate::protocol::camouflage::configure(&mut builder, config) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("Rotation camouflage configure failed: {}", e);
-                    return None;
-                }
-            };
-            let connector = builder.build();
-            let ssl_config = match connector.configure() {
-                Ok(mut cfg) => {
-                    cfg.set_verify_hostname(false);
+        // CDN/WebPKI is an explicit per-protocol opt-in: only the `cdn` flag
+        // together with its required host selects it. A derived server host or
+        // `transport.sni` never changes trust. Plain TCP always passes `None`.
+        let cdn_host = match protocol {
+            TransportProtocol::WebSocket if transport_config.websocket.cdn => override_name,
+            TransportProtocol::Grpc if transport_config.grpc.cdn => override_name,
+            _ => None,
+        };
 
-                    // Camouflage: load the HMAC authentication token into the
-                    // ClientHello legacy_session_id (after configure(), before
-                    // connect()). Mirage mode without a configured secret is a
-                    // hard error for rotation streams.
-                    if let Err(e) =
-                        crate::protocol::camouflage::apply_session_auth(&mut cfg, config, &sni)
-                    {
-                        warn!("Rotation camouflage session auth failed: {}", e);
-                        return None;
-                    }
-
-                    cfg
-                }
-                Err(e) => {
-                    warn!("Rotation SSL configure failed: {}", e);
-                    return None;
-                }
-            };
-            match tokio_boring::connect(ssl_config, &sni, tcp_stream).await {
-                Ok(tls) => Some(Box::new(tls) as TransportStream),
-                Err(e) => {
-                    warn!("Rotation TLS handshake failed: {}", e);
-                    None
-                }
+        match connect_tls_stream(
+            config,
+            tcp_stream,
+            conn_string,
+            alpn_for_protocol(protocol),
+            cdn_host,
+            Duration::from_secs(config.connection.timeout_s),
+        )
+        .await
+        {
+            Ok(tls) => Some(tls),
+            Err(e) => {
+                warn!("Rotation TLS handshake failed: {}", e);
+                None
             }
-        } else {
-            let host = crate::protocol::tcp::resolve_sni(config, conn_string);
-            let mut builder = match crate::protocol::tcp::build_connector(config) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("Rotation connector build failed: {}", e);
-                    return None;
-                }
-            };
-            let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-            let connector = builder.build();
-            let ssl_config = match connector.configure() {
-                Ok(mut cfg) => {
-                    if config.transport.insecure {
-                        cfg.set_verify_hostname(false);
-                    }
-                    cfg
-                }
-                Err(e) => {
-                    warn!("Rotation SSL configure failed: {}", e);
-                    return None;
-                }
-            };
-            match tokio_boring::connect(ssl_config, host, tcp_stream).await {
-                Ok(tls) => Some(Box::new(tls) as TransportStream),
-                Err(e) => {
-                    warn!("Rotation TLS handshake failed: {}", e);
-                    None
-                }
+        }
+    }
+
+    /// Creates a TCP+TLS stream for connection rotation.
+    /// Self-contained — does not require &mut self.
+    pub(super) async fn create_tcp_rotation_stream(
+        config: &ClientConfig,
+        transport_config: &TransportConfig,
+        target_addr: SocketAddr,
+        conn_string: &str,
+    ) -> Option<TransportStream> {
+        Self::create_tls_rotation_stream(
+            config,
+            transport_config,
+            target_addr,
+            conn_string,
+            &TransportProtocol::Tcp,
+        )
+        .await
+        .map(|tls| Box::new(tls) as TransportStream)
+    }
+
+    /// Creates a WebSocket stream for connection rotation: TCP+TLS with the
+    /// single `http/1.1` ALPN, then the WebSocket opening handshake.
+    pub(super) async fn create_ws_rotation_stream(
+        config: &ClientConfig,
+        transport_config: &TransportConfig,
+        target_addr: SocketAddr,
+        conn_string: &str,
+    ) -> Option<TransportStream> {
+        let tls = Self::create_tls_rotation_stream(
+            config,
+            transport_config,
+            target_addr,
+            conn_string,
+            &TransportProtocol::WebSocket,
+        )
+        .await?;
+        let name = connection_name(
+            config,
+            conn_string,
+            transport_config.websocket.host.as_deref(),
+        );
+        let timeout = Duration::from_secs(config.connection.timeout_s);
+        match crate::transport::ws::client_handshake_with_timeout(
+            tls,
+            &name,
+            &transport_config.websocket.path,
+            timeout,
+        )
+        .await
+        {
+            Ok(ws) => Some(Box::new(ws) as TransportStream),
+            Err(e) => {
+                warn!("Rotation WebSocket handshake failed: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Creates a gRPC stream for connection rotation: TCP+TLS with the single
+    /// `h2` ALPN, then the HTTP/2/gRPC handshake.
+    pub(super) async fn create_grpc_rotation_stream(
+        config: &ClientConfig,
+        transport_config: &TransportConfig,
+        target_addr: SocketAddr,
+        conn_string: &str,
+    ) -> Option<TransportStream> {
+        let tls = Self::create_tls_rotation_stream(
+            config,
+            transport_config,
+            target_addr,
+            conn_string,
+            &TransportProtocol::Grpc,
+        )
+        .await?;
+        let name = connection_name(
+            config,
+            conn_string,
+            transport_config.grpc.authority.as_deref(),
+        );
+        let timeout = Duration::from_secs(config.connection.timeout_s);
+        match crate::transport::grpc::client_handshake_with_timeout(
+            tls,
+            &name,
+            &transport_config.grpc.path,
+            timeout,
+        )
+        .await
+        {
+            Ok(grpc) => Some(Box::new(grpc) as TransportStream),
+            Err(e) => {
+                warn!("Rotation gRPC handshake failed: {}", e);
+                None
             }
         }
     }

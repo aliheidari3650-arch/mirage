@@ -42,6 +42,12 @@ pub struct WebSocketConfig {
     /// Optional Host override; defaults to the SNI / server host
     #[serde(default)]
     pub host: Option<String>,
+    /// Explicit opt-in for CDN termination: when true, TLS is verified with
+    /// WebPKI against `host` (no server pin, no camouflage session id).
+    /// Requires `host` to be set. Default false, where trust follows
+    /// `camouflage.mode` exactly like plain TCP.
+    #[serde(default)]
+    pub cdn: bool,
 }
 
 impl Default for WebSocketConfig {
@@ -50,6 +56,7 @@ impl Default for WebSocketConfig {
             enabled: default_false_fn(),
             path: default_websocket_path(),
             host: None,
+            cdn: false,
         }
     }
 }
@@ -66,6 +73,12 @@ pub struct GrpcConfig {
     /// Optional authority override; defaults to the SNI / server host
     #[serde(default)]
     pub authority: Option<String>,
+    /// Explicit opt-in for CDN termination: when true, TLS is verified with
+    /// WebPKI against `authority` (no server pin, no camouflage session id).
+    /// Requires `authority` to be set. Default false, where trust follows
+    /// `camouflage.mode` exactly like plain TCP.
+    #[serde(default)]
+    pub cdn: bool,
 }
 
 impl Default for GrpcConfig {
@@ -74,6 +87,7 @@ impl Default for GrpcConfig {
             enabled: default_false_fn(),
             path: default_grpc_path(),
             authority: None,
+            cdn: false,
         }
     }
 }
