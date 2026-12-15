@@ -188,7 +188,7 @@ impl TurboClient {
         let static_ip_v6 = self.config.static_client_ip_v6;
         let conn_string = self.config.server.to_connection_string();
         let config_clone = self.config.clone();
-        let physical_interface = self.physical_interface.clone();
+        let binding = self.socket_binding.clone();
         let active_protocol = protocol.to_string();
         let factory_inner_encryption = inner_encryption;
         let factory_inner_key = inner_key;
@@ -210,7 +210,7 @@ impl TurboClient {
                                     &config_clone,
                                     target_addr,
                                     &conn_string,
-                                    physical_interface.as_deref(),
+                                    &binding,
                                 )
                                 .await
                             }
@@ -220,7 +220,7 @@ impl TurboClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
-                                    physical_interface.as_deref(),
+                                    &binding,
                                 )
                                 .await
                             }
@@ -230,7 +230,7 @@ impl TurboClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
-                                    physical_interface.as_deref(),
+                                    &binding,
                                 )
                                 .await
                             }
@@ -240,7 +240,7 @@ impl TurboClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
-                                    physical_interface.as_deref(),
+                                    &binding,
                                 )
                                 .await
                             }
@@ -362,9 +362,9 @@ impl TurboClient {
     /// protection path as the primary connection.
     async fn create_rotation_tcp_stream(
         target_addr: SocketAddr,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<TcpStream> {
-        match tcp_connect_raw(target_addr, physical_interface).await {
+        match tcp_connect_raw(target_addr, binding).await {
             Ok(stream) => Some(stream),
             Err(e) => {
                 warn!("Rotation TCP connect failed: {}", e);
@@ -382,9 +382,9 @@ impl TurboClient {
         target_addr: SocketAddr,
         conn_string: &str,
         protocol: &TransportProtocol,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<SslStream<TcpStream>> {
-        let tcp_stream = Self::create_rotation_tcp_stream(target_addr, physical_interface).await?;
+        let tcp_stream = Self::create_rotation_tcp_stream(target_addr, binding).await?;
 
         crate::transport::tcp::apply_all_optimizations(&tcp_stream, transport_config.tcp_nodelay);
 
@@ -428,7 +428,7 @@ impl TurboClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<TransportStream> {
         Self::create_tls_rotation_stream(
             config,
@@ -436,7 +436,7 @@ impl TurboClient {
             target_addr,
             conn_string,
             &TransportProtocol::Tcp,
-            physical_interface,
+            binding,
         )
         .await
         .map(|tls| Box::new(tls) as TransportStream)
@@ -449,7 +449,7 @@ impl TurboClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<TransportStream> {
         let tls = Self::create_tls_rotation_stream(
             config,
@@ -457,7 +457,7 @@ impl TurboClient {
             target_addr,
             conn_string,
             &TransportProtocol::WebSocket,
-            physical_interface,
+            binding,
         )
         .await?;
         let name = connection_name(
@@ -489,7 +489,7 @@ impl TurboClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<TransportStream> {
         let tls = Self::create_tls_rotation_stream(
             config,
@@ -497,7 +497,7 @@ impl TurboClient {
             target_addr,
             conn_string,
             &TransportProtocol::Grpc,
-            physical_interface,
+            binding,
         )
         .await?;
         let name = connection_name(
@@ -529,13 +529,13 @@ impl TurboClient {
         config: &ClientConfig,
         target_addr: SocketAddr,
         conn_string: &str,
-        physical_interface: Option<&str>,
+        binding: &crate::network::socket_protect::SocketBinding,
     ) -> Option<TransportStream> {
         // Create a fresh endpoint (new source port each time = implicit port hop)
         let endpoint = match crate::protocol::udp::create_endpoint_with_protect(
             config,
             target_addr,
-            physical_interface,
+            binding,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -735,9 +735,12 @@ mod tests {
         let target_addr = listener.local_addr().expect("listener address");
         let accept_task = tokio::spawn(async move { listener.accept().await });
 
-        let stream = TurboClient::create_rotation_tcp_stream(target_addr, Some("lo"))
-            .await
-            .expect("rotation TCP stream through bound path");
+        let stream = TurboClient::create_rotation_tcp_stream(
+            target_addr,
+            &crate::network::socket_protect::SocketBinding::new(Some("lo".into()), true, true),
+        )
+        .await
+        .expect("rotation TCP stream through bound path");
         let mut interface = [0u8; libc::IFNAMSIZ];
         let mut interface_len = interface.len() as libc::socklen_t;
         let result = unsafe {

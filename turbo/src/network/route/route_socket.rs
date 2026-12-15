@@ -7,19 +7,30 @@ use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
 use tracing::debug;
 
-use super::RouteTarget;
+use super::{AddOutcome, ExistingRoute, RouteTarget};
 use crate::error::RouteError;
 use crate::Result;
 
+/// Overall deadline for a routing-socket reply; each read's `SO_RCVTIMEO` is
+/// set to the time remaining, so the deadline is not overrun.
+const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Messages read while waiting for our reply before giving up.
+const MAX_REPLY_READS: usize = 64;
+
 static SEQ: AtomicI32 = AtomicI32::new(1);
 
-/// Alignment for sockaddr in routing messages (sizeof(long) = 8 on 64-bit macOS).
-const SA_ALIGN: usize = mem::size_of::<libc::c_long>();
+/// Alignment for sockaddr in routing messages. XNU uses `ROUNDUP32`
+/// (sizeof(uint32_t) = 4), unlike FreeBSD's sizeof(long); a zero `sa_len`
+/// still occupies one 4-byte unit.
+const SA_ALIGN: usize = mem::size_of::<u32>();
 
 fn sa_roundup(len: usize) -> usize {
     if len == 0 {
@@ -39,7 +50,33 @@ impl RouteSocket {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        let sock = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        // A reply that never arrives must not block the caller forever.
+        sock.set_recv_timeout(RECV_TIMEOUT)?;
+        Ok(sock)
+    }
+
+    /// Sets `SO_RCVTIMEO` (a zero timeout would mean "block forever", so it is
+    /// raised to 1 ms).
+    fn set_recv_timeout(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = timeout.max(Duration::from_millis(1));
+        let tv = libc::timeval {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_usec: timeout.subsec_micros() as _,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                self.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn send(&self, buf: &[u8]) -> io::Result<()> {
@@ -63,19 +100,34 @@ impl RouteSocket {
 
 // ─── Message Builder ──────────────────────────────────────────────────
 
+/// Copies the rt_msghdr out of the start of `buf`. Byte buffers carry no
+/// alignment guarantee, so this reads unaligned. The caller has checked
+/// `buf.len() >= size_of::<rt_msghdr>()`.
+fn read_hdr(buf: &[u8]) -> libc::rt_msghdr {
+    debug_assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
+    unsafe { ptr::read_unaligned(buf.as_ptr() as *const libc::rt_msghdr) }
+}
+
+/// Writes `hdr` over the start of `buf` (unaligned); see `read_hdr`.
+fn write_hdr(buf: &mut [u8], hdr: libc::rt_msghdr) {
+    debug_assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
+    unsafe { ptr::write_unaligned(buf.as_mut_ptr() as *mut libc::rt_msghdr, hdr) }
+}
+
 /// Build the rt_msghdr header, returning the sequence number used.
 fn build_header(buf: &mut Vec<u8>, msg_type: u8, flags: i32, addrs: i32) -> i32 {
     let hdr_size = mem::size_of::<libc::rt_msghdr>();
     buf.resize(hdr_size, 0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
 
-    let hdr = unsafe { &mut *(buf.as_mut_ptr() as *mut libc::rt_msghdr) };
+    let mut hdr = read_hdr(buf);
     hdr.rtm_version = libc::RTM_VERSION as u8;
     hdr.rtm_type = msg_type;
     hdr.rtm_flags = flags;
     hdr.rtm_addrs = addrs;
     hdr.rtm_seq = seq;
     hdr.rtm_pid = unsafe { libc::getpid() };
+    write_hdr(buf, hdr);
     seq
 }
 
@@ -121,109 +173,140 @@ fn push_netmask(buf: &mut Vec<u8>, net: &IpNet) {
     }
 }
 
-fn push_sockaddr_dl(buf: &mut Vec<u8>, iface_name: &str) {
+fn push_sockaddr_dl(
+    buf: &mut Vec<u8>,
+    iface_name: &str,
+    index: u16,
+) -> std::result::Result<(), String> {
     let name = iface_name.as_bytes();
     let nlen = name.len();
     let sa_len = 8 + nlen; // fixed sdl header (8) + name
+    if sa_len > u8::MAX as usize {
+        return Err(format!("interface name '{iface_name}' is too long"));
+    }
     let padded = sa_roundup(sa_len);
     let start = buf.len();
     buf.resize(start + padded, 0);
-    let index = std::ffi::CString::new(iface_name)
-        .ok()
-        .map(|name| unsafe { libc::if_nametoindex(name.as_ptr()) })
-        .unwrap_or(0);
     buf[start] = sa_len as u8;
     buf[start + 1] = libc::AF_LINK as u8;
-    buf[start + 2..start + 4].copy_from_slice(&(index as u16).to_ne_bytes());
+    buf[start + 2..start + 4].copy_from_slice(&index.to_ne_bytes());
     buf[start + 5] = nlen as u8; // sdl_nlen
     buf[start + 8..start + 8 + nlen].copy_from_slice(name);
+    Ok(())
+}
+
+/// Empty `sockaddr_dl` placeholder. A request must carry one for `RTA_IFP`
+/// so the kernel fills in the output interface of an `RTM_GET` reply.
+fn push_sockaddr_dl_placeholder(buf: &mut Vec<u8>) {
+    let sa_len = mem::size_of::<libc::sockaddr_dl>();
+    let start = buf.len();
+    buf.resize(start + sa_roundup(sa_len), 0);
+    buf[start] = sa_len as u8;
+    buf[start + 1] = libc::AF_LINK as u8;
 }
 
 // ─── Response Parsing ─────────────────────────────────────────────────
 
-fn parse_sockaddr_ip(data: &[u8]) -> Option<(IpAddr, usize)> {
-    if data.is_empty() {
+fn interface_name_for_index(index: u16) -> Option<String> {
+    let mut name = [0; libc::IF_NAMESIZE];
+    let p = unsafe { libc::if_indextoname(u32::from(index), name.as_mut_ptr()) };
+    if p.is_null() {
         return None;
     }
-    let sa_len = data[0] as usize;
-    if sa_len == 0 || sa_len > data.len() {
-        return Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), sa_roundup(sa_len.max(1))));
-    }
-    let family = data[1] as i32;
-    let consumed = sa_roundup(sa_len);
-    match family {
-        libc::AF_INET if sa_len >= 8 => {
-            let oct: [u8; 4] = data[4..8].try_into().ok()?;
-            Some((IpAddr::V4(Ipv4Addr::from(oct)), consumed))
-        }
-        libc::AF_INET6 if sa_len >= 24 => {
-            let oct: [u8; 16] = data[8..24].try_into().ok()?;
-            Some((IpAddr::V6(Ipv6Addr::from(oct)), consumed))
-        }
-        _ => Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), consumed)),
-    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
-fn parse_sockaddr_dl_name(data: &[u8]) -> Option<(String, usize)> {
-    if data.is_empty() {
-        return None;
-    }
-    let sa_len = data[0] as usize;
-    if sa_len == 0 || sa_len > data.len() {
-        return Some((String::new(), sa_roundup(sa_len.max(1))));
-    }
-    let consumed = sa_roundup(sa_len);
-    if data[1] as i32 == libc::AF_LINK && sa_len >= 8 {
-        let nlen = data[5] as usize;
-        if sa_len >= 8 + nlen && nlen > 0 {
-            let name = String::from_utf8_lossy(&data[8..8 + nlen]).to_string();
-            return Some((name, consumed));
+/// A validated, parsed `RTM_GET` reply.
+struct Reply {
+    target: RouteTarget,
+    addrs: super::BsdRouteAddrs,
+    host: bool,
+}
+
+fn parse_reply(data: &[u8]) -> Result<Reply> {
+    let hdr_size = mem::size_of::<libc::rt_msghdr>();
+    if data.len() < hdr_size {
+        return Err(RouteError::PlatformError {
+            message: "response too short".into(),
         }
+        .into());
     }
-    Some((String::new(), consumed))
+    let hdr = read_hdr(data);
+    if hdr.rtm_errno != 0 {
+        return Err(RouteError::PlatformError {
+            message: format!("route get errno {}", hdr.rtm_errno),
+        }
+        .into());
+    }
+    let addrs = super::parse_bsd_route_addrs(
+        &data[hdr_size..],
+        hdr.rtm_addrs,
+        SA_ALIGN,
+        libc::AF_INET as u8,
+        libc::AF_INET6 as u8,
+        libc::AF_LINK as u8,
+    )
+    .ok_or_else(|| RouteError::PlatformError {
+        message: "route get: malformed reply addresses".into(),
+    })?;
+    let target = addrs
+        .target(hdr.rtm_index, &interface_name_for_index)
+        .ok_or_else(|| RouteError::PlatformError {
+            message: "route get: no gateway or interface found".into(),
+        })?;
+    Ok(Reply {
+        target,
+        addrs,
+        host: hdr.rtm_flags & libc::RTF_HOST != 0,
+    })
 }
 
-fn skip_sa(data: &[u8]) -> usize {
-    if data.is_empty() {
-        return 0;
-    }
-    let sa_len = data[0] as usize;
-    sa_roundup(if sa_len == 0 { SA_ALIGN } else { sa_len })
-}
-
-// ─── Public API ───────────────────────────────────────────────────────
-
-/// Query the routing table for the gateway/interface to reach `target`.
-pub fn route_get(target: IpAddr) -> Result<RouteTarget> {
+/// Sends an RTM_GET request and returns the raw reply message for `seq`,
+/// cut to its `rtm_msglen`. Unrelated messages are skipped within a bounded
+/// number of reads and an overall deadline.
+fn exchange_raw(request: &[u8], seq: i32) -> Result<Vec<u8>> {
     let sock = RouteSocket::open().map_err(|e| RouteError::PlatformError {
         message: format!("open route socket: {e}"),
     })?;
 
-    let mut buf = Vec::with_capacity(256);
-    let flags = libc::RTF_UP | libc::RTF_GATEWAY;
-    let addrs = libc::RTA_DST;
-    let seq = build_header(&mut buf, libc::RTM_GET as u8, flags, addrs);
-    push_addr(&mut buf, target);
-    finalize(&mut buf);
-
-    sock.send(&buf).map_err(|e| RouteError::PlatformError {
+    sock.send(request).map_err(|e| RouteError::PlatformError {
         message: format!("route get send: {e}"),
     })?;
 
     let pid = unsafe { libc::getpid() };
-    let mut resp = vec![0u8; 2048];
-    for _ in 0..20 {
+    let hdr_size = mem::size_of::<libc::rt_msghdr>();
+    let deadline = Instant::now() + RECV_TIMEOUT;
+    let mut resp = vec![0u8; 4096];
+    for _ in 0..MAX_REPLY_READS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        sock.set_recv_timeout(remaining)
+            .map_err(|e| RouteError::PlatformError {
+                message: format!("route get: set receive timeout: {e}"),
+            })?;
         let n = sock
             .recv(&mut resp)
             .map_err(|e| RouteError::PlatformError {
                 message: format!("route get recv: {e}"),
             })?;
-        if n < mem::size_of::<libc::rt_msghdr>() {
+        if n == 0 {
+            return Err(RouteError::PlatformError {
+                message: "route get: routing socket closed".into(),
+            }
+            .into());
+        }
+        if n < hdr_size {
             continue;
         }
-        let hdr = unsafe { &*(resp.as_ptr() as *const libc::rt_msghdr) };
-        if hdr.rtm_seq == seq && hdr.rtm_pid == pid {
-            return parse_get_response(&resp[..n]);
+        let hdr = read_hdr(&resp[..n]);
+        let Some(len) = super::bsd_reply_len(usize::from(hdr.rtm_msglen), n, hdr_size) else {
+            continue;
+        };
+        if hdr.rtm_seq == seq && hdr.rtm_pid == pid && i32::from(hdr.rtm_type) == libc::RTM_GET {
+            return Ok(resp[..len].to_vec());
         }
     }
 
@@ -233,169 +316,208 @@ pub fn route_get(target: IpAddr) -> Result<RouteTarget> {
     .into())
 }
 
-fn parse_get_response(data: &[u8]) -> Result<RouteTarget> {
-    let hdr_size = mem::size_of::<libc::rt_msghdr>();
-    if data.len() < hdr_size {
-        return Err(RouteError::PlatformError {
-            message: "response too short".into(),
+// ─── Public API ───────────────────────────────────────────────────────
+
+/// Query the routing table for the gateway/interface to reach `target`.
+/// Requests `RTA_IFP` so on-link routes and gateway routes report their
+/// output interface.
+pub fn route_get(target: IpAddr) -> Result<RouteTarget> {
+    let mut buf = Vec::with_capacity(256);
+    let flags = libc::RTF_UP | libc::RTF_GATEWAY;
+    let addrs = libc::RTA_DST | libc::RTA_IFP;
+    let seq = build_header(&mut buf, libc::RTM_GET as u8, flags, addrs);
+    push_addr(&mut buf, target);
+    push_sockaddr_dl_placeholder(&mut buf);
+    finalize(&mut buf);
+    Ok(parse_reply(&exchange_raw(&buf, seq)?)?.target)
+}
+
+/// Looks up the route for exactly `network`. RTM_GET answers with the
+/// longest-prefix match, so the reply's destination and prefix are compared
+/// against `network` and anything else (e.g. a covering default route) is an
+/// error. Host routes are looked up without `RTA_NETMASK` (they are stored
+/// without a mask). When the kernel has no such route the reply carries an
+/// errno and this returns an error as well; callers treat every error as
+/// unverified.
+pub fn existing_routes(network: &IpNet, _target: &RouteTarget) -> Result<Vec<ExistingRoute>> {
+    let host = is_host_route(network);
+    let mut flags = libc::RTF_UP;
+    let mut addrs = libc::RTA_DST | libc::RTA_IFP;
+    if host {
+        flags |= libc::RTF_HOST;
+    } else {
+        addrs |= libc::RTA_NETMASK;
+    }
+
+    let mut buf = Vec::with_capacity(256);
+    let seq = build_header(&mut buf, libc::RTM_GET as u8, flags, addrs);
+    push_addr(&mut buf, network.network());
+    if !host {
+        push_netmask(&mut buf, network);
+    }
+    push_sockaddr_dl_placeholder(&mut buf);
+    finalize(&mut buf);
+
+    let reply = parse_reply(&exchange_raw(&buf, seq)?)?;
+    let dst = reply.addrs.destination(reply.host);
+    if dst != Some((network.network(), network.prefix_len())) {
+        return Err(RouteError::AddFailed {
+            destination: network.to_string(),
+            message: format!(
+                "route lookup returned a different prefix ({dst:?}), not the exact route"
+            ),
         }
         .into());
     }
-    let hdr = unsafe { &*(data.as_ptr() as *const libc::rt_msghdr) };
-    if hdr.rtm_errno != 0 {
-        return Err(RouteError::PlatformError {
-            message: format!("route get errno {}", hdr.rtm_errno),
-        }
-        .into());
-    }
+    let (gateway, interface) = match reply.target {
+        RouteTarget::Gateway(gw) => (Some(gw), None),
+        RouteTarget::GatewayOnInterface(gw, iface) => (Some(gw), Some(iface)),
+        RouteTarget::Interface(iface) => (None, Some(iface)),
+    };
+    Ok(vec![ExistingRoute {
+        gateway,
+        interface,
+        priority: 0,
+    }])
+}
 
-    let rta = hdr.rtm_addrs;
-    let mut pos = hdr_size;
-    let mut gateway: Option<IpAddr> = None;
-    let mut interface: Option<String> = None;
-
-    // Walk sockaddrs in RTA_ bit order
-    const RTA_GENMASK: i32 = 0x8;
-    for bit in [
-        libc::RTA_DST,
-        libc::RTA_GATEWAY,
-        libc::RTA_NETMASK,
-        RTA_GENMASK,
-        libc::RTA_IFP,
-        libc::RTA_IFA,
-    ] {
-        if (rta & bit) == 0 || pos >= data.len() {
-            continue;
-        }
-        match bit {
-            libc::RTA_GATEWAY => {
-                if let Some((ip, consumed)) = parse_sockaddr_ip(&data[pos..]) {
-                    if !ip.is_unspecified() {
-                        gateway = Some(ip);
-                    }
-                    pos += consumed;
-                } else {
-                    pos += skip_sa(&data[pos..]);
-                }
-            }
-            libc::RTA_IFP => {
-                if let Some((name, consumed)) = parse_sockaddr_dl_name(&data[pos..]) {
-                    if !name.is_empty() {
-                        interface = Some(name);
-                    }
-                    pos += consumed;
-                } else {
-                    pos += skip_sa(&data[pos..]);
-                }
-            }
-            _ => {
-                pos += skip_sa(&data[pos..]);
-            }
-        }
-    }
-
-    match (gateway, interface) {
-        (Some(gw), Some(iface)) => Ok(RouteTarget::GatewayOnInterface(gw, iface)),
-        (Some(gw), None) => Ok(RouteTarget::Gateway(gw)),
-        (None, Some(iface)) => Ok(RouteTarget::Interface(iface)),
-        (None, None) => Err(RouteError::PlatformError {
-            message: "route get: no gateway or interface found".into(),
-        }
-        .into()),
+fn is_host_route(network: &IpNet) -> bool {
+    match network {
+        IpNet::V4(v4) => v4.prefix_len() == 32,
+        IpNet::V6(v6) => v6.prefix_len() == 128,
     }
 }
 
-/// Add a route via the routing socket.
-pub fn route_add(network: &IpNet, target: &RouteTarget, interface_name: &str) -> Result<()> {
-    // 先删后加 (same strategy as original posix.rs)
-    let _ = route_delete(network);
-
-    let mut flags = libc::RTF_UP | libc::RTF_STATIC;
-    let is_host = match network {
-        IpNet::V4(v4) => v4.prefix_len() == 32,
-        IpNet::V6(v6) => v6.prefix_len() == 128,
+/// Name and index of the interface a `GatewayOnInterface` target names, if
+/// any. The interface is passed as `RTA_IFP` only: `RTF_IFSCOPE` is never set,
+/// because scoped routes are ignored by unbound sockets. Fails closed (`Err`)
+/// if an explicit interface name cannot be resolved so callers never fall back
+/// to a route on some other interface.
+fn resolve_ifp(target: &RouteTarget) -> std::result::Result<Option<(&str, u16)>, String> {
+    let RouteTarget::GatewayOnInterface(_, iface) = target else {
+        return Ok(None);
     };
-    if is_host {
+    if iface.is_empty() || iface == "auto" {
+        return Ok(None);
+    }
+    let c_name = std::ffi::CString::new(iface.as_str())
+        .map_err(|_| format!("invalid interface name '{iface}'"))?;
+    let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if idx == 0 {
+        return Err(format!("interface '{iface}' not found"));
+    }
+    let idx =
+        u16::try_from(idx).map_err(|_| format!("interface '{iface}' index {idx} out of range"))?;
+    Ok(Some((iface.as_str(), idx)))
+}
+
+/// Appends the gateway sockaddr `route_add` writes for `target`.
+fn push_gateway(
+    buf: &mut Vec<u8>,
+    target: &RouteTarget,
+    interface_name: &str,
+) -> std::result::Result<(), String> {
+    match target {
+        RouteTarget::Gateway(gw) | RouteTarget::GatewayOnInterface(gw, _) => {
+            push_addr(buf, *gw);
+            Ok(())
+        }
+        RouteTarget::Interface(_) => {
+            let Some(dl_name) = super::wanted_interface(target, interface_name) else {
+                return Err("no output interface specified".to_string());
+            };
+            let c_name = std::ffi::CString::new(dl_name)
+                .map_err(|_| format!("invalid interface name '{dl_name}'"))?;
+            let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+            if index == 0 {
+                return Err(format!("interface '{dl_name}' not found"));
+            }
+            let index = u16::try_from(index)
+                .map_err(|_| format!("interface '{dl_name}' index {index} out of range"))?;
+            push_sockaddr_dl(buf, dl_name, index)
+        }
+    }
+}
+
+/// Builds the RTM_ADD / RTM_DELETE message for one route. Add and delete use
+/// this same builder so they address exactly the same route: host routes
+/// carry `RTF_HOST` and no netmask, network routes carry a netmask, and an
+/// interface named by the target travels as `RTA_IFP` (never `RTF_IFSCOPE`).
+fn build_route_message(
+    msg_type: u8,
+    network: &IpNet,
+    target: &RouteTarget,
+    interface_name: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let host = is_host_route(network);
+    let mut flags = libc::RTF_UP | libc::RTF_STATIC;
+    if host {
         flags |= libc::RTF_HOST;
     }
-
-    let has_gateway = matches!(
+    if matches!(
         target,
         RouteTarget::Gateway(_) | RouteTarget::GatewayOnInterface(_, _)
-    );
-    if has_gateway {
+    ) {
         flags |= libc::RTF_GATEWAY;
     }
+    let ifp = resolve_ifp(target)?;
 
-    // Determine interface index for ifscope (GatewayOnInterface)
-    let ifscope_index: u16 = if let RouteTarget::GatewayOnInterface(_, iface) = target {
-        // RTF_IFSCOPE scopes the route to a specific interface (like `route add -ifscope en0`)
-        flags |= libc::RTF_IFSCOPE;
-        let c_name = std::ffi::CString::new(iface.as_str()).unwrap_or_default();
-        let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-        if idx == 0 {
-            debug!(
-                "route_socket: interface '{}' not found, adding without ifscope",
-                iface
-            );
-            0
-        } else {
-            idx as u16
-        }
-    } else {
-        0
-    };
+    // Every RouteTarget arm writes a gateway sockaddr. For an Interface
+    // target that sockaddr is a sockaddr_dl naming the TUN, so RTA_GATEWAY
+    // must be present even though RTF_GATEWAY is not set.
+    let mut addrs = libc::RTA_DST | libc::RTA_GATEWAY;
+    if !host {
+        addrs |= libc::RTA_NETMASK;
+    }
+    if ifp.is_some() {
+        addrs |= libc::RTA_IFP;
+    }
 
-    // Every RouteTarget arm below writes a gateway sockaddr. For an
-    // Interface target that sockaddr is a sockaddr_dl naming the TUN, so
-    // RTA_GATEWAY must be present even though RTF_GATEWAY is not set.
-    let addrs = libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK;
+    let mut buf = Vec::with_capacity(256);
+    build_header(&mut buf, msg_type, flags, addrs);
+    push_addr(&mut buf, network.network());
+    push_gateway(&mut buf, target, interface_name)?;
+    if !host {
+        push_netmask(&mut buf, network);
+    }
+    if let Some((name, index)) = ifp {
+        push_sockaddr_dl(&mut buf, name, index)?;
+    }
+    finalize(&mut buf);
+    Ok(buf)
+}
+
+/// Add a route via the routing socket.
+///
+/// Never deletes first: an existing route for the prefix is not ours.
+/// EEXIST from RTM_ADD is reported as `AlreadyPresent` (not owned).
+pub fn route_add(
+    network: &IpNet,
+    target: &RouteTarget,
+    interface_name: &str,
+) -> Result<AddOutcome> {
+    let buf = build_route_message(libc::RTM_ADD as u8, network, target, interface_name).map_err(
+        |message| RouteError::AddFailed {
+            destination: network.to_string(),
+            message,
+        },
+    )?;
 
     let sock = RouteSocket::open().map_err(|e| RouteError::PlatformError {
         message: format!("open route socket: {e}"),
     })?;
 
-    let mut buf = Vec::with_capacity(256);
-    build_header(&mut buf, libc::RTM_ADD as u8, flags, addrs);
-
-    // Set rtm_index for ifscope
-    if ifscope_index > 0 {
-        let hdr = unsafe { &mut *(buf.as_mut_ptr() as *mut libc::rt_msghdr) };
-        hdr.rtm_index = ifscope_index;
-    }
-
-    // DST
-    push_addr(&mut buf, network.addr());
-    // GATEWAY
-    match target {
-        RouteTarget::Gateway(gw) | RouteTarget::GatewayOnInterface(gw, _) => {
-            push_addr(&mut buf, *gw);
-        }
-        RouteTarget::Interface(iface) => {
-            let dl_name = if !iface.is_empty() && iface != "auto" {
-                iface.as_str()
-            } else {
-                interface_name
-            };
-            push_sockaddr_dl(&mut buf, dl_name);
-        }
-    }
-    // NETMASK
-    push_netmask(&mut buf, network);
-
-    finalize(&mut buf);
-
     match sock.send(&buf) {
         Ok(()) => {
-            debug!(
-                "route_socket: added {} via {:?} (ifscope_idx={})",
-                network, target, ifscope_index
-            );
-            Ok(())
+            debug!("route_socket: added {} via {:?}", network, target);
+            Ok(AddOutcome::Created)
         }
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            debug!("route_socket: {} already exists, ignoring", network);
-            Ok(())
+            tracing::info!(
+                "route_socket: {} already exists; leaving it in place and not taking ownership",
+                network
+            );
+            Ok(AddOutcome::AlreadyPresent)
         }
         Err(e) => Err(RouteError::AddFailed {
             destination: network.to_string(),
@@ -406,30 +528,51 @@ pub fn route_add(network: &IpNet, target: &RouteTarget, interface_name: &str) ->
 }
 
 /// Delete a route via the routing socket.
-pub fn route_delete(network: &IpNet) -> Result<()> {
-    let is_host = match network {
-        IpNet::V4(v4) => v4.prefix_len() == 32,
-        IpNet::V6(v6) => v6.prefix_len() == 128,
+///
+/// Uses the same message layout as `route_add`. RTM_DELETE matches on
+/// destination and mask only, so the installed route is read back first and
+/// only deleted when it still goes where we installed it; a user's route for
+/// the same prefix with another gateway or interface is left alone. If the
+/// read-back fails the route is not deleted. The check narrows but cannot
+/// close a race: the route could be replaced between the read-back and the
+/// delete (TOCTOU), which the routing socket offers no way to prevent.
+pub fn route_delete(network: &IpNet, target: &RouteTarget, interface_name: &str) -> Result<()> {
+    let buf = match build_route_message(libc::RTM_DELETE as u8, network, target, interface_name) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            debug!(
+                "route_socket: not deleting {} ({}); avoiding unowned delete",
+                network, reason
+            );
+            return Ok(());
+        }
     };
-    let mut flags = libc::RTF_UP;
-    if is_host {
-        flags |= libc::RTF_HOST;
+
+    match existing_routes(network, target) {
+        Ok(found) => {
+            if let Err(detail) = super::existing_routes_verdict(target, interface_name, &found) {
+                tracing::warn!(
+                    "route_socket: not deleting {}: not the route we installed ({})",
+                    network,
+                    detail
+                );
+                return Ok(());
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "route_socket: not deleting {}: could not read it back ({}); \
+                 it is gone or not verifiably ours",
+                network,
+                e
+            );
+            return Ok(());
+        }
     }
 
     let sock = RouteSocket::open().map_err(|e| RouteError::PlatformError {
         message: format!("open route socket: {e}"),
     })?;
-
-    let mut buf = Vec::with_capacity(256);
-    build_header(
-        &mut buf,
-        libc::RTM_DELETE as u8,
-        flags,
-        libc::RTA_DST | libc::RTA_NETMASK,
-    );
-    push_addr(&mut buf, network.addr());
-    push_netmask(&mut buf, network);
-    finalize(&mut buf);
 
     match sock.send(&buf) {
         Ok(()) => {

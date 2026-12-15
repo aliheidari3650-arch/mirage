@@ -19,6 +19,73 @@ fn select_bundled_roots(target_is_android: bool, native_root_count: usize) -> bo
     target_is_android && native_root_count == 0
 }
 
+/// Accepts a server iff its leaf certificate's SPKI SHA-256 matches a pin.
+///
+/// Mirrors the TCP camouflage pin check: the chain and host name are not
+/// validated (the pin is the trust anchor, so self-signed certificates work),
+/// intermediates are ignored and comparison is constant time. The handshake
+/// signature is still verified against the leaf, proving key possession.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    pins: Vec<[u8; crate::protocol::camouflage::pin::PIN_LEN]>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinnedCertVerifier {
+    fn new(pins: Vec<[u8; crate::protocol::camouflage::pin::PIN_LEN]>) -> Self {
+        Self {
+            pins,
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use crate::protocol::camouflage::pin;
+        let matched = boring::x509::X509::from_der(end_entity.as_ref())
+            .ok()
+            .and_then(|cert| pin::spki_digest(&cert).ok())
+            .is_some_and(|digest| pin::matches_any_pin(&digest, &self.pins));
+        if matched {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate does not match any configured pin".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 /// Builds a `rustls::ClientConfig` for QUIC connections.
 ///
 /// This handles system root cert loading, user-specified cert loading,
@@ -101,12 +168,19 @@ pub fn build_rustls_config(config: &ClientConfig) -> Result<rustls::ClientConfig
         .map(|p| p.to_vec())
         .collect();
 
-    // Insecure mode
+    // Insecure mode wins over pins; otherwise configured pins replace WebPKI
+    // verification (same semantics as the TCP camouflage path).
     if config.transport.insecure {
         warn!("QUIC certificate verification DISABLED - this is unsafe!");
         client_crypto
             .dangerous()
             .set_certificate_verifier(std::sync::Arc::new(NoVerifier));
+    } else if !config.camouflage.server_pins.is_empty() {
+        let pins = crate::protocol::camouflage::pin::parse_pins(&config.camouflage.server_pins)?;
+        debug!("QUIC server certificate pinned ({} pin(s))", pins.len());
+        client_crypto
+            .dangerous()
+            .set_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier::new(pins)));
     }
 
     // JLS camouflage — makes QUIC look like legitimate traffic to target_sni
@@ -131,23 +205,11 @@ pub fn build_rustls_config(config: &ClientConfig) -> Result<rustls::ClientConfig
     Ok(client_crypto)
 }
 
-/// Creates a quinn `Endpoint` configured for client use.
-/// Binds to the correct address family based on `target_addr`.
-///
-/// If `protect_interface` is provided, the UDP socket will be bound to that
-/// physical interface to prevent traffic from entering the TUN (anti-loop).
-pub fn create_endpoint(
-    config: &ClientConfig,
-    target_addr: std::net::SocketAddr,
-) -> Result<quinn::Endpoint> {
-    create_endpoint_with_protect(config, target_addr, None)
-}
-
 /// Creates a QUIC endpoint with optional socket protection.
 pub fn create_endpoint_with_protect(
     config: &ClientConfig,
     target_addr: std::net::SocketAddr,
-    protect_interface: Option<&str>,
+    binding: &crate::network::socket_protect::SocketBinding,
 ) -> Result<quinn::Endpoint> {
     let client_crypto = build_rustls_config(config)?;
 
@@ -172,6 +234,8 @@ pub fn create_endpoint_with_protect(
         "0.0.0.0:0".parse().unwrap()
     };
 
+    // Bind only when this family is protected (others use exclusion routes).
+    let protect_interface = binding.for_family(target_addr.is_ipv6());
     let mut endpoint =
         create_platform_endpoint(bind_addr, protect_interface, target_addr.is_ipv6())?;
     endpoint.set_default_client_config(client_config);
@@ -260,10 +324,10 @@ fn create_platform_endpoint(
         match crate::network::socket_protect::protect_outbound(raw_fd, protect_interface, is_ipv6) {
             Ok(_) => {}
             Err(e) => {
-                if cfg!(target_os = "android") {
-                    // Fail closed on Android (see tcp_connect_raw).
+                if crate::network::socket_protect::protect_failure_is_fatal(protect_interface) {
+                    // Fail closed (see tcp_connect_raw).
                     return Err(TurboError::system(format!(
-                        "android: QUIC socket protect failed: {e}"
+                        "QUIC socket protect failed: {e}"
                     )));
                 }
                 warn!(
@@ -667,5 +731,52 @@ uaOPcO1H55m3NYOgBG1HAcDsyveLr/QZteqLn0vxL2PtjZQubyN8OBrHiPNmwqRd
             handshake_completes(client_crypto),
             "control test: insecure config must accept an untrusted certificate"
         );
+    }
+
+    fn pin_of_untrusted_cert() -> String {
+        crate::protocol::camouflage::pin::spki_pin_from_pem(UNTRUSTED_SERVER_CERT.as_bytes())
+            .expect("pin of fixture certificate")
+    }
+
+    #[test]
+    fn matching_pin_accepts_untrusted_server_certificate() {
+        let mut config = minimal_client_config();
+        config.camouflage.server_pins = vec![pin_of_untrusted_cert()];
+        let client_crypto = build_rustls_config(&config).expect("pinned config should build");
+        assert!(
+            handshake_completes(client_crypto),
+            "a certificate whose SPKI matches a pin must be accepted"
+        );
+    }
+
+    #[test]
+    fn non_matching_pin_rejects_server_certificate() {
+        let mut config = minimal_client_config();
+        // Well-formed pin of an unrelated key (all-zero digest).
+        config.camouflage.server_pins =
+            vec!["sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()];
+        let client_crypto = build_rustls_config(&config).expect("pinned config should build");
+        assert!(
+            !handshake_completes(client_crypto),
+            "a certificate matching no pin must be rejected"
+        );
+    }
+
+    #[test]
+    fn second_pin_in_list_also_matches() {
+        let mut config = minimal_client_config();
+        config.camouflage.server_pins = vec![
+            "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            pin_of_untrusted_cert(),
+        ];
+        let client_crypto = build_rustls_config(&config).expect("pinned config should build");
+        assert!(handshake_completes(client_crypto));
+    }
+
+    #[test]
+    fn malformed_pin_fails_config_build() {
+        let mut config = minimal_client_config();
+        config.camouflage.server_pins = vec!["not-a-pin".to_string()];
+        assert!(build_rustls_config(&config).is_err());
     }
 }

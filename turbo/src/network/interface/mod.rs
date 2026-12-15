@@ -12,6 +12,18 @@ use std::sync::Arc;
 use tracing::error;
 
 pub trait InterfaceIO: Send + Sync + 'static {
+    /// True when this backend routes through the host routing table, so the
+    /// client must install anti-loop/exclusion routes itself. Mobile and Apple
+    /// Network Extension backends return false: the OS VPN API applies the
+    /// excluded routes declaratively and raw route-table access is not allowed.
+    #[inline]
+    fn manages_os_routes() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
     /// Creates a new interface with the specified parameters.
     fn create_interface(
         interface_address: IpNet,

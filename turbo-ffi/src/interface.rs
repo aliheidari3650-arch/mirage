@@ -262,6 +262,11 @@ unsafe impl Send for AppleInterfaceIO {}
 unsafe impl Sync for AppleInterfaceIO {}
 
 impl InterfaceIO for AppleInterfaceIO {
+    /// The OS VPN API applies routes and excluded routes declaratively.
+    fn manages_os_routes() -> bool {
+        false
+    }
+
     /// Creates the virtual interface by consuming the init state set by `set_init_state()`.
     fn create_interface(
         interface_address: IpNet,

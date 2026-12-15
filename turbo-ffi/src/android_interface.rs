@@ -422,6 +422,11 @@ mod android_impl {
     }
 
     impl InterfaceIO for AndroidInterfaceIO {
+        /// The OS VPN API applies routes and excluded routes declaratively.
+        fn manages_os_routes() -> bool {
+            false
+        }
+
         fn create_interface(
             interface_address: IpNet,
             interface_address_v6: Option<IpNet>,

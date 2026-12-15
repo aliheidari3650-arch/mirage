@@ -92,6 +92,72 @@ pub fn protect_outbound(fd: RawFd, interface: Option<&str>, is_ipv6: bool) -> Re
     }
 }
 
+/// Snapshot of the physical interface and which address families are really
+/// protected by binding to it. Owned by one client session and handed to every
+/// dial of that session (connect, rotation, heal), so a task outliving its
+/// session can never read another session's state. Families left unprotected
+/// are covered by physical host exclusion routes instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SocketBinding {
+    interface: Option<std::sync::Arc<str>>,
+    v4: bool,
+    v6: bool,
+}
+
+impl SocketBinding {
+    pub fn new(interface: Option<String>, v4_protected: bool, v6_protected: bool) -> Self {
+        Self {
+            interface: interface.map(Into::into),
+            v4: v4_protected,
+            v6: v6_protected,
+        }
+    }
+
+    /// The interface to bind a socket of this family to, or `None` (no bind,
+    /// no fatal protect error) when the family is not protected.
+    pub fn for_family(&self, is_ipv6: bool) -> Option<&str> {
+        let protected = if is_ipv6 { self.v6 } else { self.v4 };
+        self.interface.as_deref().filter(|_| protected)
+    }
+}
+
+/// Whether a failed [`protect_outbound`] must abort the connection.
+///
+/// Fatal on Android (VpnService.protect is the only anti-loop) and on desktop
+/// Unix whenever an interface was detected: the client then installs no
+/// host exclusion route for that family, so an unbound socket would loop
+/// through the TUN. With no interface (detection failed) or on Windows,
+/// exclusion routes cover the server, so the failure stays a warning.
+pub fn protect_failure_is_fatal(interface: Option<&str>) -> bool {
+    cfg!(target_os = "android") || (interface.is_some() && !cfg!(target_os = "windows"))
+}
+
+/// Checks that a throwaway socket of the given family can really be bound to
+/// `interface` (Linux `SO_BINDTODEVICE` needs CAP_NET_RAW, which a client
+/// with only CAP_NET_ADMIN lacks). Used at the probe stage so such hosts
+/// fall back to exclusion routes instead of failing every later connect.
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+pub fn verify_bind_capability(interface: &str, is_ipv6: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let bind_addr: std::net::SocketAddr = if is_ipv6 {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let socket =
+            std::net::UdpSocket::bind(bind_addr).map_err(|e| RouteError::PlatformError {
+                message: format!("cannot create probe socket: {e}"),
+            })?;
+        protect_udp_socket(&socket, interface, is_ipv6)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (interface, is_ipv6);
+        Ok(())
+    }
+}
+
 // ─── Detect outbound interface ────────────────────────────────────────
 
 /// Detects the physical network interface used to reach `target`.
@@ -113,23 +179,36 @@ pub fn detect_outbound_interface(target: IpAddr, tun_name: Option<&str>) -> Resu
             match get_gateway_for(gw) {
                 Ok(RouteTarget::Interface(iface))
                 | Ok(RouteTarget::GatewayOnInterface(_, iface)) => iface,
-                _ => return detect_default_interface(),
+                _ => return reject_tun(detect_default_interface()?, target, tun_name),
             }
         }
     };
 
-    // Reject if it matches the configured TUN name (stale routes from previous session)
-    if let Some(tun) = tun_name {
-        if iface == tun {
-            warn!(
-                "Detected TUN interface '{}' for {} — stale routes from previous session. Falling back.",
-                iface, target
-            );
-            return detect_default_interface();
-        }
+    if tun_name == Some(iface.as_str()) {
+        warn!(
+            "Detected TUN interface '{}' for {} — stale routes from previous session. Falling back.",
+            iface, target
+        );
+        return reject_tun(detect_default_interface()?, target, tun_name);
     }
 
     info!("Detected outbound interface for {}: {}", target, iface);
+    Ok(iface)
+}
+
+/// Rejects an interface equal to the configured TUN name, including when it
+/// came from the default-interface fallback.
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+fn reject_tun(iface: String, target: IpAddr, tun_name: Option<&str>) -> Result<String> {
+    if tun_name == Some(iface.as_str()) {
+        return Err(RouteError::PlatformError {
+            message: format!(
+                "outbound interface for {target} resolves to the configured TUN '{iface}' \
+                 (stale routes from a previous session)"
+            ),
+        }
+        .into());
+    }
     Ok(iface)
 }
 
@@ -356,9 +435,47 @@ pub fn protect_udp_socket(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{protect_outbound, set_protect_hook, ProtectHook};
+    use super::{
+        protect_failure_is_fatal, protect_outbound, set_protect_hook, ProtectHook, SocketBinding,
+    };
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn bind_interface_is_selected_per_family() {
+        let b = SocketBinding::new(Some("eth0".into()), true, false);
+        assert_eq!(b.for_family(false), Some("eth0"));
+        assert_eq!(b.for_family(true), None);
+        let b = SocketBinding::new(Some("eth0".into()), false, true);
+        assert_eq!(b.for_family(false), None);
+        assert_eq!(b.for_family(true), Some("eth0"));
+        assert_eq!(SocketBinding::new(None, true, true).for_family(false), None);
+        assert_eq!(SocketBinding::default().for_family(true), None);
+        // An unprotected family never yields a fatal protect failure.
+        let denied = SocketBinding::new(Some("eth0".into()), true, false);
+        assert!(!protect_failure_is_fatal(denied.for_family(true)) || cfg!(target_os = "android"));
+    }
+
+    #[test]
+    fn protect_failure_policy() {
+        // Detected interface on desktop Unix: no exclusion route, so fatal.
+        assert_eq!(
+            protect_failure_is_fatal(Some("eth0")),
+            !cfg!(target_os = "windows")
+        );
+        // No interface: covered by exclusion routes, warn only (not Android).
+        assert_eq!(protect_failure_is_fatal(None), cfg!(target_os = "android"));
+    }
+
+    #[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+    #[test]
+    fn reject_tun_applies_to_fallback_result() {
+        use super::reject_tun;
+        let t: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(reject_tun("tun0".into(), t, Some("tun0")).is_err());
+        assert_eq!(reject_tun("eth0".into(), t, Some("tun0")).unwrap(), "eth0");
+        assert_eq!(reject_tun("tun0".into(), t, None).unwrap(), "tun0");
+    }
 
     /// One test at a time: the hook registry is process-global.
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

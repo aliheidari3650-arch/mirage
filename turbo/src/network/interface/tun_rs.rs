@@ -132,6 +132,18 @@ struct RouteCleanupList {
 }
 
 impl RouteCleanupList {
+    /// Records only the networks `add_routes` reported as created by us. A
+    /// network which already existed (not in `created`) stays unowned and is
+    /// never deleted at teardown. Returns whether `network` is now owned.
+    fn record_if_created(&self, created: &[IpNet], network: IpNet, target: RouteTarget) -> bool {
+        if created.contains(&network) {
+            self.record(network, target);
+            true
+        } else {
+            false
+        }
+    }
+
     fn record(&self, network: IpNet, target: RouteTarget) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if !routes.iter().any(|route| route.network == network) {
@@ -158,7 +170,50 @@ pub struct TunRsInterface {
     mtu: u16,
 }
 
+/// `route delete` command for Windows. IPv4 needs the mask (without it the
+/// prefix is taken as a host or classful route); IPv6 takes `prefix/len`.
+fn windows_delete_command(route: &IpNet) -> String {
+    match route {
+        IpNet::V4(v4) => format!("route delete {} mask {}", v4.network(), v4.netmask()),
+        IpNet::V6(v6) => format!("route delete {}/{}", v6.network(), v6.prefix_len()),
+    }
+}
+
+/// Fails closed when a tunnel-bound or leak-prevention route was not created
+/// by this run (an identical route already existed): traffic would follow
+/// the pre-existing route and bypass the VPN.
+fn require_created(created: &[IpNet], route: IpNet, kind: &str) -> Result<()> {
+    if created.contains(&route) {
+        return Ok(());
+    }
+    Err(InterfaceError::ConfigurationFailed {
+        reason: format!(
+            "a {kind} route for {route} already exists or is shadowed by an existing route with a \
+             lower metric, so traffic for it would bypass the tunnel. It may be left over from \
+             a previous run that crashed or was killed, or belong to another network config. \
+             `excluded_routes` does not remove prefixes from the tunnel, so it cannot fix this: \
+             delete the conflicting route (Linux: `ip route del {route}`; macOS: \
+             `sudo route -n delete {route}`; Windows, elevated prompt: `{win}`) or change the \
+             tunnel `routes` so they no longer include this prefix, then reconnect",
+            win = windows_delete_command(&route)
+        ),
+    }
+    .into())
+}
+
 impl TunRsInterface {
+    fn take_ownership(
+        &self,
+        created: &[IpNet],
+        route: IpNet,
+        target: RouteTarget,
+        kind: &str,
+    ) -> Result<()> {
+        require_created(created, route, kind)?;
+        self.route_cleanup.record_if_created(created, route, target);
+        Ok(())
+    }
+
     /// Best-effort removal of every route whose add succeeded. The list is
     /// drained first, so a later Drop cannot accidentally delete a route which
     /// this interface did not install (or delete the same route twice).
@@ -300,8 +355,16 @@ impl InterfaceIO for TunRsInterface {
         for route in &self.blackhole_routes {
             let target = RouteTarget::Interface(interface_name.clone());
             match add_routes(&[*route], &target, &interface_name) {
-                Ok(()) => {
-                    self.route_cleanup.record(*route, target);
+                Ok(created) => {
+                    if let Err(error) = self.take_ownership(&created, *route, target, "fail-closed")
+                    {
+                        if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                            warn!(
+                                "Route cleanup after a route conflict also failed: {cleanup_error}"
+                            );
+                        }
+                        return Err(error);
+                    }
                     info!("Added fail-closed route {} dev {}", route, interface_name);
                 }
                 Err(e) if matches!(route, IpNet::V6(_)) && ipv6_is_disabled() => {
@@ -345,13 +408,21 @@ impl InterfaceIO for TunRsInterface {
             };
 
             let target = RouteTarget::Gateway(gateway);
-            if let Err(e) = add_routes(&[*route], &target, &interface_name) {
-                if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
-                    warn!("Route cleanup after an add failure also failed: {cleanup_error}");
+            let created = match add_routes(&[*route], &target, &interface_name) {
+                Ok(created) => created,
+                Err(e) => {
+                    if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                        warn!("Route cleanup after an add failure also failed: {cleanup_error}");
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            if let Err(error) = self.take_ownership(&created, *route, target, "tunnel") {
+                if let Err(cleanup_error) = self.cleanup_installed_routes(&interface_name) {
+                    warn!("Route cleanup after a route conflict also failed: {cleanup_error}");
+                }
+                return Err(error);
             }
-            self.route_cleanup.record(*route, target);
         }
         info!("Added routes: {:?}", self.planned_routes);
 
@@ -716,7 +787,9 @@ fn zeroed_bytes_mut(capacity: usize) -> BytesMut {
 
 #[cfg(test)]
 mod tests {
-    use super::{addr_plan, PacketDropFilter, RouteCleanupList};
+    use super::{
+        addr_plan, require_created, windows_delete_command, PacketDropFilter, RouteCleanupList,
+    };
     use crate::network::route::IpFamily;
     use ipnet::IpNet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -773,6 +846,87 @@ mod tests {
         );
         assert!(installed.iter().all(|route| route.target == target));
         assert!(cleanup.take().is_empty());
+    }
+
+    #[test]
+    fn windows_delete_command_formats_v4_with_mask_and_v6_with_prefix_len() {
+        // Non-host IPv4 prefixes must include `mask <netmask>` with masked network address.
+        assert_eq!(
+            windows_delete_command(&net("0.0.0.0/1")),
+            "route delete 0.0.0.0 mask 128.0.0.0"
+        );
+        assert_eq!(
+            windows_delete_command(&net("128.0.0.0/1")),
+            "route delete 128.0.0.0 mask 128.0.0.0"
+        );
+        assert_eq!(
+            windows_delete_command(&net("10.0.0.0/8")),
+            "route delete 10.0.0.0 mask 255.0.0.0"
+        );
+        assert_eq!(
+            windows_delete_command(&net("192.168.1.5/24")),
+            "route delete 192.168.1.0 mask 255.255.255.0"
+        );
+        // Host IPv4 prefix.
+        assert_eq!(
+            windows_delete_command(&net("192.0.2.10/32")),
+            "route delete 192.0.2.10 mask 255.255.255.255"
+        );
+        // Non-host and host IPv6 prefixes.
+        assert_eq!(windows_delete_command(&net("::/1")), "route delete ::/1");
+        assert_eq!(
+            windows_delete_command(&net("8000::/1")),
+            "route delete 8000::/1"
+        );
+        assert_eq!(
+            windows_delete_command(&net("2001:db8:1::5/48")),
+            "route delete 2001:db8:1::/48"
+        );
+        assert_eq!(
+            windows_delete_command(&net("2001:db8::1/128")),
+            "route delete 2001:db8::1/128"
+        );
+    }
+
+    #[test]
+    fn preexisting_tunnel_or_blackhole_route_fails_closed() {
+        let created = vec![net("128.0.0.0/1")];
+        assert!(require_created(&created, net("128.0.0.0/1"), "tunnel").is_ok());
+        let err = require_created(&created, net("0.0.0.0/1"), "tunnel")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("0.0.0.0/1")
+                && err.contains("previous run that crashed")
+                && err.contains("route delete 0.0.0.0 mask 128.0.0.0"),
+            "{err}"
+        );
+        let err = require_created(&[], net("::/1"), "fail-closed")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("::/1")
+                && err.contains("fail-closed")
+                && err.contains("route delete ::/1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cleanup_list_never_owns_a_route_that_already_existed() {
+        use crate::network::route::RouteTarget;
+
+        let cleanup = RouteCleanupList::default();
+        let target = RouteTarget::Interface("tun-test".to_string());
+        let created = vec![net("0.0.0.0/1")];
+
+        assert!(cleanup.record_if_created(&created, net("0.0.0.0/1"), target.clone()));
+        assert!(!cleanup.record_if_created(&created, net("10.0.0.0/8"), target.clone()));
+        assert!(!cleanup.record_if_created(&[], net("128.0.0.0/1"), target));
+
+        let installed = cleanup.take();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].network, net("0.0.0.0/1"));
     }
 
     /// The IPv4 point-to-point destination is deliberately dropped on Windows.
@@ -1087,6 +1241,130 @@ mod tests {
             "IPv4 routes differ after shutdown"
         );
         assert_eq!(routes(true), before_v6, "IPv6 routes differ after shutdown");
+    }
+
+    /// A route the user already has for the same prefix must be neither
+    /// replaced when we add the same prefix nor deleted when we clean up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, CAP_SYS_ADMIN and /dev/net/tun; run manually with --ignored"]
+    fn linux_preexisting_routes_are_not_replaced_or_removed_in_private_netns() {
+        use crate::network::interface::Interface;
+        use crate::network::route::{add_routes, delete_routes, RouteTarget};
+        use std::process::Command;
+
+        fn ip(args: &[&str]) {
+            let output = Command::new("ip").args(args).output().expect("run ip");
+            assert!(
+                output.status.success(),
+                "ip {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn routes() -> String {
+            let output = Command::new("ip")
+                .args(["route", "show"])
+                .output()
+                .expect("run ip route show");
+            String::from_utf8(output.stdout).expect("ip route output is UTF-8")
+        }
+
+        let unshare_result = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            unshare_result,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        ip(&["link", "add", "turbo-own", "type", "dummy"]);
+        ip(&["addr", "add", "192.0.2.2/24", "dev", "turbo-own"]);
+        ip(&["link", "set", "turbo-own", "up"]);
+        // The user's routes: one an exclusion would collide with, one a
+        // full-tunnel /1 would collide with.
+        ip(&[
+            "route",
+            "add",
+            "10.0.0.0/8",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "turbo-own",
+        ]);
+        ip(&[
+            "route",
+            "add",
+            "0.0.0.0/1",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "turbo-own",
+        ]);
+        let before = routes();
+
+        // Same prefix through our API: not replaced, not reported as ours,
+        // and a cleanup of only what we created leaves it alone.
+        let exclusion = net("10.0.0.0/8");
+        let target = RouteTarget::Gateway("192.0.2.254".parse().unwrap());
+        let created =
+            add_routes(&[exclusion], &target, "turbo-own").expect("add over existing prefix");
+        assert!(created.is_empty(), "existing route reported as created");
+        assert_eq!(routes(), before, "existing route was replaced");
+        delete_routes(&created, &target, "turbo-own").expect("cleanup of created routes");
+        assert_eq!(routes(), before, "existing route was removed");
+
+        // A route we do create is reported and removable.
+        let fresh = net("172.16.0.0/12");
+        let created = add_routes(&[fresh], &target, "turbo-own").expect("add fresh route");
+        assert_eq!(created, vec![fresh]);
+        assert!(routes().contains("172.16.0.0/12"));
+        delete_routes(&created, &target, "turbo-own").expect("remove fresh route");
+        assert_eq!(routes(), before);
+
+        // Full tunnel over the user's 0.0.0.0/1: fail closed with an error,
+        // roll back everything this run created, and leave the user's route.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create current-thread runtime");
+        let result = runtime.block_on(async {
+            let interface: Interface<super::TunRsInterface> = Interface::create(
+                net("10.255.255.2/32"),
+                None,
+                1280,
+                Some("10.255.255.1".parse().unwrap()),
+                None,
+                Some("turbo-own1".to_string()),
+                Some(vec![net("0.0.0.0/0")]),
+                None,
+            )
+            .expect("create TUN in private netns");
+            let result = interface.configure();
+            let during = routes();
+            drop(interface);
+            (result, during)
+        });
+        drop(runtime);
+        let (result, during) = result;
+
+        let error = result.expect_err("full tunnel over an existing 0.0.0.0/1 must fail");
+        assert!(error.to_string().contains("0.0.0.0/1"), "{error}");
+        assert!(
+            during
+                .lines()
+                .any(|line| line.starts_with("0.0.0.0/1 via 192.0.2.1 dev turbo-own")),
+            "user's 0.0.0.0/1 was replaced: {during}"
+        );
+        // The only extra line is the kernel's own point-to-point route for the
+        // TUN address; every route this run added must have been rolled back.
+        assert!(
+            during
+                .lines()
+                .all(|line| before.contains(line) || line.contains("proto kernel")),
+            "routes created by the failed run leaked: {during}"
+        );
+        assert_eq!(routes(), before, "routes differ after shutdown");
     }
 
     /// Manual probe for owner decision #5 / task requirement: does tun-rs 2.7.3

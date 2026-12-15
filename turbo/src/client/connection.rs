@@ -23,7 +23,7 @@ use super::{TransportStream, TurboClient};
 /// Standalone — no `&mut self` needed, safe to call concurrently.
 pub(super) async fn tcp_connect_raw(
     addr: SocketAddr,
-    #[cfg_attr(target_os = "ios", allow(unused))] physical_interface: Option<&str>,
+    #[cfg_attr(target_os = "ios", allow(unused))] binding: &socket_protect::SocketBinding,
 ) -> Result<TcpStream> {
     let tcp_socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()
@@ -38,6 +38,9 @@ pub(super) async fn tcp_connect_raw(
     // best-effort as before.
     #[cfg(not(target_os = "ios"))]
     {
+        // Bind only when this socket's family is protected; the other family
+        // is covered by a physical exclusion route.
+        let physical_interface = binding.for_family(addr.is_ipv6());
         #[cfg(unix)]
         let raw_fd = {
             use std::os::fd::AsRawFd;
@@ -51,11 +54,11 @@ pub(super) async fn tcp_connect_raw(
         match socket_protect::protect_outbound(raw_fd, physical_interface, addr.is_ipv6()) {
             Ok(_) => {}
             Err(e) => {
-                if cfg!(target_os = "android") {
+                if socket_protect::protect_failure_is_fatal(physical_interface) {
                     // Fail closed: an unprotected socket would re-enter the
                     // TUN once it is up (the "works sometimes" loop).
                     return Err(TurboError::system(format!(
-                        "android: protect failed before connecting to {addr}: {e}"
+                        "socket protect failed before connecting to {addr}: {e}"
                     )));
                 }
                 warn!(
@@ -80,7 +83,7 @@ pub(super) async fn tcp_connect_raw(
 /// 4. First success cancels all others
 pub(super) async fn happy_eyeballs_tcp(
     addrs: &[SocketAddr],
-    physical_interface: Option<&str>,
+    binding: &socket_protect::SocketBinding,
     attempt_delay: Duration,
     overall_timeout: Duration,
 ) -> Result<(TcpStream, SocketAddr)> {
@@ -93,18 +96,15 @@ pub(super) async fn happy_eyeballs_tcp(
 
     // Single address — no racing needed
     if addrs.len() == 1 {
-        let stream = tokio::time::timeout(
-            overall_timeout,
-            tcp_connect_raw(addrs[0], physical_interface),
-        )
-        .await
-        .map_err(|_| {
-            TurboError::connection_failed(format!(
-                "Connection to {} timed out after {}s",
-                addrs[0],
-                overall_timeout.as_secs()
-            ))
-        })??;
+        let stream = tokio::time::timeout(overall_timeout, tcp_connect_raw(addrs[0], binding))
+            .await
+            .map_err(|_| {
+                TurboError::connection_failed(format!(
+                    "Connection to {} timed out after {}s",
+                    addrs[0],
+                    overall_timeout.as_secs()
+                ))
+            })??;
         return Ok((stream, addrs[0]));
     }
 
@@ -118,11 +118,11 @@ pub(super) async fn happy_eyeballs_tcp(
     let mut next_addr_idx = 1; // First attempt started immediately below
 
     // Start the first connection attempt immediately
-    let iface = physical_interface.map(|s| s.to_owned());
+    let iface = binding.clone();
     let addr = addrs[0];
     let iface_clone = iface.clone();
     pending_futures.push(Box::pin(async move {
-        let result = tcp_connect_raw(addr, iface_clone.as_deref()).await;
+        let result = tcp_connect_raw(addr, &iface_clone).await;
         (0usize, result)
     }));
     info!("Happy Eyeballs: started attempt 0 → {}", addrs[0]);
@@ -175,7 +175,7 @@ pub(super) async fn happy_eyeballs_tcp(
                             let idx = next_addr_idx;
                             let iface_clone = iface.clone();
                             pending_futures.push(Box::pin(async move {
-                                let result = tcp_connect_raw(addr, iface_clone.as_deref()).await;
+                                let result = tcp_connect_raw(addr, &iface_clone).await;
                                 (idx, result)
                             }));
                             info!("Happy Eyeballs: started attempt {} → {}", idx, addr);
@@ -192,7 +192,7 @@ pub(super) async fn happy_eyeballs_tcp(
                     let idx = next_addr_idx;
                     let iface_clone = iface.clone();
                     pending_futures.push(Box::pin(async move {
-                        let result = tcp_connect_raw(addr, iface_clone.as_deref()).await;
+                        let result = tcp_connect_raw(addr, &iface_clone).await;
                         (idx, result)
                     }));
                     info!("Happy Eyeballs: started attempt {} → {} (after {}ms stagger)", idx, addr, attempt_delay.as_millis());
@@ -481,7 +481,7 @@ impl TurboClient {
 
                     match happy_eyeballs_tcp(
                         resolved_addrs,
-                        self.physical_interface.as_deref(),
+                        &self.socket_binding,
                         Duration::from_millis(250), // RFC 8305 §5: 250ms stagger
                         connect_timeout,
                     )
@@ -578,7 +578,7 @@ impl TurboClient {
 
                     match happy_eyeballs_tcp(
                         resolved_addrs,
-                        self.physical_interface.as_deref(),
+                        &self.socket_binding,
                         Duration::from_millis(250), // RFC 8305 §5: 250ms stagger
                         connect_timeout,
                     )
@@ -751,7 +751,7 @@ impl TurboClient {
                     let endpoint = crate::protocol::udp::create_endpoint_with_protect(
                         &self.config,
                         server_addr,
-                        self.physical_interface.as_deref(),
+                        &self.socket_binding,
                     )?;
                     self.quic_endpoint = Some(endpoint.clone());
                     endpoint
@@ -762,7 +762,7 @@ impl TurboClient {
                 let endpoint = crate::protocol::udp::create_endpoint_with_protect(
                     &self.config,
                     server_addr,
-                    self.physical_interface.as_deref(),
+                    &self.socket_binding,
                 )?;
                 self.quic_endpoint = Some(endpoint.clone());
                 endpoint
