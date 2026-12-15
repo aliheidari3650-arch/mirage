@@ -1,8 +1,19 @@
 name: Mirage
+# XcodeGen spec for Mirage.xcodeproj. Keep in sync with:
+# - CrossPlatform.xcconfig (SDK-conditional libmirage_ffi search paths;
+#   referenced below via configFiles instead of duplicating paths here)
+# - resources/scripts/build-apple.sh (per-arch libmirage_ffi.a targets and
+#   IPHONEOS_DEPLOYMENT_TARGET=17.0 / MACOSX_DEPLOYMENT_TARGET exports;
+#   note the script currently exports MACOSX_DEPLOYMENT_TARGET=13.0 while
+#   the Xcode macOS target is 14.0 — harmonize on a macOS host)
+# Regenerating with xcodegen must preserve iOS support: deployment targets
+# for both platforms below plus SUPPORTED_PLATFORMS / SDKROOT=auto target
+# settings (the hand-maintained project.pbxproj uses the same settings).
 options:
   bundleIdPrefix: com.mciart.mirage
   deploymentTarget:
     macOS: "14.0"
+    iOS: "17.0"
   createIntermediateGroups: true
   generateSchemes: false
 
@@ -17,8 +28,19 @@ targets:
   Mirage:
     type: application
     platform: macOS
+    # SDK-conditional LIBRARY_SEARCH_PATHS live in CrossPlatform.xcconfig;
+    # do not duplicate them here (they previously pointed at host
+    # target/{release,debug} only and broke iOS/per-arch linking).
+    configFiles:
+      Debug: CrossPlatform.xcconfig
+      Release: CrossPlatform.xcconfig
     sources:
       - path: Sources/MirageApp
+        exclude:
+          # Only the MirageTunnel extension calls into libmirage_ffi; the
+          # host app talks to it over NETunnelProviderSession IPC and must
+          # not also compile MirageBridge.swift / link -lmirage_ffi.
+          - "**/MirageBridge.swift"
       - path: Sources/Shared
     dependencies:
       - target: MirageTunnel
@@ -35,18 +57,24 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
-        LIBRARY_SEARCH_PATHS:
-          - "$(PROJECT_DIR)/../../target/release"
-          - "$(PROJECT_DIR)/../../target/debug"
+        SDKROOT: auto
+        SUPPORTED_PLATFORMS: "macosx iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: "NO"
+        TARGETED_DEVICE_FAMILY: "1,2"
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../../mirage-ffi/include"
         OTHER_LDFLAGS:
-          - "-lmirage_ffi"
           - "-lresolv"
 
   MirageTunnel:
     type: app-extension
     platform: macOS
+    # Per-SDK libmirage_ffi search paths (macOS arm64+x86_64, iOS device,
+    # iOS simulator) come from CrossPlatform.xcconfig, as in the
+    # hand-maintained project.pbxproj (baseConfigurationReference).
+    configFiles:
+      Debug: CrossPlatform.xcconfig
+      Release: CrossPlatform.xcconfig
     sources:
       - path: Sources/MirageTunnel
       - path: Sources/Shared
@@ -64,10 +92,10 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
-        LIBRARY_SEARCH_PATHS:
-          - "$(PROJECT_DIR)/../../target/aarch64-apple-darwin/release"
-          - "$(PROJECT_DIR)/../../target/release"
-          - "$(PROJECT_DIR)/../../target/debug"
+        SDKROOT: auto
+        SUPPORTED_PLATFORMS: "macosx iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: "NO"
+        TARGETED_DEVICE_FAMILY: "1,2"
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../../mirage-ffi/include"
         OTHER_LDFLAGS:

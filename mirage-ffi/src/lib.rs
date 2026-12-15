@@ -17,6 +17,29 @@
 //!   ├─ mirage_stop(handle)            → graceful shutdown
 //!   └─ mirage_destroy(handle)         → frees all resources
 //! ```
+//!
+//! # Tunnel configuration address families
+//!
+//! In `MirageTunnelConfig`, `client_address` / `server_address` hold the
+//! *primary* tunnel network and `client_address_v6` / `server_address_v6`
+//! the *secondary* network of the opposite family (the `_v6` suffix is a
+//! legacy field name). Either family may be primary: on an IPv6-primary
+//! server the primary fields contain IPv6 addresses (e.g. `"fd00::2/64"`)
+//! and the secondary fields IPv4. Callers must detect the family of each
+//! address (e.g. by the presence of `:`) instead of assuming IPv4-primary.
+//! A secondary field is an empty string when the server assigned none.
+//!
+//! # Metrics, instance and buffer limits
+//!
+//! - `uptime_seconds` counts from the moment the tunnel connects; it is
+//!   reset when the connection ends.
+//! - Only one tunnel instance may be active per process. A second
+//!   concurrent `mirage_start()` is rejected with an `Error` status
+//!   callback instead of disturbing the running instance.
+//! - The JSON fields (`dns_servers_json` 512 bytes, `routes_json` and
+//!   `excluded_routes_json` 2048 bytes) are fixed-size. If a list does not
+//!   fit, whole trailing entries are dropped (with a warning in the Rust
+//!   log) so the string always remains valid JSON.
 
 pub mod interface;
 pub mod runtime;

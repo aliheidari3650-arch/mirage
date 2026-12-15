@@ -1,8 +1,10 @@
 // Mirage cross-platform library search paths
 // Uses SDK conditions to ensure the correct platform's libmirage_ffi.a is linked
 
-// macOS builds: search macOS paths first
-LIBRARY_SEARCH_PATHS[sdk=macosx*] = $(inherited) $(PROJECT_DIR)/../../target/aarch64-apple-darwin/release $(PROJECT_DIR)/../../target/aarch64-apple-darwin/debug $(PROJECT_DIR)/../../target/release $(PROJECT_DIR)/../../target/debug
+// macOS builds: search per-arch paths (build-apple.sh builds both
+// aarch64-apple-darwin and x86_64-apple-darwin; the linker picks the
+// archive matching the active architecture), then host target/ fallbacks
+LIBRARY_SEARCH_PATHS[sdk=macosx*] = $(inherited) $(PROJECT_DIR)/../../target/aarch64-apple-darwin/release $(PROJECT_DIR)/../../target/aarch64-apple-darwin/debug $(PROJECT_DIR)/../../target/x86_64-apple-darwin/release $(PROJECT_DIR)/../../target/x86_64-apple-darwin/debug $(PROJECT_DIR)/../../target/release $(PROJECT_DIR)/../../target/debug
 
 // iOS device builds: search iOS paths only
 LIBRARY_SEARCH_PATHS[sdk=iphoneos*] = $(inherited) $(PROJECT_DIR)/../../target/aarch64-apple-ios/release $(PROJECT_DIR)/../../target/aarch64-apple-ios/debug

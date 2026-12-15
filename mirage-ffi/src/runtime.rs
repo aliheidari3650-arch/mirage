@@ -12,7 +12,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
-use crate::interface::{set_init_state, AppleIOInit, AppleInterfaceIO};
+use crate::interface::{
+    json_string_array_fitting, set_init_state, try_acquire_apple_instance, AppleIOInit,
+    AppleInterfaceIO,
+};
 use crate::types::*;
 use crate::types::{
     copy_str_to_buf, MirageMetrics, MirageStatus, MirageTunnelConfig, MirageTunnelConfigCallback,
@@ -158,6 +161,26 @@ impl MirageRuntime {
             return;
         }
 
+        // Claim the process-global Apple interface slots (APPLE_IO_INIT /
+        // TUNNEL_CONFIG_INFO). Only one tunnel instance may be active per
+        // process; a second concurrent start fails here instead of
+        // overwriting the first instance's callbacks/channel. The guard is
+        // moved into the connection task below and released when it ends.
+        let Some(apple_guard) = try_acquire_apple_instance() else {
+            error!(
+                "mirage_start rejected: another tunnel instance is already active in this process"
+            );
+            self.status
+                .store(MirageStatus::Error as u8, Ordering::Relaxed);
+            report_status(
+                status_cb,
+                MirageStatus::Error,
+                "Another tunnel instance is already active",
+                context,
+            );
+            return;
+        };
+
         // Create the shutdown channel
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         self.shutdown_tx = Some(shutdown_tx);
@@ -181,8 +204,10 @@ impl MirageRuntime {
         );
 
         // Set init state for AppleInterfaceIO::create_interface() to consume
-        // Must happen BEFORE spawning the async task
-        set_init_state(AppleIOInit {
+        // Must happen BEFORE spawning the async task. If the slot is already
+        // occupied, fail this start (dropping `apple_guard` releases the
+        // instance claim) rather than overwriting a live init state.
+        if let Err(_init) = set_init_state(AppleIOInit {
             write_cb,
             context,
             packet_rx,
@@ -194,15 +219,31 @@ impl MirageRuntime {
                 .iter()
                 .map(|r| r.to_string())
                 .collect(),
-        });
+        }) {
+            error!("mirage_start rejected: Apple interface init state is already set");
+            self.status
+                .store(MirageStatus::Error as u8, Ordering::Relaxed);
+            report_status(
+                status_cb,
+                MirageStatus::Error,
+                "Tunnel start already in progress",
+                context,
+            );
+            return;
+        }
 
         let config = self.config.clone();
         let status = self.status.clone();
         let metrics_for_proto = self.metrics.clone();
+        let metrics_for_uptime_clear = self.metrics.clone();
         // Wrap the context in SendPtr so it can cross the spawn boundary
         let ctx = SendPtr(context);
 
         self.runtime.spawn(async move {
+            // Held for the whole connection; dropped (releasing the
+            // process-global instance slot) when this task ends or is
+            // cancelled with the runtime.
+            let _apple_guard = apple_guard;
             let mut client = MirageClient::new(config);
 
             let (event_tx, event_rx) = oneshot::channel::<()>();
@@ -218,6 +259,12 @@ impl MirageRuntime {
             let ctx_clone = SendPtr(ctx.0);
             tokio::spawn(async move {
                 if event_rx.await.is_ok() {
+                    // Tunnel is up: start the uptime clock reported via
+                    // mirage_get_metrics().uptime_seconds.
+                    if let Ok(mut start) = metrics_for_proto.start_time.lock() {
+                        *start = Some(std::time::Instant::now());
+                    }
+
                     // Store the active protocol in metrics
                     let active_proto = mirage::client::get_active_protocol();
                     if let Ok(mut proto) = metrics_for_proto.active_protocol.lock() {
@@ -234,17 +281,28 @@ impl MirageRuntime {
                             copy_str_to_buf(&info.server_address, &mut tc.server_address);
                             copy_str_to_buf(&info.server_address_v6, &mut tc.server_address_v6);
                             tc.mtu = info.mtu;
-                            // DNS as JSON array
-                            let dns_json = serde_json::to_string(&info.dns_servers)
-                                .unwrap_or_else(|_| "[]".to_string());
+                            // DNS/routes/excluded as JSON arrays. The FFI
+                            // buffers are fixed-size; fit whole entries into
+                            // them (dropping trailing entries with a warning)
+                            // so Swift never receives truncated invalid JSON.
+                            // Usable capacity is buffer len - 1 (NUL terminator).
+                            let dns_json = json_string_array_fitting(
+                                &info.dns_servers,
+                                tc.dns_servers_json.len() - 1,
+                                "dns_servers_json",
+                            );
                             copy_str_to_buf(&dns_json, &mut tc.dns_servers_json);
-                            // Routes as JSON array
-                            let routes_json = serde_json::to_string(&info.routes)
-                                .unwrap_or_else(|_| "[]".to_string());
+                            let routes_json = json_string_array_fitting(
+                                &info.routes,
+                                tc.routes_json.len() - 1,
+                                "routes_json",
+                            );
                             copy_str_to_buf(&routes_json, &mut tc.routes_json);
-                            // Excluded routes as JSON array (from client config)
-                            let excluded_json = serde_json::to_string(&info.excluded_routes)
-                                .unwrap_or_else(|_| "[]".to_string());
+                            let excluded_json = json_string_array_fitting(
+                                &info.excluded_routes,
+                                tc.excluded_routes_json.len() - 1,
+                                "excluded_routes_json",
+                            );
                             copy_str_to_buf(&excluded_json, &mut tc.excluded_routes_json);
 
                             info!(
@@ -276,6 +334,9 @@ impl MirageRuntime {
             match result {
                 Ok(()) => {
                     info!("VPN connection ended normally");
+                    if let Ok(mut start) = metrics_for_uptime_clear.start_time.lock() {
+                        *start = None;
+                    }
                     status.store(MirageStatus::Disconnected as u8, Ordering::Relaxed);
                     report_status_sendptr(
                         status_cb,
@@ -286,6 +347,9 @@ impl MirageRuntime {
                 }
                 Err(e) => {
                     error!("VPN connection failed: {e}");
+                    if let Ok(mut start) = metrics_for_uptime_clear.start_time.lock() {
+                        *start = None;
+                    }
                     status.store(MirageStatus::Error as u8, Ordering::Relaxed);
                     let msg = format!("Connection error: {e}");
                     report_status_sendptr(status_cb, MirageStatus::Error, &msg, &ctx);

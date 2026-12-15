@@ -72,22 +72,33 @@ typedef void (*MirageStatusCallback)(enum MirageStatus status, const char *messa
 /**
  * Tunnel configuration received from the server after authentication.
  * Swift uses this to construct `NEPacketTunnelNetworkSettings`.
+ *
+ * Address fields are textual (`IpNet`-formatted, e.g. `"10.0.0.2/24"` or
+ * `"fd00::2/64"`). `client_address`/`server_address` hold the *primary*
+ * tunnel network, whose family follows the server's primary network — it is
+ * not necessarily IPv4. On an IPv6-primary server a client without the
+ * IPv6-primary capability is assigned the IPv4 secondary as its primary, so
+ * Swift must not assume a fixed family either way.
  */
 typedef struct MirageTunnelConfig {
     /**
-     * Client VPN IPv4 address (e.g. "10.0.0.2/24"), null-terminated
+     * Client VPN primary address (either family, e.g. "10.0.0.2/24" or
+     * "fd00::2/64"), null-terminated
      */
     char client_address[64];
     /**
-     * Client VPN IPv6 address (optional, empty string if none)
+     * Client VPN secondary address of the opposite family (optional, empty
+     * string if none)
      */
     char client_address_v6[64];
     /**
-     * Server VPN IPv4 address (e.g. "10.0.0.1/24"), null-terminated
+     * Server VPN primary address (same family as `client_address`, e.g.
+     * "10.0.0.1/24" or "fd00::1/64"), null-terminated
      */
     char server_address[64];
     /**
-     * Server VPN IPv6 address (optional, empty string if none)
+     * Server VPN secondary address of the opposite family (optional, empty
+     * string if none)
      */
     char server_address_v6[64];
     /**
