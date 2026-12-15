@@ -47,6 +47,9 @@ const H2_MAX_FRAME_SIZE: u32 = 16 * 1024;
 const H2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 /// Default bound for completing the HTTP/2/gRPC handshake.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for flushing the fallback response of a rejected (non-gRPC)
+/// HTTP/2 request before the connection is closed.
+const FALLBACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Aborts the spawned HTTP/2 connection task when dropped.
 struct AbortOnDrop {
@@ -66,8 +69,16 @@ impl AbortOnDrop {
         }
     }
 
-    /// Detaches the task so a bounded cleanup path can finish on its own.
-    fn detach(mut self) {
+    /// Waits up to `limit` for the task to finish, then aborts it if it is
+    /// still running. The caller stays inside this await for the whole
+    /// cleanup, so anything it holds (for example the server's pre-auth
+    /// slot, F-01) is held until the connection task has ended. Dropping
+    /// this future part-way still aborts the task (via `Drop`).
+    async fn finish_within(mut self, limit: Duration) {
+        if let Some(handle) = self.handle.as_mut() {
+            let _ = tokio::time::timeout(limit, handle).await;
+        }
+        self.abort();
         self.handle = None;
     }
 }
@@ -332,6 +343,16 @@ where
     }
 }
 
+/// Extra time the handshake waits for the fallback task beyond its own flush
+/// bound before aborting it.
+const FLUSH_JOIN_MARGIN: Duration = Duration::from_millis(250);
+
+/// Fallback flush bound: [`FALLBACK_FLUSH_TIMEOUT`], or the (shorter)
+/// handshake timeout.
+fn fallback_flush_timeout(handshake_timeout: Duration) -> Duration {
+    FALLBACK_FLUSH_TIMEOUT.min(handshake_timeout)
+}
+
 /// Drives an HTTP/2 server connection until it closes.
 ///
 /// `h2::server::Connection` does not implement `Future`; polling `poll_accept`
@@ -523,10 +544,17 @@ where
             {
                 return Ok(());
             }
-            // Give the connection a bounded window to flush the fallback
-            // response before releasing the task.
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), drive_server_connection(conn)).await;
+            // Ask the peer to go away (GOAWAY) so a well-behaved client
+            // closes as soon as it has read the response, then give the
+            // connection a bounded window to flush it. The handshake caller
+            // awaits this task (see `finish_within` below), so the window
+            // is spent while the caller still holds its pre-auth slot.
+            conn.graceful_shutdown();
+            let _ = tokio::time::timeout(
+                fallback_flush_timeout(handshake_timeout),
+                drive_server_connection(conn),
+            )
+            .await;
             Ok(())
         }
     });
@@ -542,8 +570,15 @@ where
         })) => {
             if flush_fallback {
                 // Intentional fallback rejection: let the task flush its
-                // bounded response instead of aborting it mid-write.
-                conn_guard.detach();
+                // bounded response instead of aborting it mid-write, but
+                // wait for it here instead of detaching it. Returning early
+                // would let the caller release its pre-auth slot while the
+                // socket and h2 task linger (F-01): the slot must cover the
+                // whole life of the pre-auth connection. A small margin over
+                // the task's own bound lets it end by itself first.
+                conn_guard
+                    .finish_within(fallback_flush_timeout(handshake_timeout) + FLUSH_JOIN_MARGIN)
+                    .await;
             }
             Err(GrpcServerError::Rejected(reason))
         }

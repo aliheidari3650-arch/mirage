@@ -19,6 +19,7 @@ use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, info, warn};
 
 use super::connection;
@@ -34,6 +35,10 @@ use super::{ConnectionQueues, SessionQueues};
 /// 2. Session pooling (primary vs secondary connection)
 /// 3. Bidirectional packet relay
 /// 4. Cleanup on disconnect
+///
+/// `pre_auth_permit` is the TCP listener's pre-auth slot (F-01): it is held
+/// through authentication and released as soon as it succeeds. QUIC passes
+/// `None`.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_authenticated_stream<S>(
     stream: S,
@@ -46,6 +51,7 @@ pub async fn handle_authenticated_stream<S>(
     address_pool: Arc<AddressPool>,
     obfuscation: ObfuscationConfig,
     inner_key: Option<String>,
+    pre_auth_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -53,7 +59,9 @@ where
     // Split stream for authentication
     let (read_half, write_half) = tokio::io::split(stream);
 
-    // Authenticate and retrieve streams back
+    // Authenticate and retrieve streams back. Every peer await inside is
+    // bounded by the auth timeout; the overall deadline is a backstop so
+    // the pre-auth slot (F-01) can never be pinned by the peer.
     let (
         username,
         client_address,
@@ -62,9 +70,12 @@ where
         inner_nonces,
         read_half,
         write_half,
-    ) = match auth_server
-        .handle_authentication(read_half, write_half)
-        .await
+    ) = match tokio::time::timeout(
+        auth_server.authentication_deadline(),
+        auth_server.handle_authentication(read_half, write_half),
+    )
+    .await
+    .unwrap_or_else(|_| Err(crate::error::AuthError::Timeout.into()))
     {
         Ok(result) => result,
         Err(e) => {
@@ -76,6 +87,10 @@ where
             return Err(e);
         }
     };
+
+    // Authenticated: the connection leaves the bounded pre-auth phase and
+    // frees its pre-auth slot (a failed auth returned above, dropping it).
+    drop(pre_auth_permit);
 
     info!(
         "{} connection established: user = {}, client address = {}, remote address = {}, session_id = {:02x?}",

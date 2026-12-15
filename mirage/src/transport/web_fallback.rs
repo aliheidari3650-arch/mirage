@@ -294,13 +294,28 @@ fn render_fallback(cfg: &FallbackConfig) -> Result<Vec<u8>> {
 ///
 /// Fails closed: nothing is written when the configured `content_type`
 /// contains CR/LF or other control characters.
+///
+/// The write and flush share one deadline of `timeout`: an unauthenticated
+/// peer that stops reading (zero receive window) while a large configured
+/// body is still queued cannot pin the connection task. On timeout an error
+/// is returned and the caller drops (closes) the stream.
 pub async fn serve_fallback<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     cfg: &FallbackConfig,
+    timeout: Duration,
 ) -> Result<()> {
-    stream.write_all(&render_fallback(cfg)?).await?;
-    stream.flush().await?;
-    Ok(())
+    let response = render_fallback(cfg)?;
+    let write = async {
+        stream.write_all(&response).await?;
+        stream.flush().await
+    };
+    match tokio::time::timeout(timeout, write).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(MirageError::system(format!(
+            "fallback write timed out after {} ms",
+            timeout.as_millis()
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -388,7 +403,9 @@ mod tests {
         assert_eq!(render_fallback(&cfg).unwrap(), expected);
 
         let (mut client, mut server) = tokio::io::duplex(4096);
-        serve_fallback(&mut server, &cfg).await.unwrap();
+        serve_fallback(&mut server, &cfg, Duration::from_secs(1))
+            .await
+            .unwrap();
         drop(server);
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
@@ -444,7 +461,9 @@ mod tests {
             body: "nothing here".to_string(),
         };
         let (mut client, mut server) = tokio::io::duplex(4096);
-        assert!(serve_fallback(&mut server, &cfg).await.is_err());
+        assert!(serve_fallback(&mut server, &cfg, Duration::from_secs(1))
+            .await
+            .is_err());
         drop(server);
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
@@ -580,5 +599,36 @@ mod tests {
             .expect("a silent peer is not an I/O error");
         assert!(prefix.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    /// F-01 regression: a peer that never reads (a full send buffer stands in
+    /// for a zero TCP receive window) cannot pin the fallback write: it is cut
+    /// off at the deadline with an error, and the caller then closes.
+    #[tokio::test]
+    async fn serve_fallback_cuts_off_a_peer_that_stops_reading() {
+        let cfg = FallbackConfig {
+            status: 200,
+            content_type: "text/html".to_string(),
+            body: "x".repeat(256 * 1024),
+        };
+        // 1 KiB of buffer and a client that never reads: the write stalls.
+        let (_client, mut server) = tokio::io::duplex(1024);
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_fallback(&mut server, &cfg, Duration::from_millis(200)),
+        )
+        .await
+        .expect("serve_fallback must return on its own deadline");
+        assert!(result.is_err(), "a stalled fallback write must fail");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "cut off early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cut off late: {elapsed:?}"
+        );
     }
 }

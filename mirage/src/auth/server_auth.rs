@@ -61,7 +61,27 @@ impl AuthServer {
         }
     }
 
+    /// The per-message authentication timeout.
+    pub fn auth_timeout(&self) -> Duration {
+        self.auth_timeout
+    }
+
+    /// Upper bound for a whole [`Self::handle_authentication`] call.
+    ///
+    /// Every await on the peer inside it (one receive, one reply) is
+    /// already bounded by [`Self::auth_timeout`]; this covers both plus the
+    /// credential check, and is what callers that hold a pre-auth slot
+    /// (F-01) use as a backstop deadline.
+    pub fn authentication_deadline(&self) -> Duration {
+        self.auth_timeout.saturating_mul(3)
+    }
+
     /// Handles authentication for a client over a TLS stream.
+    ///
+    /// Every send and receive on the peer is bounded by the auth timeout,
+    /// failure replies included: a peer that never reads (for example a
+    /// gRPC client advertising a zero HTTP/2 window) cannot hold the
+    /// connection, or the server's pre-auth slot, beyond it.
     ///
     /// # Arguments
     /// * `reader` - The read half of the TLS stream
@@ -110,7 +130,9 @@ impl AuthServer {
                     match inner_nonce.as_deref().and_then(decode_inner_nonce) {
                         Some(nonce) => Some(nonce),
                         None => {
-                            let _ = auth_stream.send_message(AuthMessage::Failed).await;
+                            let _ = auth_stream
+                                .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                                .await;
                             return Err(MirageError::system(
                                 "inner encryption is enabled but the client did not send a \
                                  valid per-connection nonce (the client may be an older Mirage \
@@ -136,7 +158,9 @@ impl AuthServer {
                         "Rejecting client without the IPv6-primary capability: the server has an \
                          IPv6 primary tunnel network but no IPv4 secondary network to assign"
                     );
-                    let _ = auth_stream.send_message(AuthMessage::Failed).await;
+                    let _ = auth_stream
+                        .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                        .await;
                     return Err(AuthError::InvalidCredentials.into());
                 }
 
@@ -201,7 +225,9 @@ impl AuthServer {
             }
             _ => {
                 // Send failure message to client if authentication format is invalid
-                let _ = auth_stream.send_message(AuthMessage::Failed).await;
+                let _ = auth_stream
+                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                    .await;
                 return Err(AuthError::InvalidPayload.into());
             }
         };

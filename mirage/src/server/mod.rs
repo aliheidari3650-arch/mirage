@@ -38,6 +38,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use self::address_pool::AddressPool;
@@ -154,12 +155,67 @@ fn header_has_token(value: &str, token: &str) -> bool {
         .any(|candidate| candidate.trim().eq_ignore_ascii_case(token))
 }
 
+/// Maximum number of TCP connections in the pre-authentication phase at once
+/// (F-01): ClientHello dispatch, TLS handshake, post-TLS transport sniff and
+/// WebSocket/gRPC handshake, fallback page, and Mirage authentication.
+///
+/// Mirrors the concurrent-proxy cap ([`proxy_pool::MAX_CONCURRENT_PROXY`]).
+/// A slot is taken (non-blocking) when the listener accepts a socket; once
+/// the cap is reached the new socket is closed immediately — fail closed,
+/// never queued, so an unauthenticated flood cannot exhaust file descriptors
+/// or BoringSSL handshake state. The slot is released as soon as the
+/// connection is handed to the proxy pool (which has its own cap),
+/// authenticates, or closes; established VPN sessions never hold one. Each
+/// pre-auth step is also time-bounded, so a stalled peer frees its slot
+/// within a few seconds.
+const MAX_CONCURRENT_PRE_AUTH: usize = proxy_pool::MAX_CONCURRENT_PROXY;
+
+/// Deadline for the server's pre-auth TLS handshake: `connection.timeout_s`
+/// or 10 s, whichever is smaller (never 0) — the same bound as the
+/// dispatcher's ClientHello deadline.
+fn pre_auth_handshake_timeout(config: &ServerConfig) -> Duration {
+    Duration::from_secs(config.connection.timeout_s.clamp(1, 10))
+}
+
+/// Runs the server side of the TLS handshake under `handshake_timeout`.
+///
+/// Returns `None` (the stream is dropped, closing the socket) when the
+/// handshake fails or does not complete in time: an unauthenticated peer
+/// that stops after the server's first flight cannot pin the task (F-01).
+async fn accept_tls_with_timeout<S>(
+    acceptor: &SslAcceptor,
+    stream: S,
+    handshake_timeout: Duration,
+    remote_addr: SocketAddr,
+) -> Option<tokio_boring::SslStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(handshake_timeout, tokio_boring::accept(acceptor, stream)).await {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(e)) => {
+            warn!("TLS handshake failed: {e}");
+            None
+        }
+        Err(_) => {
+            debug!(
+                "TLS handshake from {} did not complete within {} ms; closing",
+                remote_addr.ip(),
+                handshake_timeout.as_millis()
+            );
+            None
+        }
+    }
+}
+
 /// Represents a Mirage server encapsulating connections and TUN interface IO.
 pub struct MirageServer {
     config: ServerConfig,
     connection_queues: ConnectionQueues,
     session_queues: SessionQueues,
     address_pool: Arc<AddressPool>,
+    /// Pre-auth connection cap; [`MAX_CONCURRENT_PRE_AUTH`] outside tests.
+    max_pre_auth: usize,
 }
 
 impl MirageServer {
@@ -172,6 +228,7 @@ impl MirageServer {
             connection_queues: Arc::new(DashMap::new()),
             session_queues: Arc::new(DashMap::new()),
             address_pool: Arc::new(address_pool),
+            max_pre_auth: MAX_CONCURRENT_PRE_AUTH,
         })
     }
 
@@ -265,13 +322,26 @@ impl MirageServer {
     ) -> Result<()> {
         // Create TLS acceptor with BoringSSL
         let acceptor = self.create_tls_acceptor()?;
-        let acceptor = Arc::new(acceptor);
 
         // Bind TCP listener
         let bind_addr = SocketAddr::new(self.config.bind_address, self.config.bind_port);
         let listener = TcpListener::bind(bind_addr).await?;
 
         info!("Starting TLS server on: {}", bind_addr);
+
+        self.serve_tcp(listener, acceptor, auth_server, ingress_queue)
+            .await
+    }
+
+    /// Runs the TCP/TLS accept loop on an already bound listener.
+    async fn serve_tcp(
+        &self,
+        listener: TcpListener,
+        acceptor: SslAcceptor,
+        auth_server: Arc<AuthServer>,
+        ingress_queue: Sender<Packet>,
+    ) -> Result<()> {
+        let acceptor = Arc::new(acceptor);
 
         // Dispatch traffic (Camouflage / Standard / Proxy).
         // Built ONCE before the accept loop so the camouflage replay cache
@@ -301,6 +371,12 @@ impl MirageServer {
             None
         };
 
+        // Every pre-auth TLS handshake shares the dispatcher's deadline.
+        let handshake_timeout = pre_auth_handshake_timeout(&self.config);
+
+        // Global pre-auth slots (F-01), shared by every accepted socket.
+        let pre_auth_slots = Arc::new(Semaphore::new(self.max_pre_auth));
+
         let mut connection_tasks = FuturesUnordered::new();
 
         loop {
@@ -316,6 +392,18 @@ impl MirageServer {
                     };
 
                     debug!("Received incoming connection from '{}'", remote_addr.ip());
+
+                    // Fail closed at the pre-auth cap: close the socket
+                    // now instead of queueing it (F-01).
+                    let Ok(pre_auth_permit) = pre_auth_slots.clone().try_acquire_owned() else {
+                        debug!(
+                            "Pre-auth connection cap of {} reached; closing connection from '{}'",
+                            self.max_pre_auth,
+                            remote_addr.ip()
+                        );
+                        drop(tcp_stream);
+                        continue;
+                    };
 
                     // Apply TCP optimizations (best-effort, logged on failure)
                     crate::transport::tcp::apply_all_optimizations(
@@ -343,13 +431,17 @@ impl MirageServer {
                         match dispatcher.dispatch(tcp_stream).await {
                             Ok(DispatchResult::Accept(stream, hello, via_cdn_sni))
                             | Ok(DispatchResult::Fallback(stream, hello, via_cdn_sni)) => {
-                                // Proceed with VPN Handshake
-                                let tls_stream = match tokio_boring::accept(&acceptor, stream).await {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        warn!("TLS handshake failed: {e}");
-                                        return Ok(());
-                                    }
+                                // Proceed with VPN Handshake, bounded by
+                                // the pre-auth deadline (F-01).
+                                let Some(tls_stream) = accept_tls_with_timeout(
+                                    &acceptor,
+                                    stream,
+                                    handshake_timeout,
+                                    remote_addr,
+                                )
+                                .await
+                                else {
+                                    return Ok(());
                                 };
 
                                 // The server answers ALPN (design 7.1) for parity
@@ -380,6 +472,7 @@ impl MirageServer {
                                         address_pool,
                                         obfuscation.clone(),
                                         inner_key,
+                                        Some(pre_auth_permit),
                                     )
                                     .await,
                                     None => {
@@ -395,6 +488,7 @@ impl MirageServer {
                                             let _ = web_fallback::serve_fallback(
                                                 &mut tls_stream,
                                                 &fallback_config,
+                                                handshake_timeout,
                                             )
                                             .await;
                                             return Ok(());
@@ -410,12 +504,16 @@ impl MirageServer {
                                             address_pool,
                                             obfuscation.clone(),
                                             inner_key,
+                                            Some(pre_auth_permit),
                                         )
                                         .await
                                     }
                                 }
                             }
                             Ok(DispatchResult::Proxy(stream, target)) => {
+                                // The proxy pool enforces its own cap and
+                                // deadlines; free the pre-auth slot.
+                                drop(pre_auth_permit);
                                 // Proxy to real target via the shared pool
                                 // (no DNS, no unbounded connect on the
                                 // probe path).
@@ -504,6 +602,7 @@ impl MirageServer {
         address_pool: Arc<AddressPool>,
         obfuscation: ObfuscationConfig,
         inner_key: Option<String>,
+        pre_auth_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -532,8 +631,12 @@ impl MirageServer {
                     // silent close into (or out of) plain TCP auth. The
                     // write itself will usually fail on a broken stream;
                     // that outcome is deliberately ignored.
-                    let _ =
-                        web_fallback::serve_fallback(&mut tls_stream, &transports.fallback).await;
+                    let _ = web_fallback::serve_fallback(
+                        &mut tls_stream,
+                        &transports.fallback,
+                        transports.timeout,
+                    )
+                    .await;
                 }
                 return Ok(());
             }
@@ -566,6 +669,7 @@ impl MirageServer {
                             address_pool,
                             obfuscation,
                             inner_key,
+                            pre_auth_permit,
                         )
                         .await
                     }
@@ -584,7 +688,12 @@ impl MirageServer {
                         remote_addr.ip()
                     );
                     let mut replay = PrefixedStream::new(prefix, tls_stream);
-                    let _ = web_fallback::serve_fallback(&mut replay, &transports.fallback).await;
+                    let _ = web_fallback::serve_fallback(
+                        &mut replay,
+                        &transports.fallback,
+                        transports.timeout,
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -597,8 +706,12 @@ impl MirageServer {
                                 "HTTP request head from {} unavailable: {e}",
                                 remote_addr.ip()
                             );
-                            let _ = web_fallback::serve_fallback(&mut replay, &transports.fallback)
-                                .await;
+                            let _ = web_fallback::serve_fallback(
+                                &mut replay,
+                                &transports.fallback,
+                                transports.timeout,
+                            )
+                            .await;
                             return Ok(());
                         }
                     };
@@ -610,7 +723,12 @@ impl MirageServer {
                         head.path,
                         remote_addr.ip()
                     );
-                    let _ = web_fallback::serve_fallback(&mut replay, &transports.fallback).await;
+                    let _ = web_fallback::serve_fallback(
+                        &mut replay,
+                        &transports.fallback,
+                        transports.timeout,
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -646,6 +764,7 @@ impl MirageServer {
                             address_pool,
                             obfuscation,
                             inner_key,
+                            pre_auth_permit,
                         )
                         .await
                     }
@@ -676,7 +795,12 @@ impl MirageServer {
                     remote_addr.ip()
                 );
                 let mut replay = PrefixedStream::new(prefix, tls_stream);
-                let _ = web_fallback::serve_fallback(&mut replay, &transports.fallback).await;
+                let _ = web_fallback::serve_fallback(
+                    &mut replay,
+                    &transports.fallback,
+                    transports.timeout,
+                )
+                .await;
                 Ok(())
             }
             FirstBytesRoute::Tcp => {
@@ -695,6 +819,7 @@ impl MirageServer {
                     address_pool,
                     obfuscation,
                     inner_key,
+                    pre_auth_permit,
                 )
                 .await
             }
@@ -714,6 +839,7 @@ impl MirageServer {
         address_pool: Arc<AddressPool>,
         obfuscation: ObfuscationConfig,
         inner_key: Option<String>,
+        pre_auth_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -729,6 +855,7 @@ impl MirageServer {
             address_pool,
             obfuscation,
             inner_key,
+            pre_auth_permit,
         )
         .await
     }
@@ -1304,11 +1431,45 @@ mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        spawn_transport_server_with_permit(server_stream, via_cdn_sni, transports, None)
+    }
+
+    /// [`spawn_transport_server`] with an explicit pre-auth slot.
+    fn spawn_transport_server_with_permit<S>(
+        server_stream: S,
+        via_cdn_sni: bool,
+        transports: AdvancedTransports,
+        pre_auth_permit: Option<OwnedSemaphorePermit>,
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        spawn_transport_server_with_auth_timeout(
+            server_stream,
+            via_cdn_sni,
+            transports,
+            pre_auth_permit,
+            Duration::from_secs(5),
+        )
+    }
+
+    /// [`spawn_transport_server_with_permit`] with an explicit Mirage auth
+    /// timeout.
+    fn spawn_transport_server_with_auth_timeout<S>(
+        server_stream: S,
+        via_cdn_sni: bool,
+        transports: AdvancedTransports,
+        pre_auth_permit: Option<OwnedSemaphorePermit>,
+        auth_timeout: Duration,
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let auth_server = Arc::new(AuthServer::new(
             Box::new(AcceptAllServerAuthenticator),
             "10.0.0.1/32".parse().unwrap(),
             None,
-            Duration::from_secs(5),
+            auth_timeout,
             false,
         ));
         let (ingress_queue, _ingress_receiver) = tokio::sync::mpsc::channel(16);
@@ -1339,6 +1500,7 @@ mod tests {
                 Arc::new(AddressPool::new("10.0.0.1/24".parse().unwrap(), None)),
                 ObfuscationConfig::default(),
                 None,
+                pre_auth_permit,
             )
             .await
         })
@@ -1739,5 +1901,516 @@ mod tests {
 
         server_task.abort();
         let _ = server_task.await;
+    }
+
+    // ─── F-01: pre-auth TLS deadline, pre-auth cap, permit lifetime ───
+
+    /// The pre-auth slot is held through the transport sniff and Mirage
+    /// authentication, and released as soon as authentication succeeds
+    /// while the authenticated session keeps running.
+    #[tokio::test]
+    async fn pre_auth_slot_is_held_until_authentication_succeeds() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().expect("one free slot");
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let server_task = spawn_transport_server_with_permit(
+            server,
+            false,
+            transport_test_transports(true, true, Duration::from_secs(5)),
+            Some(permit),
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the slot must be held while the peer is unauthenticated"
+        );
+
+        let (read, write) = tokio::io::split(client);
+        let auth_client = crate::auth::client_auth::AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            Duration::from_secs(5),
+            false,
+        );
+        let _session = tokio::time::timeout(
+            Duration::from_secs(5),
+            auth_client.authenticate(read, write),
+        )
+        .await
+        .expect("auth exchange timed out")
+        .expect("plain TCP auth must succeed");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slot must be released once authenticated");
+        assert!(
+            !server_task.is_finished(),
+            "the authenticated session keeps running without the slot"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
+    }
+
+    /// Starts a raw `h2` client on `io` that advertises a zero stream receive
+    /// window (`SETTINGS_INITIAL_WINDOW_SIZE = 0`) and never reads or grows
+    /// it, so the server can never send a byte of DATA. The connection task
+    /// is driven in the background.
+    async fn zero_window_h2_client<T>(io: T) -> h2::client::SendRequest<bytes::Bytes>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (send_request, connection) = h2::client::Builder::new()
+            .initial_window_size(0)
+            .handshake::<_, bytes::Bytes>(io)
+            .await
+            .expect("h2 client handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        send_request
+    }
+
+    /// Waits until `slots` has `expected` free permits, failing after `limit`.
+    async fn wait_for_free_slots(slots: &Semaphore, expected: usize, limit: Duration) -> Duration {
+        let start = std::time::Instant::now();
+        tokio::time::timeout(limit, async {
+            while slots.available_permits() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pre-auth slot must be released in time");
+        start.elapsed()
+    }
+
+    /// F-01 regression (round 2, A-01): a gRPC client that advertises a
+    /// zero HTTP/2 window and never reads sends a bad auth message. The
+    /// server's `Failed` reply can never be flushed; before the fix the
+    /// untimed send waited on flow-control capacity forever while holding
+    /// the pre-auth slot. Now the reply is bounded by the auth timeout and
+    /// the slot is freed right after it.
+    #[tokio::test]
+    async fn grpc_zero_window_peer_does_not_hold_pre_auth_slot_past_auth_timeout() {
+        let auth_timeout = Duration::from_millis(800);
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().expect("one free slot");
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let server_task = spawn_transport_server_with_auth_timeout(
+            server,
+            true,
+            transport_test_transports(true, true, Duration::from_secs(5)),
+            Some(permit),
+            auth_timeout,
+        );
+
+        let mut send_request = zero_window_h2_client(client).await;
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!(
+                "https://cdn.example.com{}",
+                GrpcConfig::default().path
+            ))
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let (response, mut body) = send_request
+            .send_request(request, false)
+            .expect("send gRPC request");
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("gRPC response headers in time")
+            .expect("gRPC response headers");
+        assert_eq!(response.status(), http::StatusCode::OK);
+
+        // One gRPC message carrying a length-prefixed `AuthMessage::Failed`:
+        // anything but `Authenticate` makes the server reply `Failed`.
+        let json = serde_json::to_vec(&crate::auth::stream::AuthMessage::Failed).unwrap();
+        let mut auth_frame = (json.len() as u32).to_be_bytes().to_vec();
+        auth_frame.extend_from_slice(&json);
+        let mut message = vec![0u8];
+        message.extend_from_slice(&(auth_frame.len() as u32).to_be_bytes());
+        message.extend_from_slice(&auth_frame);
+        body.send_data(message.into(), false)
+            .expect("send the auth message");
+        let sent_at = std::time::Instant::now();
+
+        // The reply is stuck behind the zero window: the slot is still held.
+        tokio::time::sleep(auth_timeout / 2).await;
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the slot is held while the bounded reply is pending"
+        );
+
+        wait_for_free_slots(&slots, 1, Duration::from_secs(5)).await;
+        let held = sent_at.elapsed();
+        assert!(
+            held < auth_timeout + Duration::from_millis(1500),
+            "the slot must be freed right after the auth timeout, held {held:?}"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("the connection task must end with the slot")
+            .expect("server task");
+        assert!(result.is_err(), "the bad auth message must fail");
+    }
+
+    /// F-01 regression (round 2, A-02): an HTTP/2 request to a wrong path
+    /// gets the fallback response, whose flush is bounded. The connection
+    /// keeps its pre-auth slot until that flush has ended; before the fix
+    /// the flush task was detached and the slot was released at once.
+    #[tokio::test]
+    async fn mismatched_h2_request_keeps_pre_auth_slot_until_fallback_flush_ends() {
+        let handshake_timeout = Duration::from_millis(1500);
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().expect("one free slot");
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        // 404 makes the gRPC fallback carry a body ("Not Found").
+        let mut transports = transport_test_transports(true, true, handshake_timeout);
+        transports.fallback.status = 404;
+        let server_task =
+            spawn_transport_server_with_permit(server, true, transports, Some(permit));
+
+        // A zero window keeps the fallback body ("Not Found") unflushable,
+        // and the open request stream keeps the connection alive.
+        let mut send_request = zero_window_h2_client(client).await;
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://cdn.example.com/not-the-grpc-path")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let (response, _body) = send_request
+            .send_request(request, false)
+            .expect("send HTTP/2 request");
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("fallback response headers in time")
+            .expect("fallback response headers");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        let rejected_at = std::time::Instant::now();
+
+        // The fallback is still flushing: the slot and the task remain.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the slot must be held while the fallback flush is pending"
+        );
+        assert!(
+            !server_task.is_finished(),
+            "the connection task must wait for the fallback flush"
+        );
+
+        wait_for_free_slots(&slots, 1, Duration::from_secs(5)).await;
+        let held = rejected_at.elapsed();
+        assert!(
+            held >= Duration::from_millis(1000),
+            "the slot must cover the bounded flush, held {held:?}"
+        );
+        assert!(
+            held < handshake_timeout + Duration::from_millis(1500),
+            "the flush must be bounded, held {held:?}"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("the connection task ends with the slot")
+            .expect("server task");
+        assert!(result.is_ok(), "a rejected request is not an error");
+    }
+
+    /// Control for the A-02 fix: a well-behaved HTTP/2 client that reads the
+    /// fallback response is released at once (the server sends GOAWAY after
+    /// queuing the response) instead of waiting out the flush bound.
+    #[tokio::test]
+    async fn mismatched_h2_request_from_reading_client_releases_slot_promptly() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().expect("one free slot");
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let mut transports = transport_test_transports(true, true, Duration::from_secs(10));
+        transports.fallback.status = 404;
+        let server_task =
+            spawn_transport_server_with_permit(server, true, transports, Some(permit));
+
+        let (mut send_request, connection) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(client)
+            .await
+            .expect("h2 client handshake");
+        let client_conn = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://cdn.example.com/index.html")
+            .body(())
+            .unwrap();
+        let (response, _) = send_request
+            .send_request(request, true)
+            .expect("send HTTP/2 request");
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("fallback response in time")
+            .expect("fallback response");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("fallback body");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"Not Found");
+        drop(send_request);
+
+        // Far below the 5 s flush bound: GOAWAY lets the connection close.
+        let held = wait_for_free_slots(&slots, 1, Duration::from_secs(5)).await;
+        assert!(
+            held < Duration::from_secs(2),
+            "a reading client must not wait out the flush bound, held {held:?}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+        client_conn.abort();
+    }
+
+    /// Builds a loopback server config with the repository test certificate.
+    fn f01_server_config(
+        mode: &str,
+        timeout_s: u64,
+        cdn_server_name: Option<&str>,
+    ) -> ServerConfig {
+        use figment::providers::{Format, Toml};
+
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../mirage-tests/tests/static");
+        let cdn_names = match cdn_server_name {
+            Some(name) => format!("[\"{name}\"]"),
+            None => "[]".to_string(),
+        };
+        let toml = format!(
+            r#"
+            name = "f01"
+            certificate_file = "{dir}/server_cert.pem"
+            certificate_key_file = "{dir}/server_key.pem"
+            tunnel_network = "10.0.0.1/24"
+            bind_address = "127.0.0.1"
+            bind_port = 0
+            cdn_server_names = {cdn_names}
+
+            [authentication]
+            users_file = "{dir}/users"
+
+            [connection]
+            timeout_s = {timeout_s}
+
+            [websocket]
+            enabled = {websocket}
+
+            [camouflage]
+            mode = "{mode}"
+            target_sni = "localhost"
+
+            [log]
+            level = "info"
+            "#,
+            websocket = cdn_server_name.is_some(),
+        );
+        figment::Figment::new()
+            .merge(Toml::string(&toml))
+            .extract()
+            .expect("F-01 test server config")
+    }
+
+    /// Runs the real TCP accept loop (`serve_tcp`) on an ephemeral loopback
+    /// port with the given pre-auth cap.
+    async fn start_f01_server(
+        config: ServerConfig,
+        max_pre_auth: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut server = MirageServer::new(config).expect("server");
+        server.max_pre_auth = max_pre_auth;
+        let acceptor = server.create_tls_acceptor().expect("TLS acceptor");
+        let auth_server = Arc::new(AuthServer::new(
+            Box::new(AcceptAllServerAuthenticator),
+            "10.0.0.1/32".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+            false,
+        ));
+        let (ingress_queue, ingress_receiver) = channel(16);
+        let task = tokio::spawn(async move {
+            let _ingress_receiver = ingress_receiver;
+            server
+                .serve_tcp(listener, acceptor, auth_server, ingress_queue)
+                .await
+        });
+        (addr, task)
+    }
+
+    /// Produces the raw bytes of a real BoringSSL ClientHello for `sni`.
+    async fn capture_client_hello(sni: &str) -> Vec<u8> {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let config = client_tls_config(&[b"h2", b"http/1.1"]);
+        let connect = tokio_boring::connect(config, sni, client_io);
+        let read_hello = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = server_io.read(&mut chunk).await.expect("read ClientHello");
+                assert!(n > 0, "client closed before its ClientHello");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Ok(Some(_)) = crate::protocol::tls_detect::parse_client_hello(&buf) {
+                    return buf;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = connect => panic!("handshake cannot complete without a server"),
+                hello = read_hello => hello,
+            }
+        })
+        .await
+        .expect("ClientHello capture timed out")
+    }
+
+    /// Sends a full ClientHello, never answers the server's flight, and
+    /// asserts the server closes the socket at the pre-auth TLS deadline
+    /// (`timeout_s = 1`) instead of keeping it open forever.
+    async fn assert_stalled_tls_handshake_is_dropped(addr: SocketAddr, sni: &str) {
+        let hello = capture_client_hello(sni).await;
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tcp.write_all(&hello).await.expect("send ClientHello");
+        let started = std::time::Instant::now();
+
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let closed = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match tcp.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            closed.is_ok(),
+            "a stalled pre-auth TLS handshake must be closed by the server"
+        );
+        assert_eq!(
+            received.first(),
+            Some(&0x16),
+            "the server must have sent its handshake flight (TLS accept reached)"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "closed before the handshake deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "closed long after the 1 s handshake deadline: {elapsed:?}"
+        );
+    }
+
+    /// F-01 regression, `camouflage.mode = "none"`: every ClientHello reaches
+    /// the TLS acceptor; a peer that stalls after the server flight is
+    /// dropped at the deadline.
+    #[tokio::test]
+    async fn stalled_tls_handshake_in_none_mode_is_dropped_after_timeout() {
+        let (addr, server) = start_f01_server(f01_server_config("none", 1, None), 8).await;
+        assert_stalled_tls_handshake_is_dropped(addr, "www.example.com").await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// F-01 regression, `camouflage.mode = "mirage"` with a CDN server name:
+    /// the public CDN SNI bypasses camouflage gating to the TLS acceptor; a
+    /// peer that stalls after the server flight is dropped at the deadline.
+    #[tokio::test]
+    async fn stalled_tls_handshake_on_cdn_sni_is_dropped_after_timeout() {
+        let (addr, server) =
+            start_f01_server(f01_server_config("mirage", 1, Some("cdn.example.com")), 8).await;
+        assert_stalled_tls_handshake_is_dropped(addr, "cdn.example.com").await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Returns how long the server took to close `tcp`, or `None` if it was
+    /// still open after `wait`.
+    async fn time_to_close(tcp: &mut tokio::net::TcpStream, wait: Duration) -> Option<Duration> {
+        let started = std::time::Instant::now();
+        let mut chunk = [0u8; 1024];
+        tokio::time::timeout(wait, async {
+            loop {
+                match tcp.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .ok()
+        .map(|_| started.elapsed())
+    }
+
+    /// F-01 regression: at the pre-auth cap a new connection is closed
+    /// immediately (fail closed, not queued), and a slot freed by the
+    /// pre-auth deadline admits new connections again.
+    #[tokio::test]
+    async fn pre_auth_cap_closes_excess_connections_and_recovers() {
+        let (addr, server) = start_f01_server(f01_server_config("none", 2, None), 2).await;
+
+        // Two silent peers occupy both slots (held for the 2 s ClientHello
+        // deadline).
+        let mut first = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 1");
+        let mut second = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 2");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The third is refused at once.
+        let mut excess = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 3");
+        let refused = time_to_close(&mut excess, Duration::from_secs(1)).await;
+        assert!(
+            refused.is_some(),
+            "a connection beyond the pre-auth cap must be closed immediately"
+        );
+
+        // The held peers are released by the deadline...
+        assert!(time_to_close(&mut first, Duration::from_secs(6))
+            .await
+            .is_some());
+        assert!(time_to_close(&mut second, Duration::from_secs(6))
+            .await
+            .is_some());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // ...after which a new connection is admitted (still open well
+        // before its own deadline).
+        let mut admitted = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 4");
+        assert!(
+            time_to_close(&mut admitted, Duration::from_millis(700))
+                .await
+                .is_none(),
+            "a freed slot must admit a new connection"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }

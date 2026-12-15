@@ -174,6 +174,9 @@ pub async fn run_quic_listener(
                                 address_pool,
                                 obfuscation,
                                 inner_key,
+                                // QUIC handshakes are bounded by quinn's
+                                // idle timeout and its own incoming limits.
+                                None,
                             )
                             .await
                             {
