@@ -2243,15 +2243,15 @@ mod tests {
         let toml = format!(
             r#"
             name = "f01"
-            certificate_file = "{dir}/server_cert.pem"
-            certificate_key_file = "{dir}/server_key.pem"
+            certificate_file = '{dir}/server_cert.pem'
+            certificate_key_file = '{dir}/server_key.pem'
             tunnel_network = "10.0.0.1/24"
             bind_address = "127.0.0.1"
             bind_port = 0
             cdn_server_names = {cdn_names}
 
             [authentication]
-            users_file = "{dir}/users"
+            users_file = '{dir}/users'
 
             [connection]
             timeout_s = {timeout_s}

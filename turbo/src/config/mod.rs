@@ -1389,12 +1389,18 @@ mod tests {
         let (resolved, warning) =
             resolve_config_path_with_fallback(requested, None, |p| p == legacy, |p| p == legacy);
         assert_eq!(resolved, legacy);
-        assert_eq!(
-            warning.as_deref(),
-            Some(
-                "Config file '/etc/turbo/server.toml' not found; falling back to legacy path '/etc/mirage/server.toml'. Move your configuration to '/etc/turbo/server.toml' (legacy /etc/mirage and ~/.config/mirage fallback will be removed in Turbo 1.0.0)."
-            )
+        // The legacy path is built with `Path::join`, so on Windows it renders
+        // as `/etc/mirage\server.toml`; the exact literal is checked on unix.
+        #[cfg(unix)]
+        let expected = "Config file '/etc/turbo/server.toml' not found; falling back to legacy path '/etc/mirage/server.toml'. Move your configuration to '/etc/turbo/server.toml' (legacy /etc/mirage and ~/.config/mirage fallback will be removed in Turbo 1.0.0).".to_string();
+        #[cfg(not(unix))]
+        let expected = format!(
+            "Config file '{}' not found; falling back to legacy path '{}'. Move your configuration to '{}' (legacy /etc/mirage and ~/.config/mirage fallback will be removed in Turbo 1.0.0).",
+            requested.display(),
+            Path::new("/etc/mirage").join("server.toml").display(),
+            requested.display(),
         );
+        assert_eq!(warning.as_deref(), Some(expected.as_str()));
 
         // When the canonical path exists, it wins with no warning.
         let (resolved, warning) = resolve_config_path_with_fallback(

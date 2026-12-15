@@ -907,7 +907,9 @@ mod tests {
     /// Waits until `value() == expected`, polling so tests are independent
     /// of task scheduling.
     async fn wait_for(expected: usize, value: impl Fn() -> usize, what: &str) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // Generous: polling returns immediately on success, and a refused
+        // connect to a dead loopback alias can take ~2s on Windows (SYN retries).
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while value() != expected {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1511,8 +1513,9 @@ mod tests {
         .await;
         pool.top_up().await;
 
-        // The refill task must have landed on the live address.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // The refill task must have landed on the live address. Generous
+        // deadline: a refused connect to 127.0.0.2 takes ~2s on Windows.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while pool.warm_len().await != 1 {
             assert!(
                 std::time::Instant::now() < deadline,
