@@ -128,8 +128,13 @@ fn push_sockaddr_dl(buf: &mut Vec<u8>, iface_name: &str) {
     let padded = sa_roundup(sa_len);
     let start = buf.len();
     buf.resize(start + padded, 0);
+    let index = std::ffi::CString::new(iface_name)
+        .ok()
+        .map(|name| unsafe { libc::if_nametoindex(name.as_ptr()) })
+        .unwrap_or(0);
     buf[start] = sa_len as u8;
     buf[start + 1] = libc::AF_LINK as u8;
+    buf[start + 2..start + 4].copy_from_slice(&(index as u16).to_ne_bytes());
     buf[start + 5] = nlen as u8; // sdl_nlen
     buf[start + 8..start + 8 + nlen].copy_from_slice(name);
 }
@@ -341,11 +346,10 @@ pub fn route_add(network: &IpNet, target: &RouteTarget, interface_name: &str) ->
         0
     };
 
-    let addrs = if has_gateway {
-        libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK
-    } else {
-        libc::RTA_DST | libc::RTA_NETMASK
-    };
+    // Every RouteTarget arm below writes a gateway sockaddr. For an
+    // Interface target that sockaddr is a sockaddr_dl naming the TUN, so
+    // RTA_GATEWAY must be present even though RTF_GATEWAY is not set.
+    let addrs = libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK;
 
     let sock = RouteSocket::open().map_err(|e| RouteError::PlatformError {
         message: format!("open route socket: {e}"),

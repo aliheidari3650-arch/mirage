@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio_boring::SslStream;
 use tracing::{info, warn};
 
-use super::connection::{alpn_for_protocol, connect_tls_stream, connection_name};
+use super::connection::{alpn_for_protocol, connect_tls_stream, connection_name, tcp_connect_raw};
 use super::relayer::ClientRelayer;
 use super::{MirageClient, TransportStream};
 
@@ -188,6 +188,7 @@ impl MirageClient {
         let static_ip_v6 = self.config.static_client_ip_v6;
         let conn_string = self.config.server.to_connection_string();
         let config_clone = self.config.clone();
+        let physical_interface = self.physical_interface.clone();
         let active_protocol = protocol.to_string();
         let factory_inner_encryption = inner_encryption;
         let factory_inner_key = inner_key;
@@ -209,6 +210,7 @@ impl MirageClient {
                                     &config_clone,
                                     target_addr,
                                     &conn_string,
+                                    physical_interface.as_deref(),
                                 )
                                 .await
                             }
@@ -218,6 +220,7 @@ impl MirageClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
+                                    physical_interface.as_deref(),
                                 )
                                 .await
                             }
@@ -227,6 +230,7 @@ impl MirageClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
+                                    physical_interface.as_deref(),
                                 )
                                 .await
                             }
@@ -236,6 +240,7 @@ impl MirageClient {
                                     &transport_config,
                                     target_addr,
                                     &conn_string,
+                                    physical_interface.as_deref(),
                                 )
                                 .await
                             }
@@ -318,7 +323,7 @@ impl MirageClient {
     ///
     /// For dual-stack configurations, interleaves IPv4 and IPv6 addresses.
     /// Otherwise, uses the primary address for all connections.
-    fn build_pool_addrs(
+    pub(super) fn build_pool_addrs(
         &self,
         resolved_addrs: &[SocketAddr],
         remote_addr: SocketAddr,
@@ -353,6 +358,21 @@ impl MirageClient {
         }
     }
 
+    /// Establishes the rotation TCP socket through the same physical-interface
+    /// protection path as the primary connection.
+    async fn create_rotation_tcp_stream(
+        target_addr: SocketAddr,
+        physical_interface: Option<&str>,
+    ) -> Option<TcpStream> {
+        match tcp_connect_raw(target_addr, physical_interface).await {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                warn!("Rotation TCP connect failed: {}", e);
+                None
+            }
+        }
+    }
+
     /// Establishes a plain TCP connection and wraps it in TLS using the same
     /// setup as the primary connection path (see `connection::connect_tls_stream`).
     /// Self-contained — does not require &mut self.
@@ -362,14 +382,9 @@ impl MirageClient {
         target_addr: SocketAddr,
         conn_string: &str,
         protocol: &TransportProtocol,
+        physical_interface: Option<&str>,
     ) -> Option<SslStream<TcpStream>> {
-        let tcp_stream = match TcpStream::connect(target_addr).await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Rotation TCP connect failed: {}", e);
-                return None;
-            }
-        };
+        let tcp_stream = Self::create_rotation_tcp_stream(target_addr, physical_interface).await?;
 
         crate::transport::tcp::apply_all_optimizations(&tcp_stream, transport_config.tcp_nodelay);
 
@@ -413,6 +428,7 @@ impl MirageClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
+        physical_interface: Option<&str>,
     ) -> Option<TransportStream> {
         Self::create_tls_rotation_stream(
             config,
@@ -420,6 +436,7 @@ impl MirageClient {
             target_addr,
             conn_string,
             &TransportProtocol::Tcp,
+            physical_interface,
         )
         .await
         .map(|tls| Box::new(tls) as TransportStream)
@@ -432,6 +449,7 @@ impl MirageClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
+        physical_interface: Option<&str>,
     ) -> Option<TransportStream> {
         let tls = Self::create_tls_rotation_stream(
             config,
@@ -439,6 +457,7 @@ impl MirageClient {
             target_addr,
             conn_string,
             &TransportProtocol::WebSocket,
+            physical_interface,
         )
         .await?;
         let name = connection_name(
@@ -470,6 +489,7 @@ impl MirageClient {
         transport_config: &TransportConfig,
         target_addr: SocketAddr,
         conn_string: &str,
+        physical_interface: Option<&str>,
     ) -> Option<TransportStream> {
         let tls = Self::create_tls_rotation_stream(
             config,
@@ -477,6 +497,7 @@ impl MirageClient {
             target_addr,
             conn_string,
             &TransportProtocol::Grpc,
+            physical_interface,
         )
         .await?;
         let name = connection_name(
@@ -508,9 +529,14 @@ impl MirageClient {
         config: &ClientConfig,
         target_addr: SocketAddr,
         conn_string: &str,
+        physical_interface: Option<&str>,
     ) -> Option<TransportStream> {
         // Create a fresh endpoint (new source port each time = implicit port hop)
-        let endpoint = match crate::protocol::udp::create_endpoint(config, target_addr) {
+        let endpoint = match crate::protocol::udp::create_endpoint_with_protect(
+            config,
+            target_addr,
+            physical_interface,
+        ) {
             Ok(e) => e,
             Err(e) => {
                 warn!("Rotation QUIC endpoint creation failed: {}", e);
@@ -684,5 +710,61 @@ mod tests {
             err.to_string().contains("inner_key is not set"),
             "error must name the missing key: {err}"
         );
+    }
+
+    /// Regression for the Stage 6E rotation gap: an IPv6 server which would
+    /// be captured by a v4-only plan must still be dialed through the physical
+    /// interface. Use a real loopback socket and verify SO_BINDTODEVICE rather
+    /// than merely checking that a connection eventually succeeded.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rotation_v6_server_on_v4_only_plan_uses_bound_tcp_path() {
+        use crate::network::route::{ClientRoutePlan, IpFamily};
+        use std::os::fd::AsRawFd;
+
+        let plan = ClientRoutePlan::new(
+            "10.0.0.2/32".parse().unwrap(),
+            None,
+            &["0.0.0.0/0".parse().unwrap()],
+        );
+        assert_eq!(plan.dropped_family(), Some(IpFamily::Ipv6));
+
+        let listener = tokio::net::TcpListener::bind("[::1]:0")
+            .await
+            .expect("bind IPv6 loopback listener");
+        let target_addr = listener.local_addr().expect("listener address");
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+
+        let stream = MirageClient::create_rotation_tcp_stream(target_addr, Some("lo"))
+            .await
+            .expect("rotation TCP stream through bound path");
+        let mut interface = [0u8; libc::IFNAMSIZ];
+        let mut interface_len = interface.len() as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                interface.as_mut_ptr() as *mut libc::c_void,
+                &mut interface_len,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "SO_BINDTODEVICE query failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let used = interface
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(interface.len());
+        assert_eq!(&interface[..used], b"lo");
+
+        drop(stream);
+        accept_task
+            .await
+            .expect("accept task")
+            .expect("accept rotation connection");
     }
 }

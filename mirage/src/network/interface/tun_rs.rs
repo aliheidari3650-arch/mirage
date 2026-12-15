@@ -3,12 +3,15 @@ use crate::error::InterfaceError;
 use crate::network::dns::{add_dns_servers, delete_dns_servers};
 use crate::network::interface::InterfaceIO;
 use crate::network::packet::Packet;
-use crate::network::route::{add_routes, RouteTarget};
+use crate::network::route::{
+    add_routes, delete_routes, ipv6_is_disabled, ClientRoutePlan, IpFamily, RouteTarget,
+};
 use crate::Result;
 use bytes::BytesMut;
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -68,12 +71,82 @@ fn addr_plan(
     (v4, v6)
 }
 
+/// Drops packets for a family which has no tunnel address. This lives below
+/// `Interface::read_packets`, so both the direct relayer and MUX paths are
+/// covered without changing their forwarding code.
+struct PacketDropFilter {
+    family: Option<IpFamily>,
+    dropped: AtomicU64,
+}
+
+impl PacketDropFilter {
+    fn new(family: Option<IpFamily>) -> Self {
+        Self {
+            family,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn allows(&self, packet: &Packet) -> bool {
+        let Some(family) = self.family else {
+            return true;
+        };
+        let should_drop = packet
+            .data
+            .first()
+            .is_some_and(|byte| byte >> 4 == family.version());
+        if !should_drop {
+            return true;
+        }
+
+        let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        // Keep a metric and occasional diagnostics without per-packet logs.
+        if total == 1 || total % 1024 == 0 {
+            debug!(
+                "Dropped {:?} packets from untunnelled address family (total: {})",
+                family, total
+            );
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Successfully installed synthetic routes. Tracking successes (rather than
+/// the whole plan) makes partial-error and IPv6-disabled cleanup precise.
+#[derive(Default)]
+struct RouteCleanupList {
+    routes: StdMutex<Vec<IpNet>>,
+}
+
+impl RouteCleanupList {
+    fn record(&self, route: IpNet) {
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+
+    fn take(&self) -> Vec<IpNet> {
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *routes)
+    }
+}
+
 pub struct TunRsInterface {
     inner: Arc<AsyncDevice>,
     reader_channel: Mutex<Receiver<Packet>>,
     writer_channel: Sender<Packet>,
     reader_task: JoinHandle<Result<()>>,
     writer_task: JoinHandle<Result<()>>,
+    drop_filter: PacketDropFilter,
+    blackhole_routes: Vec<IpNet>,
+    suppressed_routes: Vec<IpNet>,
+    blackhole_cleanup: RouteCleanupList,
     mtu: u16,
 }
 
@@ -84,12 +157,37 @@ impl InterfaceIO for TunRsInterface {
         mtu: u16,
         tunnel_gateway: Option<IpAddr>,
         interface_name: Option<&str>,
-        _routes: Option<&[IpNet]>,
+        routes: Option<&[IpNet]>,
         _dns_servers: Option<&[IpAddr]>,
     ) -> Result<Self>
     where
         Self: Sized,
     {
+        // Keep the synthetic routes inside the desktop TUN implementation so
+        // FFI-managed mobile route settings continue to receive the original
+        // configuration. Planning is idempotent for direct callers which pass
+        // an already augmented route list.
+        let configured_routes = routes.unwrap_or_default();
+        let route_plan =
+            ClientRoutePlan::new(interface_address, interface_address_v6, configured_routes);
+        let dropped_family = route_plan.dropped_family();
+        let blackhole_routes = route_plan.blackhole_routes().to_vec();
+        let suppressed_routes = dropped_family
+            .map(|family| {
+                configured_routes
+                    .iter()
+                    .copied()
+                    .filter(|route| family.is_covering_route(route))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(family) = dropped_family {
+            info!(
+                "Full tunnel has no {:?} address; routing that family into the TUN and dropping it",
+                family
+            );
+        }
+
         let mut builder = DeviceBuilder::new().enable(true).mtu(mtu);
         if let Some(interface_name) = interface_name {
             builder = builder.name(interface_name);
@@ -139,6 +237,10 @@ impl InterfaceIO for TunRsInterface {
             writer_channel: writer_channel_tx,
             reader_task: reader_handle,
             writer_task: writer_handle,
+            drop_filter: PacketDropFilter::new(dropped_family),
+            blackhole_routes,
+            suppressed_routes,
+            blackhole_cleanup: RouteCleanupList::default(),
             mtu,
         })
     }
@@ -149,18 +251,46 @@ impl InterfaceIO for TunRsInterface {
         gateway_v4: Option<IpAddr>,
         gateway_v6: Option<IpAddr>,
     ) -> Result<()> {
+        let interface_name = self
+            .name()
+            .ok_or_else(|| InterfaceError::ConfigurationFailed {
+                reason: "attempted to configure routes for interface without name".to_string(),
+            })?;
+
+        // Missing families have no tunnel gateway. Install their on-link /1
+        // routes first to minimise the post-TUN-creation leak window;
+        // PacketDropFilter then refuses to relay those packets.
+        for route in &self.blackhole_routes {
+            let target = RouteTarget::Interface(interface_name.clone());
+            match add_routes(&[*route], &target, &interface_name) {
+                Ok(()) => {
+                    self.blackhole_cleanup.record(*route);
+                    info!("Added fail-closed route {} dev {}", route, interface_name);
+                }
+                Err(e) if matches!(route, IpNet::V6(_)) && ipv6_is_disabled() => {
+                    // With no IPv6 stack there is nothing which can leak.
+                    debug!(
+                        "IPv6 is disabled; continuing without fail-closed route {}: {}",
+                        route, e
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Ordinary routes retain the existing gateway behaviour. Split-only
+        // configurations never enter the synthetic blackhole list.
         for route in routes {
+            if self.blackhole_routes.contains(route) || self.suppressed_routes.contains(route) {
+                continue;
+            }
             let gateway = match route {
                 IpNet::V4(_) => gateway_v4,
                 IpNet::V6(_) => gateway_v6,
             };
 
             if let Some(gateway) = gateway {
-                add_routes(
-                    &[*route],
-                    &RouteTarget::Gateway(gateway),
-                    self.name().as_deref().unwrap_or("utun"),
-                )?;
+                add_routes(&[*route], &RouteTarget::Gateway(gateway), &interface_name)?;
             } else {
                 return Err(InterfaceError::ConfigurationFailed {
                     reason: format!(
@@ -192,6 +322,20 @@ impl InterfaceIO for TunRsInterface {
     }
 
     fn cleanup_routes(&self, routes: &[IpNet]) -> Result<()> {
+        let blackhole_routes = self.blackhole_cleanup.take();
+        if !blackhole_routes.is_empty() {
+            let interface_name =
+                self.name()
+                    .ok_or_else(|| InterfaceError::ConfigurationFailed {
+                        reason: "attempted to clean routes for interface without name".to_string(),
+                    })?;
+            delete_routes(
+                &blackhole_routes,
+                &RouteTarget::Interface(interface_name.clone()),
+                &interface_name,
+            )?;
+            info!("Cleaned up fail-closed routes: {:?}", blackhole_routes);
+        }
         info!("Cleaned up routes: {:?}", routes);
 
         Ok(())
@@ -236,19 +380,22 @@ impl InterfaceIO for TunRsInterface {
 
     #[inline]
     async fn read_packet(&self) -> Result<Packet> {
-        let read_packet = self
-            .reader_channel
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| InterfaceError::IoError {
-                operation: "failed to receive packet from reader channel".to_string(),
-            })?;
+        loop {
+            let packet = self
+                .reader_channel
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| InterfaceError::IoError {
+                    operation: "failed to receive packet from reader channel".to_string(),
+                })?;
 
-        debug!("TUN read bytes: {}", read_packet.len());
-
-        Ok(read_packet)
+            if self.drop_filter.allows(&packet) {
+                debug!("TUN read bytes: {}", packet.len());
+                return Ok(packet);
+            }
+        }
     }
 
     #[inline]
@@ -259,30 +406,33 @@ impl InterfaceIO for TunRsInterface {
         // compound the latency feedback loop.
         let batch_size = 16;
 
-        let mut packets_buf = Vec::with_capacity(batch_size);
+        loop {
+            let mut packets_buf = Vec::with_capacity(batch_size);
+            let read_packets = self
+                .reader_channel
+                .lock()
+                .await
+                .recv_many(&mut packets_buf, batch_size)
+                .await;
 
-        let read_packets = self
-            .reader_channel
-            .lock()
-            .await
-            .recv_many(&mut packets_buf, batch_size)
-            .await;
-
-        if read_packets == 0 {
-            return Err(InterfaceError::IoError {
-                operation: "failed to receive packets from reader channel".to_string(),
+            if read_packets == 0 {
+                return Err(InterfaceError::IoError {
+                    operation: "failed to receive packets from reader channel".to_string(),
+                }
+                .into());
             }
-            .into());
+
+            let packets = packets_buf
+                .into_iter()
+                .take(read_packets)
+                .filter(|packet| self.drop_filter.allows(packet))
+                .collect::<Vec<_>>();
+
+            if !packets.is_empty() {
+                debug!("TUN read packets: {}", packets.len());
+                return Ok(packets);
+            }
         }
-
-        let packets = packets_buf
-            .into_iter()
-            .take(read_packets)
-            .collect::<Vec<_>>();
-
-        debug!("TUN read packets: {}", packets.len());
-
-        Ok(packets)
     }
 
     #[inline]
@@ -525,12 +675,52 @@ fn zeroed_bytes_mut(capacity: usize) -> BytesMut {
 
 #[cfg(test)]
 mod tests {
-    use super::addr_plan;
+    use super::{addr_plan, PacketDropFilter, RouteCleanupList};
+    use crate::network::route::IpFamily;
     use ipnet::IpNet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
+    }
+
+    fn packet(version: u8) -> crate::network::packet::Packet {
+        let mut data = vec![0u8; 40];
+        data[0] = version << 4;
+        bytes::Bytes::from(data).into()
+    }
+
+    #[test]
+    fn packet_filter_drops_only_the_untunnelled_family() {
+        let filter = PacketDropFilter::new(Some(IpFamily::Ipv6));
+        assert!(filter.allows(&packet(4)));
+        assert!(!filter.allows(&packet(6)));
+        assert!(!filter.allows(&packet(6)));
+        assert_eq!(filter.dropped(), 2);
+
+        let symmetric = PacketDropFilter::new(Some(IpFamily::Ipv4));
+        assert!(!symmetric.allows(&packet(4)));
+        assert!(symmetric.allows(&packet(6)));
+        assert_eq!(symmetric.dropped(), 1);
+    }
+
+    #[test]
+    fn packet_filter_is_inactive_for_split_routes() {
+        let filter = PacketDropFilter::new(None);
+        assert!(filter.allows(&packet(4)));
+        assert!(filter.allows(&packet(6)));
+        assert_eq!(filter.dropped(), 0);
+    }
+
+    #[test]
+    fn cleanup_list_contains_each_successful_route_once_and_drains() {
+        let cleanup = RouteCleanupList::default();
+        cleanup.record(net("::/1"));
+        cleanup.record(net("8000::/1"));
+        cleanup.record(net("::/1"));
+
+        assert_eq!(cleanup.take(), vec![net("::/1"), net("8000::/1")]);
+        assert!(cleanup.take().is_empty());
     }
 
     /// The IPv4 point-to-point destination is deliberately dropped on Windows.
@@ -640,6 +830,68 @@ mod tests {
             ))
         );
         assert_eq!(v6, None);
+    }
+
+    /// Root-only end-to-end route check in a private network namespace. The
+    /// namespace and everything in it disappear when this test thread exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, CAP_SYS_ADMIN and /dev/net/tun; run manually with --ignored"]
+    fn linux_full_tunnel_blackhole_routes_in_private_netns() {
+        use crate::network::interface::Interface;
+
+        let unshare_result = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            unshare_result,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        fn ipv6_routes() -> String {
+            let output = std::process::Command::new("ip")
+                .args(["-6", "route", "show"])
+                .output()
+                .expect("run ip -6 route");
+            assert!(
+                output.status.success(),
+                "ip -6 route failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).expect("ip route output is UTF-8")
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create current-thread runtime");
+        runtime.block_on(async {
+            let configured = vec![net("0.0.0.0/0")];
+            let interface: Interface<super::TunRsInterface> = Interface::create(
+                net("10.255.255.2/32"),
+                None,
+                1280,
+                Some("10.255.255.1".parse().unwrap()),
+                None,
+                Some("mirage6e".to_string()),
+                Some(configured),
+                None,
+            )
+            .expect("create TUN in private netns");
+
+            interface.configure().expect("apply full-tunnel plan");
+            let routes = ipv6_routes();
+            assert!(routes.contains("::/1 dev mirage6e"), "routes: {routes}");
+            assert!(routes.contains("8000::/1 dev mirage6e"), "routes: {routes}");
+
+            drop(interface);
+            let routes = ipv6_routes();
+            assert!(!routes.contains("::/1 dev mirage6e"), "routes: {routes}");
+            assert!(
+                !routes.contains("8000::/1 dev mirage6e"),
+                "routes: {routes}"
+            );
+        });
     }
 
     /// Manual probe for owner decision #5 / task requirement: does tun-rs 2.7.3

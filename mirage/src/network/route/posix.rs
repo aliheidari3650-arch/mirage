@@ -87,6 +87,36 @@ pub fn get_default_gateway() -> Result<IpAddr> {
     get_default_gateway_for("8.8.8.8".parse().unwrap())
 }
 
+/// Returns true only when the operating system has no usable IPv6 stack.
+/// Called after an IPv6 route-add failure; other routing failures remain fatal.
+pub fn ipv6_is_disabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+            .is_ok_and(|value| value.trim() == "1")
+        {
+            return true;
+        }
+        return !std::path::Path::new("/proc/sys/net/ipv6").exists();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let socket = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+        if socket >= 0 {
+            unsafe { libc::close(socket) };
+            return false;
+        }
+        return matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT)
+        );
+    }
+
+    #[allow(unreachable_code)]
+    false
+}
+
 fn get_gateway_by_exec(target: IpAddr) -> Result<RouteTarget> {
     #[cfg(target_os = "linux")]
     {

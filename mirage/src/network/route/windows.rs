@@ -257,6 +257,25 @@ pub fn get_default_gateway() -> Result<IpAddr> {
     get_default_gateway_for("1.1.1.1".parse().unwrap())
 }
 
+/// Returns true only when Windows reports that the IPv6 address family is not
+/// supported. Other route-add failures must remain fatal to avoid a leak.
+pub fn ipv6_is_disabled() -> bool {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIpForwardTable2(AF_INET6, &mut table) };
+    if !table.is_null() {
+        unsafe { FreeMibTable(table as *const _) };
+    }
+
+    match status {
+        Ok(()) => false,
+        Err(e) => super::ipv6_disabled_hresult_matches(
+            e.code(),
+            HRESULT::from_win32(50),
+            HRESULT::from_win32(10047),
+        ),
+    }
+}
+
 // --- Helper functions ---
 
 fn fill_ip_prefix(network: &IpNet, row: &mut MIB_IPFORWARD_ROW2) {

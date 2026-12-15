@@ -4,7 +4,9 @@ use std::process::exit;
 
 use clap::Parser;
 
-use mirage::config::{ClientConfig, FromPath, ServerConfig};
+use mirage::config::{
+    user_safe_config_error, ClientConfig, ConfigErrorOrigin, FromPath, ServerConfig,
+};
 use mirage::network::interface::tun_rs::TunRsInterface;
 use mirage::utils::tracing::log_subscriber;
 use mirage::Result;
@@ -87,8 +89,12 @@ async fn main() {
 // ─── Client ──────────────────────────────────────────────────────────────────
 
 async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
-    let config = ClientConfig::from_path(&config_path, &env_prefix)?;
-    config.validate()?;
+    let config = ClientConfig::from_path(&config_path, &env_prefix).map_err(|e| {
+        mirage::MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
+    })?;
+    config.validate().map_err(|e| {
+        mirage::MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
+    })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
 
     let mut client = mirage::client::MirageClient::new(config);
@@ -127,8 +133,12 @@ async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
 // ─── Server ──────────────────────────────────────────────────────────────────
 
 async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
-    let config = ServerConfig::from_path(&config_path, &env_prefix)?;
-    config.validate()?;
+    let config = ServerConfig::from_path(&config_path, &env_prefix).map_err(|e| {
+        mirage::MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
+    })?;
+    config.validate().map_err(|e| {
+        mirage::MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
+    })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
 
     let server = mirage::server::MirageServer::new(config)?;
@@ -242,7 +252,11 @@ async fn run_pin(
             // target_sni) are read from it and host/port/SNI default to the
             // config's values; an explicit host:port still wins.
             let (host, port, sni, camouflage) = if let Some(config_path) = config_path {
-                let config = ClientConfig::from_path(&config_path, "MIRAGE_")?;
+                let config = ClientConfig::from_path(&config_path, "MIRAGE_").map_err(|e| {
+                    mirage::MirageError::config_error(user_safe_config_error(
+                        &ConfigErrorOrigin::Loaded(e),
+                    ))
+                })?;
                 let (host, port) = if target.is_empty() {
                     (config.server.host.clone(), config.server.port)
                 } else {

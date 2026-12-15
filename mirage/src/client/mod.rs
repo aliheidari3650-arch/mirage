@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 
 use ipnet::IpNet;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -50,6 +50,20 @@ pub fn get_active_protocol() -> String {
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default()
+}
+
+/// Server addresses which the planned tunnel routes would capture. Windows
+/// needs a physical host exclusion for every such address a MUX factory may
+/// dial, not just the Happy Eyeballs winner.
+fn server_ips_captured_by_routes(server_ips: &[IpAddr], routes: &[IpNet]) -> Vec<IpAddr> {
+    let mut captured: Vec<_> = server_ips
+        .iter()
+        .copied()
+        .filter(|server_ip| routes.iter().any(|route| route.contains(server_ip)))
+        .collect();
+    captured.sort_unstable();
+    captured.dedup();
+    captured
 }
 
 /// Represents a Mirage client that connects to a server and relays packets between the server and a TUN interface.
@@ -85,8 +99,8 @@ impl MirageClient {
     /// Orchestrates the full connection lifecycle:
     /// 1. DNS resolution
     /// 2. TCP/TLS or QUIC connection
-    /// 3. Exclusion routes (anti-loop)
-    /// 4. Authentication
+    /// 3. Authentication and full-tunnel route planning
+    /// 4. Exclusion routes (anti-loop)
     /// 5. Interface creation + relay setup (single or MUX)
     /// 6. Shutdown handling
     pub async fn start<I: InterfaceIO, F>(
@@ -139,11 +153,33 @@ impl MirageClient {
         if let Ok(mut proto) = ACTIVE_PROTOCOL.lock() {
             *proto = protocol.to_uppercase();
         }
-        // Setup exclusion routes (server IP anti-loop on Windows + user excluded_routes)
-        let _route_guards = Self::setup_exclusion_routes(&self.config, remote_addr.ip());
-
         // 4. Authenticate
         let session = self.authenticate_connection(tls_stream).await?;
+
+        // Plan fail-closed routes before installing exclusions so a server in
+        // the otherwise untunnelled family still gets its physical host route.
+        let route_plan = crate::network::route::ClientRoutePlan::new(
+            session.client_address,
+            session.client_address_v6,
+            &self.config.network.routes,
+        );
+
+        // Include every address the MUX rotation/heal factory may dial. The
+        // primary winner alone is not enough when the pool contains another
+        // address in a family captured by the synthetic routes.
+        let mut server_ips = vec![remote_addr.ip()];
+        if self.config.transport.parallel_connections > 1 {
+            server_ips.extend(
+                self.build_pool_addrs(&resolved_addrs, remote_addr)
+                    .into_iter()
+                    .map(|addr| addr.ip()),
+            );
+        }
+        let excluded_server_ips = server_ips_captured_by_routes(&server_ips, route_plan.routes());
+
+        // Setup exclusion routes (server IP anti-loop on Windows + user excluded_routes).
+        // No TUN routes exist yet, so gateway discovery still uses the physical network.
+        let _route_guards = Self::setup_exclusion_routes(&self.config, &excluded_server_ips);
 
         // 5. Create TUN interface
         let interface: Interface<I> = Interface::create(
@@ -153,6 +189,8 @@ impl MirageClient {
             Some(session.server_address.addr()),
             session.server_address_v6.map(|n: ipnet::IpNet| n.addr()),
             self.config.network.interface_name.clone(),
+            // TunRsInterface owns the synthetic routes internally. Keeping the
+            // original list here avoids changing FFI-managed mobile settings.
             Some(self.config.network.routes.clone()),
             Some(self.config.network.dns_servers.clone()),
         )?;
@@ -218,7 +256,7 @@ impl MirageClient {
     /// On all platforms: user-configured `excluded_routes` get routing table entries.
     fn setup_exclusion_routes(
         config: &ClientConfig,
-        server_ip: std::net::IpAddr,
+        server_ips: &[IpAddr],
     ) -> Vec<crate::network::route::ExclusionRouteGuard> {
         use crate::network::route::{
             add_routes, get_gateway_for, ExclusionRouteGuard, RouteTarget,
@@ -226,64 +264,53 @@ impl MirageClient {
 
         let mut route_guards: Vec<ExclusionRouteGuard> = Vec::new();
 
-        // Windows: add server IP exclusion route (socket binding not available)
+        // Windows: add every captured server-pool host exclusion (socket
+        // binding is not available). The caller has already matched these
+        // addresses against the planned routes, including synthetic /1s.
         #[cfg(target_os = "windows")]
-        {
-            let needs_server_exclusion = config
-                .network
-                .routes
-                .iter()
-                .any(|route| route.contains(&server_ip));
+        for server_ip in server_ips.iter().copied() {
+            let server_net: ipnet::IpNet = match server_ip {
+                IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap()),
+                IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap()),
+            };
 
-            if needs_server_exclusion {
-                let server_net: ipnet::IpNet = match server_ip {
-                    std::net::IpAddr::V4(v4) => {
-                        ipnet::IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap())
-                    }
-                    std::net::IpAddr::V6(v6) => {
-                        ipnet::IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap())
+            if let Ok(target) = get_gateway_for(server_ip) {
+                let (iface, result) = match &target {
+                    RouteTarget::Gateway(_) => (
+                        "auto".to_string(),
+                        add_routes(&[server_net], &target, "auto"),
+                    ),
+                    RouteTarget::GatewayOnInterface(_, iface) | RouteTarget::Interface(iface) => {
+                        (iface.clone(), add_routes(&[server_net], &target, iface))
                     }
                 };
-
-                if let Ok(target) = get_gateway_for(server_ip) {
-                    let (iface, result) = match &target {
-                        RouteTarget::Gateway(_) => (
-                            "auto".to_string(),
-                            add_routes(&[server_net], &target, "auto"),
-                        ),
-                        RouteTarget::GatewayOnInterface(_, iface)
-                        | RouteTarget::Interface(iface) => {
-                            (iface.clone(), add_routes(&[server_net], &target, iface))
-                        }
-                    };
-                    match result {
-                        Ok(()) => {
-                            info!(
-                                "Added server IP exclusion route: {} (Windows anti-loop)",
-                                server_net
-                            );
-                            route_guards.push(ExclusionRouteGuard {
-                                network: server_net,
-                                target: target.clone(),
-                                interface: iface,
-                            });
-                        }
-                        Err(e) => {
-                            warn!("Failed to add server IP exclusion route: {}", e);
-                        }
+                match result {
+                    Ok(()) => {
+                        info!(
+                            "Added server IP exclusion route: {} (Windows anti-loop)",
+                            server_net
+                        );
+                        route_guards.push(ExclusionRouteGuard {
+                            network: server_net,
+                            target: target.clone(),
+                            interface: iface,
+                        });
                     }
-                } else {
-                    warn!(
-                        "Could not detect gateway for server IP {}. Anti-loop may fail!",
-                        server_ip
-                    );
+                    Err(e) => {
+                        warn!("Failed to add server IP exclusion route: {}", e);
+                    }
                 }
+            } else {
+                warn!(
+                    "Could not detect gateway for server IP {}. Anti-loop may fail!",
+                    server_ip
+                );
             }
         }
 
         // Suppress unused variable warning on non-Windows
         #[cfg(not(target_os = "windows"))]
-        let _ = server_ip;
+        let _ = server_ips;
 
         if config.network.excluded_routes.is_empty() {
             return route_guards;
@@ -412,5 +439,29 @@ impl MirageClient {
 
     pub fn config(&self) -> &ClientConfig {
         &self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_ips_captured_by_routes;
+    use crate::network::route::ClientRoutePlan;
+    use std::net::IpAddr;
+
+    #[test]
+    fn windows_exclusion_candidates_include_the_whole_captured_server_pool() {
+        let primary = "10.0.0.2/32".parse().unwrap();
+        let configured = ["0.0.0.0/0".parse().unwrap()];
+        let plan = ClientRoutePlan::new(primary, None, &configured);
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6_a: IpAddr = "2001:db8::10".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8::20".parse().unwrap();
+
+        let captured = server_ips_captured_by_routes(&[v6_a, v4, v6_b, v6_a], plan.routes());
+
+        assert_eq!(captured.len(), 3);
+        assert!(captured.contains(&v4));
+        assert!(captured.contains(&v6_a));
+        assert!(captured.contains(&v6_b));
     }
 }
