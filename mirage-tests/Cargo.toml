@@ -16,6 +16,8 @@ categories.workspace = true
 [dev-dependencies]
 mirage = { workspace = true }
 
+h2 = { workspace = true }
+http = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 ipnet = { workspace = true }
