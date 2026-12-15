@@ -130,17 +130,12 @@ impl TurboRuntime {
                 std::env::var("TURBO_LOG_DIR").ok(),
                 std::env::var("MIRAGE_LOG_DIR").ok(),
             );
-            let log_path = format!("{}/turbo_tunnel.log", log_dir);
-            if let Ok(log_file) = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&log_path)
-            {
+            let log_path = std::path::Path::new(&log_dir).join("turbo_tunnel.log");
+            if let Some(log_file) = open_log_file(&log_path) {
                 let subscriber = tracing_subscriber::fmt()
                     .with_env_filter(
                         tracing_subscriber::EnvFilter::try_from_default_env()
-                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
+                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                     )
                     .with_writer(std::sync::Mutex::new(log_file))
                     .with_ansi(false)
@@ -678,6 +673,47 @@ unsafe impl Send for SendPtr {}
 #[cfg(not(target_os = "android"))]
 unsafe impl Sync for SendPtr {}
 
+/// Opens the desktop tracing log securely. On Unix the open uses `O_NOFOLLOW` and mode 0600, the
+/// handle must be a regular file owned by the current euid, and permissions are tightened to 0600
+/// before the file is truncated (so a planted symlink or foreign file is never written). Returns
+/// `None` (file logging skipped) on any failure.
+#[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+fn open_log_file(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK: a planted FIFO fails with ENXIO instead of blocking start.
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        // A planted hard link to one of our own files (no protected_hardlinks
+        // on macOS) passes the uid check; refuse any file with extra links.
+        if meta.nlink() != 1 {
+            return None;
+        }
+        if meta.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
+    }
+    file.set_len(0).ok()?;
+    Some(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -688,6 +724,81 @@ mod tests {
         QuicError, RouteError, SocketError,
     };
     use turbo::TurboError;
+
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+    mod log_file {
+        use super::super::open_log_file;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        fn scratch(name: &str) -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!(
+                "turbo_ffi_logtest_{}_{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn creates_new_file_with_mode_0600() {
+            let d = scratch("new");
+            let p = d.join("a.log");
+            assert!(open_log_file(&p).is_some());
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn refuses_symlink_and_leaves_target_untouched() {
+            let d = scratch("sym");
+            let target = d.join("victim");
+            std::fs::write(&target, b"precious").unwrap();
+            let link = d.join("link.log");
+            symlink(&target, &link).unwrap();
+            assert!(open_log_file(&link).is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn refuses_hard_linked_file_and_leaves_it_untouched() {
+            let d = scratch("hard");
+            let target = d.join("victim");
+            std::fs::write(&target, b"precious").unwrap();
+            let link = d.join("hard.log");
+            std::fs::hard_link(&target, &link).unwrap();
+            assert!(open_log_file(&link).is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn refuses_fifo_without_blocking() {
+            let d = scratch("fifo");
+            let p = d.join("fifo.log");
+            let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(open_log_file(&p).is_none());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn tightens_and_truncates_existing_file() {
+            let d = scratch("old");
+            let p = d.join("b.log");
+            std::fs::write(&p, b"old contents").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(open_log_file(&p).is_some());
+            let m = std::fs::metadata(&p).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o600);
+            assert_eq!(m.len(), 0);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 
     #[test]
     fn every_turbo_error_variant_gets_a_stable_tag() {
