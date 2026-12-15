@@ -1,0 +1,28 @@
+[package]
+name = "turbo-tests"
+description = "Integration tests for Turbo VPN"
+publish = false
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+turbo-vpn = { workspace = true }
+
+h2 = { workspace = true }
+http = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ipnet = { workspace = true }
+bytes = { workspace = true }
+
+rstest = "^0.25.0"
+etherparse = "^0.18.0"
+tracing-test = { version = "^0.2.4", features = ["no-env-filter"] }

@@ -5,7 +5,7 @@ $WINTUN_URL = "https://www.wintun.net/builds/wintun-0.14.1.zip"
 $WINTUN_SHA256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
 
 if (-not $env:SKIP_BUILD) {
-    cargo build --release --bin mirage-client-gui --bin mirage-client-daemon
+    cargo build --release --bin turbo-client-gui --bin turbo-client-daemon
 }
 
 if (-not $env:SKIP_WINTUN) {

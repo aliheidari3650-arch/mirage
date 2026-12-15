@@ -3,10 +3,10 @@ ignore:
   - "**/src/bin/*"
   - "**/src/main.rs"
   # Ignore all network related code because it cannot be unit/integration tested in CI
-  - "quincy/src/network"
+  - "turbo/src/network"
   # Ignore GUI code because it cannot be unit/integration tested in CI
-  - "quincy-gui"
+  - "turbo-gui"
   # Error code is mostly utilised by GUI
-  - "quincy/src/error.rs"
+  - "turbo/src/error"
   # Command utilities
-  - "quincy/src/utils"
+  - "turbo/src/utils"

@@ -38,9 +38,9 @@ jobs:
         id: auth
         name: Authenticate to crates.io (trusted publishing)
       - name: Verify all crates can be published (dry-run)
-        run: cargo publish --locked --workspace --exclude mirage-tests --exclude mirage-ffi --dry-run
+        run: cargo publish --locked --workspace --exclude turbo-tests --exclude turbo-ffi --dry-run
       - name: Publish crates to crates.io
-        run: cargo publish --locked --workspace --exclude mirage-tests --exclude mirage-ffi
+        run: cargo publish --locked --workspace --exclude turbo-tests --exclude turbo-ffi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
@@ -63,12 +63,12 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build x86_64 Linux binaries
         run: |
-          cargo build --release --workspace --features mirage/jemalloc,mirage/offload
+          cargo build --release --workspace --features turbo-vpn/jemalloc,turbo-vpn/offload
           mkdir -p release
-          cp target/release/mirage release/
-          cp target/release/mirage-client-gui release/
-          if [ -f "target/release/mirage-client-daemon" ]; then
-            cp target/release/mirage-client-daemon release/
+          cp target/release/turbo release/
+          cp target/release/turbo-client-gui release/
+          if [ -f "target/release/turbo-client-daemon" ]; then
+            cp target/release/turbo-client-daemon release/
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload build artifacts
@@ -105,14 +105,14 @@ jobs:
           cp target/release/* release/
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          tar zcf mirage-${TAG_NAME}-linux-x86_64.tar.gz -C release .
+          tar zcf turbo-${TAG_NAME}-linux-x86_64.tar.gz -C release .
       - name: Install AppImage dependencies
         run: sudo apt-get update && sudo apt-get install -y libfuse2
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Inject version into packager config
         run: |
-          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="mirage-gui") | .version')
+          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.linux.toml
       - name: Package Linux installers
         run: cargo packager --release -c packager.linux.toml
@@ -123,9 +123,9 @@ jobs:
           mkdir -p artifacts
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          mv mirage-*.tar.gz artifacts/
-          mv target/release/*.deb artifacts/mirage-${TAG_NAME}-linux-x86_64.deb
-          mv target/release/*.AppImage artifacts/mirage-${TAG_NAME}-linux-x86_64.AppImage
+          mv turbo-*.tar.gz artifacts/
+          mv target/release/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
+          mv target/release/*.AppImage artifacts/turbo-${TAG_NAME}-linux-x86_64.AppImage
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -156,12 +156,12 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build arm64 macOS binaries
         run: |
-          cargo build --release --workspace --features mirage/jemalloc
+          cargo build --release --workspace --features turbo-vpn/jemalloc
           mkdir -p release
-          cp target/release/mirage release/
-          cp target/release/mirage-client-gui release/
-          if [ -f "target/release/mirage-client-daemon" ]; then
-            cp target/release/mirage-client-daemon release/
+          cp target/release/turbo release/
+          cp target/release/turbo-client-gui release/
+          if [ -f "target/release/turbo-client-daemon" ]; then
+            cp target/release/turbo-client-daemon release/
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload build artifacts
@@ -198,12 +198,12 @@ jobs:
           cp target/release/* release/
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          tar zcf mirage-${TAG_NAME}-macos-arm64.tar.gz -C release .
+          tar zcf turbo-${TAG_NAME}-macos-arm64.tar.gz -C release .
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Inject version into packager config
         run: |
-          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="mirage-gui") | .version')
+          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i '' "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.macos.toml
       - name: Package macOS installer
         run: cargo packager --release -c packager.macos.toml
@@ -214,8 +214,8 @@ jobs:
           mkdir -p artifacts
           TAG_NAME="${{ github.event.inputs.version_tag }}"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
-          mv mirage-*.tar.gz artifacts/
-          mv target/release/*.dmg artifacts/mirage-${TAG_NAME}-macos-arm64.dmg
+          mv turbo-*.tar.gz artifacts/
+          mv target/release/*.dmg artifacts/turbo-${TAG_NAME}-macos-arm64.dmg
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -245,10 +245,10 @@ jobs:
         run: |
           cargo build --release --workspace
           mkdir ./release
-          cp target/release/mirage.exe release/
-          cp target/release/mirage-client-gui.exe release/
-          if (Test-Path "target/release/mirage-client-daemon.exe") {
-            cp target/release/mirage-client-daemon.exe release/
+          cp target/release/turbo.exe release/
+          cp target/release/turbo-client-gui.exe release/
+          if (Test-Path "target/release/turbo-client-daemon.exe") {
+            cp target/release/turbo-client-daemon.exe release/
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload build artifacts
@@ -288,12 +288,12 @@ jobs:
           cp target/release/* release/
           $TAG_NAME = "${{ github.event.inputs.version_tag }}"
           if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = "${{ github.ref_name }}" }
-          Compress-Archive -Path release/* -DestinationPath mirage-$TAG_NAME-windows-x86_64.zip
+          Compress-Archive -Path release/* -DestinationPath turbo-$TAG_NAME-windows-x86_64.zip
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Inject version into packager config
         run: |
-          $VERSION = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object { $_.name -eq "mirage-gui" } | Select-Object -ExpandProperty version
+          $VERSION = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object { $_.name -eq "turbo-vpn-gui" } | Select-Object -ExpandProperty version
           (Get-Content packager.windows.toml) -replace 'version = "0.0.0"', "version = `"$VERSION`"" | Set-Content packager.windows.toml
       - name: Package Windows installer
         run: cargo packager --release -c packager.windows.toml
@@ -305,8 +305,8 @@ jobs:
           mkdir artifacts
           $TAG_NAME = "${{ github.event.inputs.version_tag }}"
           if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = "${{ github.ref_name }}" }
-          Move-Item mirage-*-windows-x86_64.zip artifacts/
-          Move-Item target/release/*-setup.exe artifacts/mirage-$TAG_NAME-windows-x86_64-setup.exe
+          Move-Item turbo-*-windows-x86_64.zip artifacts/
+          Move-Item target/release/*-setup.exe artifacts/turbo-$TAG_NAME-windows-x86_64-setup.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -324,6 +324,9 @@ jobs:
     name: Build Docker image
     if: github.event_name == 'release' && inputs.skip_docker != true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -331,10 +334,11 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         name: Set up Docker Buildx
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        name: Login to Docker Hub
+        name: Login to GitHub Container Registry
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         name: Build and push
         with:
@@ -343,5 +347,5 @@ jobs:
           build-args: |
             FEATURES=jemalloc,offload
           tags: |
-            ${{ vars.DOCKERHUB_USERNAME }}/mirage:${{ github.ref_name }}
-            ${{ vars.DOCKERHUB_USERNAME }}/mirage:latest
+            ghcr.io/aliheidari3650-arch/turbo-vpn:${{ github.ref_name }}
+            ghcr.io/aliheidari3650-arch/turbo-vpn:latest

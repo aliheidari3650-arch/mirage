@@ -2,5 +2,5 @@
 # Build the GUI/daemon binaries with explicit features (mirrors release.yaml).
 # Blanket feature flags are intentionally avoided: they silently pull in unrelated features.
 if [ -z "$SKIP_BUILD" ]; then
-    cargo build --release -p mirage-gui --features mirage/jemalloc,mirage/offload --bin mirage-client-gui --bin mirage-client-daemon
+    cargo build --release -p turbo-vpn-gui --features turbo-vpn/jemalloc,turbo-vpn/offload --bin turbo-client-gui --bin turbo-client-daemon
 fi

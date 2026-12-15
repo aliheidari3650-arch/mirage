@@ -1,0 +1,47 @@
+[package]
+name = "turbo-ffi"
+description = "C FFI library for Turbo VPN — enables Apple (macOS/iOS) native integration"
+# Apple-only staticlib; no crates.io metadata and not intended for publication.
+publish = false
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "turbo_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+turbo-vpn = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ipnet = { workspace = true }
+serde_json = { workspace = true }
+figment = { workspace = true }
+bytes = { workspace = true }
+# Comment-preserving edits of `camouflage.server_pins` in a TOML config
+# (turbo_insert_pin). Same version as turbo-gui's toml_pins module.
+toml_edit = "0.22"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Hand-written JNI layer (design decision §4) and the injected-TUN-fd device.
+jni = { workspace = true }
+tun-rs = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# fcntl(F_DUPFD_CLOEXEC) for the Android TUN fd ownership rule.
+libc = { workspace = true }
+
+[dev-dependencies]
+# Loopback TLS acceptor for the turbo_fetch_server_pin unit tests.
+boring = { workspace = true }
+tokio-boring = { workspace = true }
+# Host spike: does tun-rs `AsyncDevice::from_fd` accept an injected fd?
+tun-rs = { workspace = true }
+
+[build-dependencies]
+cbindgen = "0.27"
+cc = "1"

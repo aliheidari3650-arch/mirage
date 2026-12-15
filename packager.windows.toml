@@ -1,22 +1,20 @@
-# TODO(owner): Confirm `publisher`, `identifier` (bundle identifier) and the
-# optional NSIS `company` field with the project owner. They cannot be derived
-# from repository metadata; no company value has been invented here.
+# Optional NSIS `company` field is omitted (not set in repository metadata).
 name = "windows"
-product_name = "Mirage"
+product_name = "Turbo"
 version = "0.0.0"
-identifier = "rs.mirage.mirage"
+identifier = "com.mciart.turbo"
 description = "QUIC-based VPN"
 long_description = "A modern, fast VPN built on the QUIC protocol for secure and reliable connections."
-homepage = "https://github.com/mciart/mirage"
+homepage = "https://github.com/aliheidari3650-arch/mirage"
 authors = ["mciart"]
-publisher = "mirage-rs"
+publisher = "mciart"
 copyright = "Licensed under AGPL-3.0. See LICENCE file."
 license_file = "LICENCE"
 before_packaging_command = "PowerShell -NoProfile -ExecutionPolicy Bypass -File resources/scripts/package_windows.ps1"
 icons = ["resources/common/icon.ico"]
 binaries = [
-    { path = "mirage-client-gui", main = true },
-    { path = "mirage-client-daemon", main = false }
+    { path = "turbo-client-gui", main = true },
+    { path = "turbo-client-daemon", main = false }
 ]
 resources = ["target/release/wintun.dll"]
 out_dir = "target/release"

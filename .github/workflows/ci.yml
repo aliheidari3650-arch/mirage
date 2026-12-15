@@ -50,22 +50,22 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: mirage-linux-x64
+            artifact_name: turbo-linux-x64
             use_cross: false
             cmd: cargo
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            artifact_name: mirage-linux-aarch64
+            artifact_name: turbo-linux-aarch64
             use_cross: true
             cmd: cross
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: mirage-windows-x64
+            artifact_name: turbo-windows-x64
             use_cross: false
             cmd: cargo
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact_name: mirage-macos-arm64
+            artifact_name: turbo-macos-arm64
             use_cross: false
             cmd: cargo
 
@@ -102,13 +102,13 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Build Release
-        run: ${{ matrix.cmd }} build --release --verbose --target ${{ matrix.target }} -p mirage
+        run: ${{ matrix.cmd }} build --release --verbose --target ${{ matrix.target }} -p turbo-vpn
 
       - name: Prepare Artifacts (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/mirage dist/
+          cp target/${{ matrix.target }}/release/turbo dist/
           cp examples/client.toml dist/client-example.toml
           cp examples/server.toml dist/server-example.toml
 
@@ -116,7 +116,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           mkdir dist
-          copy target\${{ matrix.target }}\release\mirage.exe dist\
+          copy target\${{ matrix.target }}\release\turbo.exe dist\
           copy examples\client.toml dist\client-example.toml
           copy examples\server.toml dist\server-example.toml
 

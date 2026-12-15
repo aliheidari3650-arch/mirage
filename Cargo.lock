@@ -2739,116 +2739,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mirage"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "async-trait",
- "boring",
- "bytes",
- "chacha20poly1305",
- "clap",
- "dashmap",
- "figment",
- "futures",
- "h2",
- "hex",
- "hkdf",
- "hmac",
- "http",
- "ipnet",
- "jemallocator",
- "libc",
- "nu-ansi-term",
- "quinn-jls",
- "rand 0.8.5",
- "rand_core 0.6.4",
- "rpassword",
- "rustls-jls",
- "rustls-native-certs",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2",
- "socket2 0.6.1",
- "subtle",
- "tempfile",
- "thiserror 2.0.17",
- "tokio",
- "tokio-boring",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "tun-rs",
- "webpki-roots",
- "windows 0.52.0",
- "wintun-bindings",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "mirage-ffi"
-version = "0.1.0"
-dependencies = [
- "boring",
- "bytes",
- "cbindgen",
- "cc",
- "figment",
- "ipnet",
- "jni",
- "libc",
- "mirage",
- "serde_json",
- "tokio",
- "tokio-boring",
- "toml_edit 0.22.27",
- "tracing",
- "tracing-subscriber",
- "tun-rs",
-]
-
-[[package]]
-name = "mirage-gui"
-version = "0.1.0"
-dependencies = [
- "clap",
- "dashmap",
- "embed-resource",
- "iced",
- "ipnet",
- "mirage",
- "nu-ansi-term",
- "privesc",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.17",
- "tokio",
- "toml_edit 0.22.27",
- "tracing",
- "tracing-subscriber",
- "winresource",
-]
-
-[[package]]
-name = "mirage-tests"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "etherparse",
- "h2",
- "http",
- "ipnet",
- "mirage",
- "rstest",
- "tokio",
- "tracing",
- "tracing-test",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.7.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5393,6 +5283,116 @@ dependencies = [
  "rand 0.9.2",
  "sha1",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "turbo-ffi"
+version = "0.1.0"
+dependencies = [
+ "boring",
+ "bytes",
+ "cbindgen",
+ "cc",
+ "figment",
+ "ipnet",
+ "jni",
+ "libc",
+ "serde_json",
+ "tokio",
+ "tokio-boring",
+ "toml_edit 0.22.27",
+ "tracing",
+ "tracing-subscriber",
+ "tun-rs",
+ "turbo-vpn",
+]
+
+[[package]]
+name = "turbo-tests"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "etherparse",
+ "h2",
+ "http",
+ "ipnet",
+ "rstest",
+ "tokio",
+ "tracing",
+ "tracing-test",
+ "turbo-vpn",
+]
+
+[[package]]
+name = "turbo-vpn"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "boring",
+ "bytes",
+ "chacha20poly1305",
+ "clap",
+ "dashmap",
+ "figment",
+ "futures",
+ "h2",
+ "hex",
+ "hkdf",
+ "hmac",
+ "http",
+ "ipnet",
+ "jemallocator",
+ "libc",
+ "nu-ansi-term",
+ "quinn-jls",
+ "rand 0.8.5",
+ "rand_core 0.6.4",
+ "rpassword",
+ "rustls-jls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2 0.6.1",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "tokio-boring",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "tun-rs",
+ "webpki-roots",
+ "windows 0.52.0",
+ "wintun-bindings",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "turbo-vpn-gui"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "dashmap",
+ "embed-resource",
+ "iced",
+ "ipnet",
+ "nu-ansi-term",
+ "privesc",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "tokio",
+ "toml_edit 0.22.27",
+ "tracing",
+ "tracing-subscriber",
+ "turbo-vpn",
+ "winresource",
 ]
 
 [[package]]

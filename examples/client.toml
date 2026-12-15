@@ -1,7 +1,7 @@
 # ========== 服务器 ==========
 [server]
 # 服务器地址 (域名或 IP)
-host = "mirage"
+host = "vpn.example.com"
 # 服务器端口 (默认: 443)
 port = 443
 
@@ -12,9 +12,9 @@ port = 443
 
 # ========== 认证 ==========
 [authentication]
-# 认证使用的用户名（请通过 mirage users --add 在服务端创建真实用户）
+# 认证使用的用户名（请通过 turbo users --add 在服务端创建真实用户）
 username = "CHANGE_ME_USERNAME"
-# 认证使用的密码（请通过 mirage users --add 在服务端创建真实用户）
+# 认证使用的密码（请通过 turbo users --add 在服务端创建真实用户）
 password = "CHANGE_ME_PASSWORD"
 # 信任的证书文件路径列表（服务器证书或自签名 CA）
 # trusted_certificate_paths = ["examples/cert/server_cert.pem"]
@@ -42,7 +42,7 @@ parallel_connections = 1
 dual_stack = false
 # 自定义 SNI (Server Name Indication) — 仅用于指定连接的域名，不改变信任模式
 # 如果指定，将使用此域名进行 TLS/QUIC 握手，而不是 server.host 中的地址
-# 注意: 在 mirage 模式下 TLS 仍使用 camouflage.target_sni 并校验证书 pin；
+# 注意: 在 turbo 模式下 TLS 仍使用 camouflage.target_sni 并校验证书 pin；
 #       sni / websocket.host / grpc.authority 都不会切换信任模式
 # sni = "www.example.com"
 # 仅供测试：禁用 TLS 证书验证（适用于自签名证书）
@@ -72,25 +72,25 @@ port_hopping_interval_s = 0
 # 客户端用标准 WebPKI 校验该 CDN 主机 (PEER + hostname)，不使用服务器 pin、
 # 不发送伪装 session id。警告: CDN 终止 TLS 后能看到认证交换 (用户名/密码)。
 # cdn = false (默认) 时信任模式只由 camouflage.mode 决定，与 TCP 完全一致:
-# mirage = pin + session id；none = 普通 WebPKI。sni/host/authority 的名字
+# turbo = pin + session id；none = 普通 WebPKI。sni/host/authority 的名字
 # 差异不会改变信任模式。
 
 # ========== 伪装层 ==========
 [camouflage]
-# 伪装模式: "none" (标准 TLS) 或 "mirage" (SNI 伪装 + 反主动探测)
-mode = "mirage"
+# 伪装模式: "none" (标准 TLS) 或 "turbo" (SNI 伪装 + 反主动探测)
+mode = "turbo"
 # 伪装目标 SNI (必须与 Server 一致)
 target_sni = "www.microsoft.com"
 # 伪装认证共享密钥 (必须与 Server 一致，至少 32 字节)
 # Shared camouflage secret (>= 32 bytes, must match the server).
-# Required for mode = "mirage" with tcp or cdn = false websocket/grpc.
+# Required for mode = "turbo" with tcp or cdn = false websocket/grpc.
 # Generate: openssl rand -hex 32
 # secret = "<output of: openssl rand -hex 32>"
 # 服务器证书公钥指纹 (HPKP 格式: "sha256/<base64>")
-# mode = "mirage" 且使用 tcp / (cdn = false 的) websocket/grpc 传输、
+# mode = "turbo" 且使用 tcp / (cdn = false 的) websocket/grpc 传输、
 # insecure = false 时必须配置至少一个 pin，否则无法防御中间人攻击。
-# 所有 mirage 流协议都显式 cdn = true 时不需要 pin (改由 WebPKI 校验 CDN)。
-# 在服务器上运行 `mirage pin --cert <证书文件>` 获取，例如:
+# 所有 turbo 流协议都显式 cdn = true 时不需要 pin (改由 WebPKI 校验 CDN)。
+# 在服务器上运行 `turbo pin --cert <证书文件>` 获取，例如:
 # server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
 # 服务器更换密钥时可同时保留新旧两个 pin (密钥轮换):
 # server_pins = ["sha256/new-pin-base64==", "sha256/old-pin-base64=="]
@@ -170,7 +170,7 @@ excluded_routes = [
 ]
 # 指定本地 TUN 网卡名称 (例如 "tun0" 或 "utun3")
 # 不填则由系统自动分配
-# interface_name = "mirage0"
+# interface_name = "turbo0"
 # 隧道使用的 DNS 服务器
 dns_servers = [
     "1.1.1.1",

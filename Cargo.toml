@@ -1,5 +1,5 @@
 [workspace]
-members = ["mirage", "mirage-gui", "mirage-ffi", "mirage-tests"]
+members = ["turbo", "turbo-gui", "turbo-ffi", "turbo-tests"]
 resolver = "2"
 
 [workspace.package]
@@ -9,14 +9,13 @@ license = "AGPL-3.0-or-later"
 readme = "README.md"
 edition = "2021"
 rust-version = "1.80"
-homepage = "https://github.com/mciart/mirage"
-repository = "https://github.com/mciart/mirage"
-keywords = ["vpn", "reality", "tls", "tunnel", "networking", "tokio"]
+repository = "https://github.com/aliheidari3650-arch/mirage"
+keywords = ["vpn", "reality", "tls", "tunnel", "networking"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 # Internal crates
-mirage = { path = "mirage", version = "0.1.0" }
+turbo-vpn = { path = "turbo", version = "0.1.0" }
 
 
 # BoringSSL TLS (Chrome fingerprint)

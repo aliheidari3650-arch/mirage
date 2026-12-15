@@ -1,8 +1,8 @@
-# Mirage users file (template).
+# Turbo users file (template).
 # Each entry has the form: <username>:<argon2id-password-hash>
 # No credentials are hardcoded in this file.
 #
-# To create or add a user, run: mirage users --add <path>
-# For example: mirage users --add /etc/mirage/users  (keep real user files outside the repository)
+# To create or add a user, run: turbo users --add <path>
+# For example: turbo users --add /etc/turbo/users  (keep real user files outside the repository)
 #
 # <username>:<argon2id-password-hash>
