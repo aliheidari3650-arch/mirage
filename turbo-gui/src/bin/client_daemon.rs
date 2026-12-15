@@ -31,6 +31,10 @@ pub struct Args {
     pub socket_path: PathBuf,
     #[arg(long)]
     pub log_path: PathBuf,
+    /// Uid of the unprivileged GUI user whose directory holds the log; the
+    /// root daemon accepts a log directory/file owned by this uid.
+    #[arg(long)]
+    pub log_owner_uid: Option<u32>,
     #[arg(long, default_value = "TURBO_")]
     pub env_prefix: String,
     #[arg(long, default_value = "info")]
@@ -597,7 +601,7 @@ impl Clone for ClientDaemon {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    initialize_logging(&args.log_level, &args.log_path);
+    initialize_logging(&args.log_level, &args.log_path, args.log_owner_uid);
 
     use turbo_gui::validation;
     validation::validate_instance_name(&args.instance_name)?;
@@ -614,28 +618,37 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn initialize_logging(log_level: &str, log_path: &Path) {
+fn initialize_logging(log_level: &str, log_path: &Path, log_owner_uid: Option<u32>) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
 
     #[cfg(unix)]
-    let opened = turbo_gui::ipc::open_log_file_safely(log_path);
+    let opened = turbo_gui::ipc::open_log_file_safely_for(log_path, log_owner_uid);
     #[cfg(not(unix))]
     let opened = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path);
 
-    if let Ok(log_file) = opened {
-        tracing_subscriber::fmt()
+    #[cfg(not(unix))]
+    let _ = log_owner_uid;
+
+    match opened {
+        Ok(log_file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
             .with_writer(log_file)
-            .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .init();
+            .init(),
+        Err(e) => {
+            // Visible, not silent: logs go to stderr instead of the file.
+            eprintln!(
+                "warning: cannot open log file {}: {e}; logging to stderr",
+                log_path.display()
+            );
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .init();
+        }
     }
 }
 

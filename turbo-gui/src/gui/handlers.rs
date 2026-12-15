@@ -1109,10 +1109,17 @@ mod tests {
     #[test]
     fn client_config_template_matches_example() {
         // The GUI template is a copy of the workspace example; it lives in
-        // the crate so the published package builds on its own.
+        // the crate so the published package builds on its own. The workspace
+        // example is not part of the packaged crate, so the comparison only
+        // runs inside the repository checkout.
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+        if !examples.is_dir() {
+            return;
+        }
+        let example = std::fs::read_to_string(examples.join("client.toml"))
+            .expect("examples/client.toml must be readable in a repository checkout");
         assert_eq!(
-            CLIENT_CONFIG_TEMPLATE,
-            include_str!("../../../examples/client.toml"),
+            CLIENT_CONFIG_TEMPLATE, example,
             "turbo-gui/resources/client.toml must stay identical to examples/client.toml"
         );
     }

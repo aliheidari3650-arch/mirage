@@ -15,6 +15,7 @@ use turbo::Result;
 #[derive(Parser)]
 #[command(
     name = "turbo",
+    version,
     about = "Turbo VPN - Stealth L3 VPN with Camouflage and Traffic Obfuscation"
 )]
 enum Cli {
@@ -147,6 +148,19 @@ async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 
+/// Rejects usernames that would corrupt the `username:hash\n` users file format.
+fn validate_username(username: &str) -> Result<()> {
+    if username.is_empty() {
+        return Err(turbo::TurboError::config_error("Username cannot be empty"));
+    }
+    if username.contains(':') || username.chars().any(char::is_control) {
+        return Err(turbo::TurboError::config_error(
+            "Username cannot contain ':' or control characters (including newlines)",
+        ));
+    }
+    Ok(())
+}
+
 fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
     use argon2::password_hash::SaltString;
     use argon2::{Argon2, PasswordHasher};
@@ -155,6 +169,7 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
     use rpassword::prompt_password;
     use turbo::users_file::{load_users_file, save_users_file, User};
     use turbo::TurboError;
+    use zeroize::Zeroizing;
 
     fn prompt_username() -> Result<String> {
         let mut username = String::new();
@@ -164,7 +179,7 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
         Ok(username.trim_end().to_owned())
     }
 
-    fn hash_password(password: String) -> Result<String> {
+    fn hash_password(password: Zeroizing<String>) -> Result<String> {
         let argon = Argon2::default();
         let salt = SaltString::generate(&mut OsRng);
         let password_hash = argon
@@ -175,13 +190,21 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
 
     fn add_user(users: DashMap<String, User>) -> Result<DashMap<String, User>> {
         let username = prompt_username()?;
-        let password = prompt_password(format!("Enter password for user '{username}': "))?;
-        let password_again = prompt_password(format!("Confirm password for user '{username}': "))?;
+        validate_username(&username)?;
+        let password = Zeroizing::new(prompt_password(format!(
+            "Enter password for user '{username}': "
+        ))?);
+        let password_again = Zeroizing::new(prompt_password(format!(
+            "Confirm password for user '{username}': "
+        ))?);
 
-        if password != password_again {
+        if password.as_str() != password_again.as_str() {
+            drop(password);
+            drop(password_again);
             eprintln!("Passwords do not match");
             exit(1);
         }
+        drop(password_again);
 
         let password_hash = hash_password(password)?;
         users.insert(username.clone(), User::new(username, password_hash));
@@ -382,9 +405,20 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_host_port, Cli};
+    use super::{parse_host_port, validate_username, Cli};
     use clap::Parser;
     use std::path::PathBuf;
+
+    #[test]
+    fn validate_username_rejects_format_delimiters() {
+        assert!(validate_username("alice").is_ok());
+        assert!(validate_username("user_1-2.3").is_ok());
+        for bad in [
+            "", "a:b", ":a", "a:", "a\nb", "a\rb", "\n", "\r", "a\tb", "a\0b",
+        ] {
+            assert!(validate_username(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     #[test]
     fn fetch_accepts_a_bare_flag_with_a_config() {

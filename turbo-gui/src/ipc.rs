@@ -28,9 +28,262 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
+
+/// Windows named-pipe hardening: restrictive DACL, remote clients rejected,
+/// first-instance semantics and peer identity checks (see the module docs on
+/// each function).
+#[cfg(windows)]
+mod winsec {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, PSID};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// Well-known SID of the LocalSystem account.
+    const SYSTEM_SID: &str = "S-1-5-18";
+    /// Well-known SID of BUILTIN\Administrators.
+    const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    /// `SECURITY_IDENTIFICATION`: the pipe server may identify the client but
+    /// never impersonate it.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    /// Named-pipe path (`\\.\pipe\<name>`) for an IPC socket path.
+    pub fn pipe_path_for(socket_path: &std::path::Path) -> io::Result<String> {
+        let name = socket_path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "IPC path has no file name")
+        })?;
+        Ok(format!(r"\\.\pipe\{}", name.to_string_lossy()))
+    }
+
+    fn to_io(e: windows::core::Error) -> io::Error {
+        io::Error::other(e)
+    }
+
+    /// Closes a process or token handle on drop.
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by a successful Win32 call and is
+            // owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// String form of the user SID in an access token.
+    fn token_user_sid(token: HANDLE) -> io::Result<String> {
+        // SAFETY: all pointers passed below refer to live local buffers whose
+        // sizes are passed alongside them; the SID string allocated by
+        // ConvertSidToStringSidW is released with LocalFree.
+        unsafe {
+            let mut needed = 0u32;
+            // Fails with ERROR_INSUFFICIENT_BUFFER and reports the size.
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // u64 elements keep the buffer aligned for TOKEN_USER.
+            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+            .map_err(to_io)?;
+            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            sid_to_string(user.User.Sid)
+        }
+    }
+
+    /// String form of a SID.
+    ///
+    /// # Safety
+    /// `sid` must point to a valid SID.
+    unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
+        let mut sid_str = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut sid_str).map_err(to_io)?;
+        let result = sid_str.to_string();
+        let _ = LocalFree(HLOCAL(sid_str.0.cast()));
+        result.map_err(io::Error::other)
+    }
+
+    /// Owner SID of a kernel object (here: the pipe), read from its handle.
+    /// Unlike a process-token query, this works even when the pipe is served
+    /// by an elevated or SYSTEM process.
+    fn object_owner_sid(handle: HANDLE) -> io::Result<String> {
+        // SAFETY: `handle` is valid for the call; the returned security
+        // descriptor (which owns the SID memory) is freed with LocalFree
+        // after the SID has been converted to a string.
+        unsafe {
+            let mut owner = PSID::default();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+            .map_err(to_io)?;
+            let result = sid_to_string(owner);
+            let _ = LocalFree(HLOCAL(descriptor.0));
+            result
+        }
+    }
+
+    /// SID string of the user running the current process.
+    pub fn current_user_sid() -> io::Result<String> {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+        // closing; the token handle is owned by `Handle`.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(to_io)?;
+            let token = Handle(token);
+            token_user_sid(token.0)
+        }
+    }
+
+    fn process_user_sid(pid: u32) -> io::Result<String> {
+        // SAFETY: handles are owned by `Handle` guards and closed on drop.
+        unsafe {
+            let process =
+                Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(to_io)?);
+            let mut token = HANDLE::default();
+            OpenProcessToken(process.0, TOKEN_QUERY, &mut token).map_err(to_io)?;
+            let token = Handle(token);
+            token_user_sid(token.0)
+        }
+    }
+
+    fn check_peer_sid(sid: &str, own_sid: &str, what: &str) -> io::Result<()> {
+        if sid == own_sid || sid == SYSTEM_SID {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing IPC {what}: unexpected user SID {sid}"),
+            ))
+        }
+    }
+
+    /// Verifies that the process on the client end of `server` runs as the
+    /// current user or LocalSystem.
+    pub fn verify_client(server: &NamedPipeServer, own_sid: &str) -> io::Result<()> {
+        let mut pid = 0u32;
+        // SAFETY: the raw handle is valid for the lifetime of `server`.
+        unsafe {
+            GetNamedPipeClientProcessId(HANDLE(server.as_raw_handle() as isize), &mut pid)
+                .map_err(to_io)?;
+        }
+        check_peer_sid(&process_user_sid(pid)?, own_sid, "client")
+    }
+
+    /// Verifies who serves the pipe (guards against a squatted pipe name).
+    ///
+    /// The pipe object's owner is read from the client handle and must be the
+    /// current user, LocalSystem or BUILTIN\Administrators (an elevated
+    /// daemon's default owner). A non-elevated client usually cannot open the
+    /// elevated server's process token, so the token check is only a fallback
+    /// for when the owner cannot be read.
+    fn verify_server(client: &NamedPipeClient, own_sid: &str) -> io::Result<()> {
+        let handle = HANDLE(client.as_raw_handle() as isize);
+        match object_owner_sid(handle) {
+            // A pipe created by an elevated daemon is owned by
+            // BUILTIN\Administrators by default, so that owner must be
+            // accepted. Consequence: any administrator can serve this pipe to
+            // the GUI; the pipe's DACL still limits who can connect to it.
+            Ok(owner) if owner == ADMINISTRATORS_SID => Ok(()),
+            Ok(owner) => check_peer_sid(&owner, own_sid, "server"),
+            // Fallback only: a non-elevated client usually cannot open the
+            // token of an elevated server, so this typically fails there.
+            Err(_) => {
+                let mut pid = 0u32;
+                // SAFETY: the raw handle is valid for the lifetime of `client`.
+                unsafe {
+                    GetNamedPipeServerProcessId(handle, &mut pid).map_err(to_io)?;
+                }
+                check_peer_sid(&process_user_sid(pid)?, own_sid, "server")
+            }
+        }
+    }
+
+    /// Opens the pipe without allowing the server to impersonate us, then
+    /// checks who is serving it.
+    pub fn open_client(pipe_path: &str) -> io::Result<NamedPipeClient> {
+        let own_sid = current_user_sid()?;
+        let client = ClientOptions::new()
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(pipe_path)?;
+        verify_server(&client, &own_sid)?;
+        Ok(client)
+    }
+
+    /// Creates one pipe instance whose DACL grants access only to SYSTEM and
+    /// `user_sid`, rejecting remote clients. `first` requests first-instance
+    /// semantics, which fail if another process already owns the pipe name.
+    pub fn create_instance(
+        pipe_path: &str,
+        user_sid: &str,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
+        // Protected DACL: GENERIC_ALL for SYSTEM and the current user only.
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{user_sid})");
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the returned
+        // descriptor is released with LocalFree after the pipe is created
+        // (CreateNamedPipe copies the descriptor).
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                1, // SDDL_REVISION_1
+                &mut descriptor,
+                None,
+            )
+            .map_err(to_io)?;
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: BOOL(0),
+            };
+            let result = ServerOptions::new()
+                .first_pipe_instance(first)
+                .access_inbound(true)
+                .access_outbound(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(
+                    pipe_path,
+                    (&mut attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                );
+            let _ = LocalFree(HLOCAL(descriptor.0));
+            result
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionMetrics {
@@ -86,6 +339,12 @@ pub struct IpcServer {
     listener: UnixListener,
     #[cfg(windows)]
     pipe_path: String,
+    /// SID of the user running this process; the only non-SYSTEM peer allowed.
+    #[cfg(windows)]
+    user_sid: String,
+    /// Listening instance waiting for the next client.
+    #[cfg(windows)]
+    pending: tokio::sync::Mutex<Option<NamedPipeServer>>,
 }
 
 impl IpcServer {
@@ -129,12 +388,17 @@ impl IpcServer {
 
         #[cfg(windows)]
         {
-            let pipe_path = format!(
-                r"\\.\pipe\{}",
-                socket_path.file_name().unwrap().to_string_lossy()
-            );
-            info!("IPC server will listen on: {}", pipe_path);
-            Ok(Self { pipe_path })
+            let pipe_path = winsec::pipe_path_for(socket_path)?;
+            let user_sid = winsec::current_user_sid()?;
+            // First-instance semantics: fail if the name is already taken, so
+            // a squatter cannot pose as the server.
+            let first = winsec::create_instance(&pipe_path, &user_sid, true)?;
+            info!("IPC server listening on: {}", pipe_path);
+            Ok(Self {
+                pipe_path,
+                user_sid,
+                pending: tokio::sync::Mutex::new(Some(first)),
+            })
         }
     }
 
@@ -158,13 +422,30 @@ impl IpcServer {
 
         #[cfg(windows)]
         {
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .access_inbound(true)
-                .reject_remote_clients(true)
-                .create(&self.pipe_path)?;
-            server.connect().await?;
-            Ok(IpcConnection::new_windows_server(server))
+            loop {
+                let server = match self.pending.lock().await.take() {
+                    Some(server) => server,
+                    None => winsec::create_instance(&self.pipe_path, &self.user_sid, false)?,
+                };
+                if let Err(e) = server.connect().await {
+                    // One failed connect must not end the accept loop; the
+                    // broken instance is dropped and replaced on the next turn.
+                    warn!("IPC pipe connect failed: {e}");
+                    // Avoid spinning when the failure is deterministic.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                // Queue the next listening instance before serving this one.
+                *self.pending.lock().await = Some(winsec::create_instance(
+                    &self.pipe_path,
+                    &self.user_sid,
+                    false,
+                )?);
+                match winsec::verify_client(&server, &self.user_sid) {
+                    Ok(()) => return Ok(IpcConnection::new_windows_server(server)),
+                    Err(e) => warn!("Rejecting IPC peer: {e}"),
+                }
+            }
         }
     }
 }
@@ -201,11 +482,8 @@ impl IpcClient {
 
         #[cfg(windows)]
         {
-            let pipe_path = format!(
-                r"\\.\pipe\{}",
-                socket_path.file_name().unwrap().to_string_lossy()
-            );
-            let stream = ClientOptions::new().open(&pipe_path)?;
+            let pipe_path = winsec::pipe_path_for(socket_path)?;
+            let stream = winsec::open_client(&pipe_path)?;
             let connection = IpcConnection::new_windows_client(stream);
             Ok(Self { connection })
         }
@@ -289,8 +567,8 @@ impl IpcConnection {
     /// Connects to an IPC server at the given path.
     #[cfg(windows)]
     pub async fn connect(path: &Path) -> Result<Self> {
-        let pipe_name = path.to_string_lossy();
-        let client = ClientOptions::new().open(&*pipe_name)?;
+        let pipe_path = winsec::pipe_path_for(path)?;
+        let client = winsec::open_client(&pipe_path)?;
         Ok(Self::new_windows_client(client))
     }
 
@@ -407,20 +685,91 @@ fn verify_socket_owner(socket_path: &Path) -> Result<u32> {
 /// single link owned by root or the current user.
 #[cfg(unix)]
 pub fn open_log_file_safely(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
-    let meta = file.metadata()?;
+    open_log_file_safely_for(path, None)
+}
+
+/// Whether a log directory or file owned by `owner` is acceptable: root, the
+/// current effective user, or the (GUI) user the elevated daemon logs for.
+#[cfg(unix)]
+pub(crate) fn log_owner_acceptable(owner: u32, euid: u32, log_owner_uid: Option<u32>) -> bool {
+    owner == 0 || owner == euid || log_owner_uid == Some(owner)
+}
+
+/// Like [`open_log_file_safely`], additionally accepting directories and
+/// files owned by `log_owner_uid`. The elevated daemon runs as root but its
+/// log lives in the unprivileged GUI user's directory, so the GUI passes its
+/// uid on the daemon command line.
+#[cfg(unix)]
+pub fn open_log_file_safely_for(path: &Path, log_owner_uid: Option<u32>) -> io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
     let deny = |why: &str| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing log file {}: {why}", path.display()),
         )
     };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| deny("path has no file name"))?;
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| deny("path contains a NUL byte"))?;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| deny("path contains a NUL byte"))?;
+
+    // Open the parent directory itself without following a symlink in its
+    // last component, vet the *opened* directory (not a re-resolved path),
+    // and create/open the log relative to that fd so nothing can be swapped
+    // in between the checks and the open.
+    // SAFETY: c_parent is a valid NUL-terminated path.
+    let dir_fd = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: dir_fd is a freshly opened descriptor owned by nobody else.
+    let dir = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let dir_meta = fs::File::from(dir.try_clone()?).metadata()?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(deny("parent is not a directory"));
+    }
+    if !log_owner_acceptable(dir_meta.uid(), effective_uid(), log_owner_uid) {
+        return Err(deny("parent directory owned by another user"));
+    }
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(deny("parent directory is writable by group or others"));
+    }
+
+    // SAFETY: dir and c_name are valid for the duration of the call.
+    let raw = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_APPEND
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_NOCTTY
+                | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a freshly opened descriptor owned by nobody else.
+    let file = unsafe { fs::File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(deny("not a regular file"));
     }
@@ -430,9 +779,10 @@ pub fn open_log_file_safely(path: &Path) -> io::Result<fs::File> {
     // Root-owned 0600 when the elevated daemon creates it: read it with sudo.
     // (Handing ownership to the GUI user is deliberately not done: choosing
     // the chown target from a re-resolved path is racy.)
-    if meta.uid() != 0 && meta.uid() != effective_uid() {
+    if !log_owner_acceptable(meta.uid(), effective_uid(), log_owner_uid) {
         return Err(deny("owned by another user"));
     }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -683,14 +1033,43 @@ mod tests {
             assert!(open_log_file_safely(&link).is_err());
 
             let fifo = base.join("fifo.log");
-            let st = std::process::Command::new("mkfifo").arg(&fifo).status();
-            if st.map(|s| s.success()).unwrap_or(false) {
-                assert!(open_log_file_safely(&fifo).is_err());
-            }
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: c_fifo is a valid NUL-terminated path.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+            assert!(open_log_file_safely(&fifo).is_err());
 
             let hard = base.join("hard.log");
             fs::hard_link(&log, &hard).unwrap();
             assert!(open_log_file_safely(&hard).is_err());
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn log_owner_acceptance() {
+            assert!(log_owner_acceptable(0, 1000, None));
+            assert!(log_owner_acceptable(1000, 1000, None));
+            assert!(!log_owner_acceptable(1001, 0, None));
+            assert!(log_owner_acceptable(1001, 0, Some(1001)));
+            assert!(!log_owner_acceptable(1002, 0, Some(1001)));
+        }
+
+        #[test]
+        fn log_open_tightens_preexisting_0644_to_0600() {
+            let base = scratch("log-tighten");
+            let log = base.join("preexisting.log");
+            fs::write(&log, b"existing\n").unwrap();
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+
+            open_log_file_safely(&log).unwrap();
+            assert_eq!(
+                fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
             let _ = fs::remove_dir_all(&base);
         }
 

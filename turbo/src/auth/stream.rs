@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     constants::AUTH_MESSAGE_BUFFER_SIZE,
@@ -23,7 +24,7 @@ use crate::{
 pub const CAPABILITY_IPV6_PRIMARY: u32 = 1 << 0;
 
 /// Represents an authentication message sent between the client and the server.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum AuthMessage {
     /// Authentication request containing user credentials
     /// If session_id is Some, this is a secondary connection joining an existing session
@@ -66,6 +67,94 @@ pub enum AuthMessage {
     Failed,
 }
 
+/// Drop guard that wipes a `BytesMut` buffer on every exit path, including
+/// async timeout or future cancellation while reading credentials.
+struct ZeroizingBytesMut(BytesMut);
+
+impl Drop for ZeroizingBytesMut {
+    fn drop(&mut self) {
+        self.0[..].zeroize();
+    }
+}
+
+/// Manual `Debug` so logging a message can never print the credentials in an
+/// `Authenticate` payload.
+impl std::fmt::Debug for AuthMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticate {
+                session_id,
+                inner_nonce,
+                capabilities,
+                ..
+            } => f
+                .debug_struct("Authenticate")
+                .field("payload", &"<redacted>")
+                .field("session_id", session_id)
+                .field("inner_nonce", &inner_nonce.as_ref().map(|_| "<redacted>"))
+                .field("capabilities", capabilities)
+                .finish(),
+            Self::Authenticated {
+                client_address,
+                client_address_v6,
+                server_address,
+                server_address_v6,
+                session_id,
+                inner_nonce,
+            } => f
+                .debug_struct("Authenticated")
+                .field("client_address", client_address)
+                .field("client_address_v6", client_address_v6)
+                .field("server_address", server_address)
+                .field("server_address_v6", server_address_v6)
+                .field("session_id", session_id)
+                .field("inner_nonce", &inner_nonce.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
+}
+
+/// Zeroizes every string value inside a JSON value, recursively (object keys
+/// are field names, not secrets, and are left as is).
+pub(crate) fn scrub_value(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(scrub_value),
+        Value::Object(map) => map.iter_mut().for_each(|(_, v)| scrub_value(v)),
+        _ => {}
+    }
+}
+
+/// Owns an outbound message and, on drop, zeroizes the credential strings of
+/// an `Authenticate` payload on every exit path (success, I/O error, timeout
+/// or future cancellation). The receive path hands the parsed message to the
+/// caller, which scrubs it (see `ScrubbedPayload` in `server_auth.rs`).
+struct ScrubbedMessage(AuthMessage);
+
+impl Drop for ScrubbedMessage {
+    fn drop(&mut self) {
+        if let AuthMessage::Authenticate { payload, .. } = &mut self.0 {
+            scrub_value(payload);
+        }
+    }
+}
+
+/// `io::Write` sink that only counts bytes, used to size the serialization
+/// buffer exactly so `Vec` never reallocates (which would leave freed,
+/// unwiped copies of the credentials behind).
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Handles authentication communication over TCP/TLS streams
 pub struct AuthStream<R, W> {
     reader: R,
@@ -104,7 +193,19 @@ where
     /// Returns `AuthError::InvalidPayload` if message serialization fails
     /// Returns `AuthError::StreamError` if network transmission fails
     pub async fn send_message(&mut self, message: AuthMessage) -> Result<()> {
-        let serialized = serde_json::to_vec(&message).map_err(|_| AuthError::InvalidPayload)?;
+        // Outbound JSON may carry credentials; wipe the serialized bytes on
+        // every exit path including I/O errors and async cancellation.
+        //
+        // The buffer is pre-sized from an exact counting pass so it never
+        // reallocates. Residual copies we cannot wipe: the transient
+        // formatting inside serde_json (none are heap-allocated for strings)
+        // and whatever the underlying TLS/socket layer buffers.
+        let message = ScrubbedMessage(message);
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, &message.0).map_err(|_| AuthError::InvalidPayload)?;
+        let mut serialized = Zeroizing::new(Vec::with_capacity(counter.0));
+        serde_json::to_writer(&mut *serialized, &message.0)
+            .map_err(|_| AuthError::InvalidPayload)?;
 
         // Write length prefix
         let len = serialized.len() as u32;
@@ -115,7 +216,7 @@ where
 
         // Write message
         self.writer
-            .write_all(&serialized)
+            .write_all(serialized.as_slice())
             .await
             .map_err(|_| AuthError::StreamError)?;
 
@@ -146,15 +247,27 @@ where
             return Err(AuthError::InvalidPayload.into());
         }
 
-        // Read message
-        let mut buf = BytesMut::with_capacity(len);
-        buf.resize(len, 0);
+        // Read message into a guard that zeroizes the raw bytes on drop,
+        // covering I/O errors, parse failures, and async timeout/cancellation.
+        let mut raw = BytesMut::with_capacity(len);
+        raw.resize(len, 0);
+        let mut buf = ZeroizingBytesMut(raw);
         self.reader
-            .read_exact(&mut buf)
+            .read_exact(&mut buf.0)
             .await
             .map_err(|_| AuthError::StreamError)?;
 
-        serde_json::from_slice(&buf).map_err(|_| AuthError::InvalidPayload.into())
+        // Parse into a generic tree first so the tree we own can always be
+        // scrubbed. Residual copies we cannot wipe: `deserialize(&tree)`
+        // clones strings into the message, and on a structural mismatch those
+        // partial clones are dropped unwiped by serde; likewise a JSON
+        // *syntax* error aborts inside serde_json, which frees any strings it
+        // had already built without wiping them.
+        let mut tree: Value =
+            serde_json::from_slice(&buf.0).map_err(|_| AuthError::InvalidPayload)?;
+        let parsed = AuthMessage::deserialize(&tree);
+        scrub_value(&mut tree);
+        parsed.map_err(|_| AuthError::InvalidPayload.into())
     }
 
     /// Receives an authentication message with a timeout.
@@ -208,6 +321,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_value_zeroizes_nested_strings() {
+        let mut v = serde_json::json!({
+            "username": "alice",
+            "password": "hunter2",
+            "nested": {"list": ["secret-a", {"deep": "secret-b"}], "n": 5, "b": true}
+        });
+        scrub_value(&mut v);
+        let mut strings = Vec::new();
+        fn collect(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
+                Value::Object(m) => m.values().for_each(|x| collect(x, out)),
+                _ => {}
+            }
+        }
+        collect(&v, &mut strings);
+        // alice, hunter2, secret-a, secret-b (object keys are not values).
+        assert_eq!(strings.len(), 4);
+        // `String::zeroize` wipes the bytes and clears the string.
+        assert!(strings.iter().all(String::is_empty));
+        assert_eq!(v["nested"]["n"], 5);
+    }
+
+    #[test]
+    fn counting_writer_matches_serialized_len() {
+        let m = AuthMessage::Failed;
+        let mut c = CountingWriter(0);
+        serde_json::to_writer(&mut c, &m).unwrap();
+        assert_eq!(c.0, serde_json::to_vec(&m).unwrap().len());
+    }
 
     /// A nonce field is only serialized when present: the JSON of a client
     /// with inner encryption disabled carries no `inner_nonce` field. (It

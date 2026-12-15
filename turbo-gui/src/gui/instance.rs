@@ -103,7 +103,15 @@ impl TurboInstance {
         let socket_str = socket_path.to_string_lossy();
         let log_str = log_path.to_string_lossy();
 
-        PrivilegedCommand::new(daemon_binary)
+        let command = PrivilegedCommand::new(daemon_binary);
+        // The elevated daemon logs into this (unprivileged) user's directory.
+        #[cfg(unix)]
+        let command = {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            command.arg("--log-owner-uid").arg(uid.to_string())
+        };
+        command
             .arg("--instance-name")
             .arg(name)
             .arg("--config-path")
