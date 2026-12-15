@@ -23,8 +23,13 @@ cd apple/Mirage && xcodegen generate
 # 3. Open apple/Mirage/Mirage.xcodeproj, pick a signing team, ⌘R
 ```
 
-`apple/Mirage/build.sh` builds the Rust library and, when `xcodegen` is
-available, regenerates the Xcode project. The per-SDK library
+`apple/Mirage/build.sh` runs a plain host `cargo build -p mirage-ffi` (host
+architecture only; it does not populate the per-triple iOS device/simulator
+library paths that `CrossPlatform.xcconfig` expects — use
+`resources/scripts/build-apple.sh` for those) and, when `xcodegen` is
+available, regenerates the Xcode project. Note `build-apple.sh` exports
+`MACOSX_DEPLOYMENT_TARGET=13.0` while `project.yml` and the macOS packager
+target 14.0. The per-SDK library
 search paths live in `CrossPlatform.xcconfig`; keep `project.yml` and the
 committed `project.pbxproj` in sync when targets change.
 

@@ -158,7 +158,7 @@ The server never needs `server_pins`; it only checks their format if present.
 
 Server (enable the listeners; `cdn_server_names` lists the SNIs a CDN uses to
 reach the origin; those names serve only WebSocket/gRPC, everything else gets
-the single `[fallback]` page, while plain TCP keeps working on non-CDN names):
+the `[fallback]` page (the gRPC mismatch path still returns a fixed `text/plain` response using only `fallback.status`, not `content_type`/`body`), while plain TCP keeps working on non-CDN names):
 
 ```toml
 name = "mirage0"

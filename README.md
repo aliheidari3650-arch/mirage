@@ -81,8 +81,6 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 
 | 问题 | 风险 | 优先级 |
 |---|---|---|
-| 认证令牌传输通道可被被动检测 | 高 | 🔴 P0 |
-| FrameCipher 密钥 Drop 时未完全清零 | 中 | 🟡 P1 |
 | 代理回落存在时序差异 | 中 | 🟡 P1 |
 
 **本版本新增的防护：**
@@ -105,11 +103,11 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 
 | 平台 | 架构 | 方式 |
 |------|------|------|
-| Windows | x86_64 | CLI (Wintun) |
-| Linux | x86_64, aarch64 | CLI |
-| macOS | aarch64, x86_64 | **原生 SwiftUI GUI** + CLI |
+| Windows | x86_64 | 桌面 GUI (Iced) + CLI (Wintun) |
+| Linux | x86_64, aarch64 | 桌面 GUI (Iced) + CLI |
+| macOS | aarch64（发布二进制）；x86_64 需自行编译（`build-apple.sh` + Xcode，无发布二进制） | **原生 SwiftUI GUI** + 桌面 GUI (Iced) + CLI |
 | iOS / iPadOS | aarch64 | **原生 SwiftUI GUI** (Network Extension) |
-| FreeBSD | x86_64, aarch64 | CLI |
+| FreeBSD | x86_64, aarch64 | 实验性：路由后端在 FreeBSD 上为空操作（不会安装路由），无 CI/发布构建，不建议用于全隧道 |
 
 ### 编译安装
 
@@ -297,7 +295,7 @@ level = "info"
 
 客户端在 `protocols` 中加入 `"websocket"` / `"grpc"`（顺序即优先级，可继续保留 `"tcp"` 作为回退；客户端不使用 `enabled` 字段），并用 `[transport.websocket]` / `[transport.grpc]` 配置路径与名字。服务端用 `[websocket] enabled` / `[grpc] enabled` 开启监听，`[fallback]` 控制未匹配请求返回的页面，`cdn_server_names` 列出 CDN 回源使用的 SNI（要求启用 websocket 或 grpc，且不能等于 `camouflage.target_sni`；空项或以点结尾的项会被忽略并记录警告）。
 
-命中 `cdn_server_names` 的连接只提供 WebSocket/gRPC：其他请求（包括普通 Mirage TCP 认证帧）一律返回 `[fallback]` 页面，绝不进入 Mirage 认证。`[fallback]` 是唯一的回落页面（不含 `Server`/`Date`/版本头），WebSocket 握手不匹配、非 WS/gRPC 的 HTTP 请求以及 CDN SNI 上的其他流量都使用它；非 CDN 域名上的普通 TCP 客户端不受影响，仍与 WS/gRPC 共存。
+命中 `cdn_server_names` 的连接只提供 WebSocket/gRPC：其他请求（包括普通 Mirage TCP 认证帧）一律返回 `[fallback]` 页面，绝不进入 Mirage 认证。`[fallback]` 是未匹配请求的回落页面（不含 `Server`/`Date`/版本头），WebSocket 握手不匹配、非 WS/gRPC 的 HTTP 请求以及 CDN SNI 上的其他流量使用它；注意 gRPC 路径的不匹配响应目前仍是固定的 `text/plain` 响应，只使用 `fallback.status`，不使用 `content_type`/`body`；非 CDN 域名上的普通 TCP 客户端不受影响，仍与 WS/gRPC 共存。
 
 `cdn = false`（默认）时信任规则与 TCP 完全一致：mirage 模式 = pin + 伪装 session id。`cdn = true` 是显式 opt-in：必须同时设置 `host`（WebSocket）或 `authority`（gRPC），TLS 由该 CDN 主机以标准 WebPKI 校验，不再使用 pin，也不发送伪装 session id。
 
@@ -430,7 +428,7 @@ level = "info"
 全隧道只承载一个地址族时，另一地址族原本会沿物理默认路由离开隧道（例如 IPv4-only 隧道下的 IPv6 流量），即使界面显示已连接。现在，该地址族的默认路由被捕获：
 
 - **桌面端（Linux、macOS CLI/daemon、Windows）**: `ClientRoutePlan` 在全隧道配置（任一地址族配置了 `/0` 或完整的一对 `/1`）下，为缺失地址族追加两条覆盖路由（IPv4-only 隧道为 `::/1` + `8000::/1`，IPv6-only 隧道为 `0.0.0.0/1` + `128.0.0.0/1`）并指向 TUN。已配置的该地址族 `/0` 会被这对 `/1` 替换（不依赖 metric，也不会删除系统默认路由）。TUN 读取路径在转发前丢弃该地址族的包，路由在断开时删除。仅配置拆分路由（没有 `/0` 或完整 `/1` 对）时行为不变：不安装合成路由，也不过滤；双栈隧道同样不变。两条 `/1` 不会覆盖更具体的路由：物理接口上已连接的 LAN 子网、链路本地（`fe80::/10`、`169.254/16`）、组播（如 `ff02::fb` mDNS）等前缀更长，发往这些目的地的该地址族流量仍从物理接口离开；桌面端 `excluded_routes` 中列出的前缀（不论地址族）也会被加回物理网关而绕过隧道。
-- **服务器与连接池地址**: Windows 为所有会被计划路由捕获的服务器/连接池地址添加物理主机路由；Linux/macOS 上通往服务器的出站 socket（包括 MUX 轮换/自愈连接）尝试绑定物理接口。这是尽力而为：物理接口探测或 socket 绑定失败时只告警并继续（探测失败时回退到排除路由，Windows 主机路由失败同样只告警），正常情况下隧道不会捕获自己的传输流量。
+- **服务器与连接池地址**: Windows 为所有会被计划路由捕获的服务器/连接池地址添加物理主机路由；Linux/macOS 上通往服务器的出站 socket（包括 MUX 轮换/自愈连接）尝试绑定物理接口。这是尽力而为：物理接口探测或 socket 绑定失败时只告警并继续（Linux/macOS 不安装服务器排除路由，因此探测失败时没有该回退；Windows 主机路由失败同样只告警），正常情况下隧道不会捕获自己的传输流量。
 - **Apple（macOS/iOS）**: Network Extension 为缺失地址族安装占位设置（`fd00::/128` + `::/0` 或 `192.0.2.1/32` + `0.0.0.0/0`），在扩展内丢弃该地址族；两个地址都无法解析时启动失败。详见 [apple/README.md](apple/README.md)。
 - **DNS 服务器**: 所有平台都只安装被隧道承载地址族的解析器，并在配置的解析器全部属于未承载地址族时改用承载地址族的公共解析器。桌面端没有配置 DNS 服务器时保持系统 DNS 不变；Apple 应用在过滤后列表为空（未配置或全部被过滤）时使用承载地址族的公共解析器。
 

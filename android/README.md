@@ -1,12 +1,19 @@
-# Mirage for Android (M7 stage 7B)
+# Mirage for Android (dropped, unfinished skeleton)
+
+> **STATUS: DROPPED.** The owner dropped the Android app. `android/` is an
+> unfinished, **unshipped and unsupported** stage 7B skeleton kept in the tree
+> for reference only. There is no CI job, no release artifact and no planned
+> follow-up stage (the UI editor and instrumented/emulator tests were never
+> built). Do not treat anything below as a roadmap or a product promise.
+
+Historical stage 7B notes follow.
 
 Kotlin app (`com.mciart.mirage`, owner decision Q1) driving the shared Rust
 core in `libmirage_ffi.so` through the hand-written JNI layer in
 `mirage-ffi/src/jni.rs` (stage 7A). One `VpnService`, single process,
-Compose Material3 UI (owner Q2). Universal APK for GitHub sideload
-(owner Q3/Q9); no keys in this repo.
+Compose Material3 UI (owner Q2). Universal APK build configuration (never published; owner Q3/Q9); no keys in this repo.
 
-Design (normative): `mirage_m7_android_design.md` §§3, 5–9, 10, stage 7B.
+The original design document was a scratch file and is not part of this repository.
 
 ## Exact toolchain versions (this host)
 
@@ -111,8 +118,7 @@ or a gitignored `keystore.properties` (template:
 (`verifyReleaseSigning`, design §10.5 / gate S-B1): a release APK is
 never signed with the public debug key. Debug builds keep the debug
 key. For a local R8 smoke build, create a throwaway keystore and pass
-it via the environment variables above; CI release events inject the
-real secrets the same way.
+it via the environment variables above. No CI release job exists for Android.
 
 ## Owner decisions honoured in 7B
 
@@ -121,8 +127,8 @@ real secrets the same way.
 - **Q3** universal APK, all three ABIs.
 - **Q4** `excluded_routes` = routes-list only: excluded networks produce
   no Builder ops in v1 (exclusion is expressed by omitting networks from
-  the routes list). `Builder.excludeRoute` exists on API 33+; adopting it
-  is a 7C decision, not silent 7B behaviour.
+  the routes list). `Builder.excludeRoute` exists on API 33+; it is
+  not used in this skeleton.
 - **Q5** Apple-parity DNS fallback (already applied in Rust
   `plan_android_dns`): `1.1.1.1` (+ `8.8.8.8`) v4 / `2606:4700:4700::1111`
   (+ `2001:4860:4860::8888`) v6; Kotlin re-applies the tunnel-twin subset
@@ -153,7 +159,7 @@ real secrets the same way.
   first unlock (credential-encrypted storage/Keystore unavailable before).
 - **Q8** split tunnelling pending: `ProfileFields.allowedApps` /
   `disallowedApps` and `TunnelBuilder` ops are ready; no UI yet.
-- **Q9** GitHub sideload only; signing-ready as above.
+- **Q9** signing-ready as above (never shipped).
 
 ## Layout
 
@@ -176,12 +182,11 @@ android/
         model/Profile.kt        # fields ⇄ TOML (pure, snapshot-tested)
         model/ProfileJson.kt    # encrypted-blob JSON (pure, tested)
         model/SecretCrypto.kt   # AES-GCM + AndroidKeyStore provider + store
-        ui/MainActivity.kt      # minimal Compose screen (full editor is 7C)
+        ui/MainActivity.kt      # minimal Compose screen (no full editor; unfinished)
       jniLibs/<abi>/libmirage_ffi.so   # cargo-ndk output, gitignored
     src/test/...                # TunnelBuilder, controller, TOML, crypto
   DEVICE_CHECKLIST.md           # G-B on-device checks (no emulator here)
 ```
 
 Instrumented tests are deferred (no emulator within host RAM rules,
-design §11 stage 7B): run `DEVICE_CHECKLIST.md` on a physical device, or
-the 7D CI emulator job.
+design §11 stage 7B): `DEVICE_CHECKLIST.md` would need a physical device. No CI emulator job exists.
