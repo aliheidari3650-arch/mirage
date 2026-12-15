@@ -6,10 +6,11 @@
 use ipnet::IpNet;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::debug;
 
 use crate::{
     auth::{
-        stream::{AuthMessage, AuthStream},
+        stream::{AuthMessage, AuthStream, CAPABILITY_IPV6_PRIMARY},
         ServerAuthenticator,
     },
     error::AuthError,
@@ -37,8 +38,10 @@ impl AuthServer {
     ///
     /// # Arguments
     /// * `authenticator` - The user credential verifier
-    /// * `server_address` - The server's tunnel IPv4 network
-    /// * `server_address_v6` - The server's tunnel IPv6 network (if dual-stack)
+    /// * `server_address` - The server's primary tunnel network (either
+    ///   address family; the field name predates IPv6-primary support)
+    /// * `server_address_v6` - The server's secondary tunnel network, of
+    ///   the opposite family to the primary (if dual-stack)
     /// * `auth_timeout` - Timeout for each auth message exchange
     /// * `inner_encryption` - Whether inner (application-layer) encryption is
     ///   enabled; controls the per-connection nonce exchange
@@ -97,6 +100,7 @@ impl AuthServer {
                 payload,
                 session_id: existing_session,
                 inner_nonce,
+                capabilities,
             } => {
                 // Fail closed: with inner encryption enabled the client MUST
                 // send a fresh per-connection nonce. A missing or malformed
@@ -118,14 +122,49 @@ impl AuthServer {
                     None
                 };
 
+                // An IPv6-primary server can only hand a V6 tunnel address to
+                // a client that advertised it can install one. Older clients
+                // (no capability field) get the configured IPv4 secondary as
+                // their primary instead; without a V4 secondary there is no
+                // configuration they could use, so authentication is refused
+                // with a generic failure (the reason is logged at debug).
+                let supports_v6_primary = capabilities & CAPABILITY_IPV6_PRIMARY != 0;
+                let primary_is_v6 = matches!(self.server_address, IpNet::V6(_));
+                let v4_primary_fallback = primary_is_v6 && !supports_v6_primary;
+                if v4_primary_fallback && self.server_address_v6.is_none() {
+                    debug!(
+                        "Rejecting client without the IPv6-primary capability: the server has an \
+                         IPv6 primary tunnel network but no IPv4 secondary network to assign"
+                    );
+                    let _ = auth_stream.send_message(AuthMessage::Failed).await;
+                    return Err(AuthError::InvalidCredentials.into());
+                }
+
                 let skip_ip_allocation = existing_session.is_some();
                 let (username, client_address_v4, client_address_v6) = self
                     .authenticator
-                    .authenticate_user(payload, skip_ip_allocation)
+                    .authenticate_user(payload, skip_ip_allocation, !v4_primary_fallback)
                     .await?;
 
                 // Use existing session ID if parallel connection, else generate new one
                 let session_id = existing_session.unwrap_or_else(generate_session_id);
+
+                // For a legacy client on a V6-primary server the reply carries
+                // the V4 secondary network as the primary address (so both
+                // peers agree on a single-stack V4 session).
+                let (server_address, server_address_v6) = if v4_primary_fallback {
+                    debug!(
+                        "Client lacks the IPv6-primary capability; assigning the IPv4 secondary \
+                         network as its primary tunnel network"
+                    );
+                    (
+                        self.server_address_v6
+                            .expect("checked above: V4 secondary is configured"),
+                        None,
+                    )
+                } else {
+                    (self.server_address, self.server_address_v6)
+                };
 
                 // Fresh per-connection nonce for inner-encryption key derivation.
                 let server_nonce = self.inner_encryption.then(generate_inner_nonce);
@@ -135,8 +174,8 @@ impl AuthServer {
                         AuthMessage::Authenticated {
                             client_address: client_address_v4,
                             client_address_v6,
-                            server_address: self.server_address,
-                            server_address_v6: self.server_address_v6,
+                            server_address,
+                            server_address_v6,
                             session_id,
                             inner_nonce: server_nonce.map(|n| encode_inner_nonce(&n)),
                         },
@@ -195,6 +234,7 @@ fn generate_session_id() -> [u8; 8] {
 mod tests {
     use super::{generate_session_id, AuthServer};
     use crate::auth::client_auth::AuthClient;
+    use crate::auth::stream::{AuthMessage, AuthStream, CAPABILITY_IPV6_PRIMARY};
     use crate::auth::{ClientAuthenticator, ServerAuthenticator};
     use crate::transport::crypto::derive_connection_keys;
     use async_trait::async_trait;
@@ -223,12 +263,43 @@ mod tests {
             &self,
             _payload: Value,
             _skip_ip_allocation: bool,
+            _allow_v6_primary: bool,
         ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
             Ok((
                 "test-user".to_string(),
                 "10.0.0.2/32".parse().unwrap(),
                 None,
             ))
+        }
+    }
+
+    /// Authenticator used to exercise the IPv6-primary capability rule: it
+    /// mirrors an IPv6-primary address pool, allocating a V6 primary (plus a
+    /// V4 secondary) for capable clients and the V4 secondary as the primary
+    /// for clients that lack the capability.
+    struct FamilyAwareAuthenticator;
+
+    #[async_trait]
+    impl ServerAuthenticator for FamilyAwareAuthenticator {
+        async fn authenticate_user(
+            &self,
+            _payload: Value,
+            _skip_ip_allocation: bool,
+            allow_v6_primary: bool,
+        ) -> crate::Result<(String, ipnet::IpNet, Option<ipnet::IpNet>)> {
+            if allow_v6_primary {
+                Ok((
+                    "test-user".to_string(),
+                    "fd00::2/64".parse().unwrap(),
+                    Some("10.11.12.2/24".parse().unwrap()),
+                ))
+            } else {
+                Ok((
+                    "test-user".to_string(),
+                    "10.11.12.2/24".parse().unwrap(),
+                    None,
+                ))
+            }
         }
     }
 
@@ -423,5 +494,175 @@ mod tests {
         let server_nonces = nonces.expect("server must return negotiated nonces");
         let client_nonces = secondary_nonces.expect("client must get nonces");
         assert_eq!(client_nonces, server_nonces);
+    }
+
+    fn make_family_server(primary: &str, secondary: Option<&str>) -> AuthServer {
+        AuthServer::new(
+            Box::new(FamilyAwareAuthenticator),
+            primary.parse().unwrap(),
+            secondary.map(|net| net.parse().unwrap()),
+            auth_timeout(),
+            false,
+        )
+    }
+
+    /// Drives one authentication as a client with the given capability
+    /// bitmask. Returns the server's view of the assigned addresses together
+    /// with the client-visible reply.
+    async fn authenticate_with_capabilities(
+        server: &AuthServer,
+        capabilities: u32,
+    ) -> (
+        crate::Result<(ipnet::IpNet, Option<ipnet::IpNet>)>,
+        AuthMessage,
+    ) {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let client = tokio::spawn(async move {
+            let mut stream = AuthStream::new(client_read, client_write);
+            stream
+                .send_message(AuthMessage::Authenticate {
+                    payload: serde_json::json!({"username": "test-user"}),
+                    session_id: None,
+                    inner_nonce: None,
+                    capabilities,
+                })
+                .await
+                .expect("client Authenticate send");
+            stream.recv_message().await.expect("client reply")
+        });
+
+        let server_result = server
+            .handle_authentication(server_read, server_write)
+            .await
+            .map(|(_, primary, secondary, _, _, _, _)| (primary, secondary));
+        let reply = client.await.expect("client task joinable");
+        (server_result, reply)
+    }
+
+    /// A V4-primary server is unchanged for clients with no capabilities.
+    #[tokio::test]
+    async fn v4_primary_accepts_legacy_client_unchanged() {
+        let server = make_server(false);
+        let (result, reply) = authenticate_with_capabilities(&server, 0).await;
+
+        let (primary, secondary) = result.expect("V4-primary auth must succeed");
+        assert!(primary.addr().is_ipv4());
+        assert!(secondary.is_none());
+        match reply {
+            AuthMessage::Authenticated {
+                client_address,
+                server_address,
+                ..
+            } => {
+                assert!(client_address.addr().is_ipv4());
+                assert!(server_address.addr().is_ipv4());
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    /// A capable client on a V6-primary server gets the V6 primary (and the
+    /// V4 secondary when configured).
+    #[tokio::test]
+    async fn v6_primary_capable_client_gets_v6_primary() {
+        let server = make_family_server("fd00::1/64", Some("10.11.12.1/24"));
+        let (result, reply) =
+            authenticate_with_capabilities(&server, CAPABILITY_IPV6_PRIMARY).await;
+
+        let (primary, secondary) = result.expect("capable client must authenticate");
+        assert!(primary.addr().is_ipv6());
+        assert_eq!(
+            secondary.unwrap().addr(),
+            "10.11.12.2".parse::<std::net::IpAddr>().unwrap()
+        );
+        match reply {
+            AuthMessage::Authenticated {
+                client_address,
+                client_address_v6,
+                server_address,
+                server_address_v6,
+                ..
+            } => {
+                assert_eq!(
+                    client_address,
+                    "fd00::2/64".parse::<ipnet::IpNet>().unwrap()
+                );
+                assert_eq!(
+                    client_address_v6,
+                    Some("10.11.12.2/24".parse::<ipnet::IpNet>().unwrap())
+                );
+                assert_eq!(
+                    server_address,
+                    "fd00::1/64".parse::<ipnet::IpNet>().unwrap()
+                );
+                assert_eq!(
+                    server_address_v6,
+                    Some("10.11.12.1/24".parse::<ipnet::IpNet>().unwrap())
+                );
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    /// A legacy client (no capability bit) on a V6-primary server is assigned
+    /// the configured V4 secondary as its primary, single-stack address.
+    #[tokio::test]
+    async fn v6_primary_legacy_client_gets_v4_secondary_as_primary() {
+        let server = make_family_server("fd00::1/64", Some("10.11.12.1/24"));
+        let (result, reply) = authenticate_with_capabilities(&server, 0).await;
+
+        let (primary, secondary) = result.expect("V4 fallback must authenticate");
+        assert_eq!(primary, "10.11.12.2/24".parse::<ipnet::IpNet>().unwrap());
+        assert!(secondary.is_none());
+        match reply {
+            AuthMessage::Authenticated {
+                client_address,
+                client_address_v6,
+                server_address,
+                server_address_v6,
+                ..
+            } => {
+                assert_eq!(
+                    client_address,
+                    "10.11.12.2/24".parse::<ipnet::IpNet>().unwrap()
+                );
+                assert!(client_address_v6.is_none());
+                assert_eq!(
+                    server_address,
+                    "10.11.12.1/24".parse::<ipnet::IpNet>().unwrap()
+                );
+                assert!(server_address_v6.is_none());
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    /// Without a V4 secondary there is no configuration a legacy client could
+    /// install: authentication is refused with a generic failure.
+    #[tokio::test]
+    async fn v6_primary_without_v4_secondary_rejects_legacy_client() {
+        let server = make_family_server("fd00::1/64", None);
+        let (result, reply) = authenticate_with_capabilities(&server, 0).await;
+
+        let err = result.expect_err("legacy client must be rejected");
+        let message = err.to_string();
+        // Generic: it must not disclose the tunnel family or the reason.
+        assert!(
+            !message.to_lowercase().contains("ipv6"),
+            "rejection must stay generic: {message}"
+        );
+        assert!(
+            matches!(reply, AuthMessage::Failed),
+            "client must receive Failed, got {reply:?}"
+        );
+
+        // A capable client is still accepted on the same V6-only server.
+        let (result, reply) =
+            authenticate_with_capabilities(&server, CAPABILITY_IPV6_PRIMARY).await;
+        assert!(result.is_ok());
+        assert!(matches!(reply, AuthMessage::Authenticated { .. }));
     }
 }

@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     auth::{
-        stream::{AuthMessage, AuthStream},
+        stream::{AuthMessage, AuthStream, CAPABILITY_IPV6_PRIMARY},
         ClientAuthenticator,
     },
     error::AuthError,
@@ -110,6 +110,9 @@ impl AuthClient {
                     payload: authentication_payload,
                     session_id: None, // Primary connection, no existing session
                     inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
+                    // Clients built from this tree always advertise that they
+                    // can use an IPv6-primary tunnel network.
+                    capabilities: CAPABILITY_IPV6_PRIMARY,
                 },
                 self.auth_timeout,
             )
@@ -175,6 +178,7 @@ impl AuthClient {
                     payload: authentication_payload,
                     session_id: Some(session_id),
                     inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
+                    capabilities: CAPABILITY_IPV6_PRIMARY,
                 },
                 self.auth_timeout,
             )

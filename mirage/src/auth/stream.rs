@@ -17,6 +17,11 @@ use crate::{
     error::{AuthError, Result},
 };
 
+/// Client capability bit: the client can use an IPv6-primary tunnel network
+/// (the `Authenticated` reply may carry an IPv6 address in its primary
+/// address fields).
+pub const CAPABILITY_IPV6_PRIMARY: u32 = 1 << 0;
+
 /// Represents an authentication message sent between the client and the server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AuthMessage {
@@ -32,6 +37,15 @@ pub enum AuthMessage {
         /// backward compatible.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_nonce: Option<String>,
+        /// Bitmask of client capabilities ([`CAPABILITY_IPV6_PRIMARY`]).
+        /// Absent in the JSON of older clients, which parse as `0` (no
+        /// capabilities) and are therefore never handed an IPv6-primary
+        /// tunnel address. Clients built from this tree always serialize
+        /// the field (including `0`), so there is no
+        /// `skip_serializing_if`: pre-capability peers simply ignore the
+        /// unknown field.
+        #[serde(default)]
+        capabilities: u32,
     },
     /// Successful authentication response with network configuration
     Authenticated {
@@ -196,14 +210,17 @@ mod tests {
     use super::*;
 
     /// A nonce field is only serialized when present: the JSON of a client
-    /// with inner encryption disabled must be byte-identical to the old
-    /// (pre-nonce) wire format.
+    /// with inner encryption disabled carries no `inner_nonce` field. (It
+    /// is not byte-identical to the pre-nonce wire format overall, because
+    /// `capabilities` is always serialized, even when `0`; older peers
+    /// ignore that unknown field.)
     #[test]
     fn authenticate_without_nonce_has_no_nonce_field() {
         let message = AuthMessage::Authenticate {
             payload: serde_json::json!({"username": "alice"}),
             session_id: None,
             inner_nonce: None,
+            capabilities: 0,
         };
         let json = serde_json::to_string(&message).unwrap();
         assert!(!json.contains("inner_nonce"), "json: {json}");
@@ -213,10 +230,42 @@ mod tests {
             AuthMessage::Authenticate {
                 inner_nonce,
                 session_id,
+                capabilities,
                 ..
             } => {
                 assert!(inner_nonce.is_none());
                 assert!(session_id.is_none());
+                assert_eq!(capabilities, 0);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// An old client (no `capabilities` field at all) must parse unchanged
+    /// and be treated as having no capabilities.
+    #[test]
+    fn legacy_authenticate_json_defaults_capabilities_to_zero() {
+        let legacy = r#"{"Authenticate":{"payload":{"username":"alice","password":"secret"},"session_id":null}}"#;
+        match serde_json::from_str::<AuthMessage>(legacy).expect("legacy JSON must parse") {
+            AuthMessage::Authenticate { capabilities, .. } => assert_eq!(capabilities, 0),
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        // New clients always advertise the IPv6-primary capability.
+        let message = AuthMessage::Authenticate {
+            payload: serde_json::json!({"username": "alice"}),
+            session_id: None,
+            inner_nonce: None,
+            capabilities: CAPABILITY_IPV6_PRIMARY,
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains("\"capabilities\":1"), "json: {json}");
+        match serde_json::from_str::<AuthMessage>(&json).unwrap() {
+            AuthMessage::Authenticate { capabilities, .. } => {
+                assert_eq!(
+                    capabilities & CAPABILITY_IPV6_PRIMARY,
+                    CAPABILITY_IPV6_PRIMARY
+                );
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -229,6 +278,7 @@ mod tests {
             payload: serde_json::json!({"username": "alice"}),
             session_id: Some([1, 2, 3, 4, 5, 6, 7, 8]),
             inner_nonce: Some(nonce_hex.clone()),
+            capabilities: CAPABILITY_IPV6_PRIMARY,
         };
         let json = serde_json::to_string(&message).unwrap();
         assert!(json.contains("inner_nonce"));
@@ -238,10 +288,12 @@ mod tests {
             AuthMessage::Authenticate {
                 inner_nonce,
                 session_id,
+                capabilities,
                 ..
             } => {
                 assert_eq!(inner_nonce.as_deref(), Some(nonce_hex.as_str()));
                 assert_eq!(session_id, Some([1, 2, 3, 4, 5, 6, 7, 8]));
+                assert_eq!(capabilities, CAPABILITY_IPV6_PRIMARY);
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -303,6 +355,7 @@ mod tests {
                 payload: serde_json::json!({"username": "alice"}),
                 session_id: None,
                 inner_nonce: Some("cd".repeat(16)),
+                capabilities: CAPABILITY_IPV6_PRIMARY,
             })
             .await
             .unwrap();

@@ -13,7 +13,10 @@ bind_port = 443
 quic_enabled = true
 quic_bind_port = 443
 # 隧道端点地址和分配给客户端的地址池基准地址
+# 主网络，可以是 IPv4 或 IPv6 (例如 "fd00::1/64")。
 tunnel_network = "10.11.12.1/24"
+# IPv6 主网络时可选：IPv4 辅助网络 (IPv6 主 + IPv4 辅的双栈隧道)
+# tunnel_network_v4 = "10.11.12.1/24"
 # IPv6 隧道网络 (可选，启用双栈)
 tunnel_network_v6 = "fd00::1/64"
 # CDN 回源域名列表 (可选): 这些 SNI 的 ClientHello 跳过伪装校验并进入 TLS 端点，

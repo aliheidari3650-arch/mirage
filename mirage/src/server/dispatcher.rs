@@ -16,9 +16,26 @@ use super::proxy_pool::{self, ProxyPool};
 /// Beyond this the connection is routed as non-VPN traffic.
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
 
+/// Normalizes a configured CDN server name for case-insensitive exact
+/// matching. Empty names and trailing-dot (fully-qualified) forms are
+/// rejected: they can never match a ClientHello SNI exactly.
+fn normalize_cdn_name(name: &str) -> Option<String> {
+    if name.is_empty() || name.ends_with('.') {
+        warn!(
+            "Ignoring CDN server name {name:?}: empty and trailing-dot names are not valid SNI matches"
+        );
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
 pub enum DispatchResult {
-    /// Matched VPN traffic (authorized). Process as VPN.
-    Accept(Box<dyn AsyncIo>),
+    /// Matched VPN traffic (authorized). Process as VPN. The parsed
+    /// ClientHello is retained for post-TLS transport selection. The
+    /// boolean is true when the connection arrived via a CDN SNI: only
+    /// WebSocket/gRPC may be served on it (see
+    /// `TlsDispatcher::is_cdn_bypass`), never plain Mirage TCP.
+    Accept(Box<dyn AsyncIo>, Option<ClientHelloInfo>, bool),
     /// Traffic that did NOT authenticate as VPN. In mirage mode this is
     /// *everything* that is not [`DispatchResult::Accept`]: the raw bytes
     /// (including the buffered prefix) are forwarded to `target_sni:443`,
@@ -27,8 +44,10 @@ pub enum DispatchResult {
     Proxy(Box<dyn AsyncIo>, String),
     /// Non-VPN traffic on a server with camouflage disabled (`mode = none`):
     /// handed to the standard VPN TLS acceptor. Never produced in mirage
-    /// mode.
-    Fallback(Box<dyn AsyncIo>),
+    /// mode. The parsed ClientHello is retained for post-TLS transport
+    /// selection. The boolean mirrors `Accept`'s CDN flag and is always
+    /// false here (a CDN bypass is an `Accept`, never a `Fallback`).
+    Fallback(Box<dyn AsyncIo>, Option<ClientHelloInfo>, bool),
 }
 
 pub struct TlsDispatcher {
@@ -46,6 +65,15 @@ pub struct TlsDispatcher {
     /// whole read loop (not each read) so a silent or slow-drip connection
     /// cannot pin a dispatch task.
     read_timeout: Duration,
+    /// CDN server names (lowercased, validated): a ClientHello whose SNI
+    /// exactly matches one of these skips camouflage gating and reaches the
+    /// TLS endpoint, which serves only WebSocket/gRPC (or the fallback page).
+    cdn_server_names: Vec<String>,
+    /// Whether at least one advanced transport (WebSocket or gRPC) is
+    /// enabled. A CDN SNI is only a bypass when there is a transport it
+    /// could be served by; otherwise there is nothing legitimate for a
+    /// CDN connection to reach and it takes the normal non-VPN route.
+    advanced_transports_enabled: bool,
 }
 
 impl TlsDispatcher {
@@ -67,7 +95,40 @@ impl TlsDispatcher {
             auth_key,
             replay_cache: Arc::new(ReplayCache::new()),
             read_timeout,
+            cdn_server_names: config
+                .cdn_server_names
+                .iter()
+                .filter_map(|name| normalize_cdn_name(name))
+                .collect(),
+            advanced_transports_enabled: config.websocket.enabled || config.grpc.enabled,
         }
+    }
+
+    /// Returns true when `sni` is an exact (case-insensitive) CDN server name.
+    ///
+    /// Empty names and trailing-dot forms are rejected: an SNI with a trailing
+    /// dot is a distinct DNS name and must not bypass camouflage gating.
+    fn is_cdn_sni(&self, sni: &str) -> bool {
+        !sni.is_empty()
+            && !sni.ends_with('.')
+            && self
+                .cdn_server_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(sni))
+    }
+
+    /// Returns true when `sni` may bypass camouflage gating as a CDN name:
+    /// it is an exact CDN match, an advanced transport is enabled to serve
+    /// it, and it is not the impersonated `target_sni`. The last two checks
+    /// are defence in depth for programmatically built configs that skip
+    /// `ServerConfig::validate` (which already rejects both): a CDN name
+    /// equal to `target_sni` must never silently disable camouflage for
+    /// the impersonated site, and with no transport enabled a CDN
+    /// connection could only ever reach plain TCP auth.
+    fn is_cdn_bypass(&self, sni: &str) -> bool {
+        self.advanced_transports_enabled
+            && !sni.eq_ignore_ascii_case(&self.target_sni)
+            && self.is_cdn_sni(sni)
     }
 
     /// Routes a connection that did not authenticate as VPN traffic.
@@ -78,7 +139,11 @@ impl TlsDispatcher {
     /// Mirage endpoint or see its certificate. With camouflage disabled
     /// (`mode = none`) the connection falls back to the standard VPN TLS
     /// acceptor, as before.
-    fn route_non_vpn(&self, stream: Box<dyn AsyncIo>) -> DispatchResult {
+    fn route_non_vpn(
+        &self,
+        stream: Box<dyn AsyncIo>,
+        info: Option<ClientHelloInfo>,
+    ) -> DispatchResult {
         if self.mirage_mode {
             debug!(
                 "Routing non-VPN traffic (SNI/auth mismatch or unparsable) to proxy target {}",
@@ -87,7 +152,7 @@ impl TlsDispatcher {
             DispatchResult::Proxy(stream, self.target_sni.clone())
         } else {
             debug!("Routing non-VPN traffic to the standard TLS acceptor");
-            DispatchResult::Fallback(stream)
+            DispatchResult::Fallback(stream, info, false)
         }
     }
 
@@ -115,7 +180,7 @@ impl TlsDispatcher {
                     "ClientHello buffer exceeded {} bytes; routing as non-VPN",
                     MAX_PREFIX_BYTES
                 );
-                return Ok(self.route_non_vpn(Box::new(PrefixedStream::new(buf, stream))));
+                return Ok(self.route_non_vpn(Box::new(PrefixedStream::new(buf, stream)), None));
             }
 
             let n = match tokio::time::timeout_at(deadline, stream.read(&mut temp_buf)).await {
@@ -150,7 +215,7 @@ impl TlsDispatcher {
                 }
                 // Partial data then close: route what we have like any other
                 // non-VPN traffic.
-                return Ok(self.route_non_vpn(Box::new(PrefixedStream::new(buf, stream))));
+                return Ok(self.route_non_vpn(Box::new(PrefixedStream::new(buf, stream)), None));
             }
 
             buf.extend_from_slice(&temp_buf[..n]);
@@ -176,20 +241,35 @@ impl TlsDispatcher {
                     // across TLS records): the safe answer is non-VPN
                     // routing — mirage mode proxies it to the real site.
                     let prefixed_stream = Box::new(PrefixedStream::new(buf, stream));
-                    return Ok(self.route_non_vpn(prefixed_stream));
+                    return Ok(self.route_non_vpn(prefixed_stream, None));
                 }
             }
         }
     }
 
     fn decide(&self, stream: Box<dyn AsyncIo>, info: ClientHelloInfo) -> Result<DispatchResult> {
-        if let Some(sni) = &info.sni {
-            if sni == &self.target_sni {
+        if let Some(sni) = info.sni.clone() {
+            // CDN origin names are answered by the TLS endpoint directly:
+            // a real CDN connects to the origin with its own hostname, not
+            // the impersonated site. Only WebSocket/gRPC (or the fallback
+            // page) are served there — the `true` flag tells the post-TLS
+            // branch to serve the fallback for anything that is not a
+            // matching WebSocket upgrade or HTTP/2 preface, so plain
+            // Mirage TCP auth is never reachable on a CDN SNI.
+            if self.is_cdn_bypass(&sni) {
+                debug!(
+                    "CDN SNI {:?} matched; serving the TLS endpoint (WS/gRPC only)",
+                    sni
+                );
+                return Ok(DispatchResult::Accept(stream, Some(info), true));
+            }
+
+            if sni == self.target_sni {
                 // SNI matches the disguised domain: authenticate via the
                 // HMAC tag in the ClientHello legacy_session_id.
                 if let (Some(key), Some(sid)) = (&self.auth_key, info.session_id.as_deref()) {
                     let now = unix_now_secs();
-                    let (result, token_timestamp) = key.verify_with_timestamp(sid, sni, now);
+                    let (result, token_timestamp) = key.verify_with_timestamp(sid, &sni, now);
                     if result == VerifyResult::Accepted {
                         // Replay check runs only AFTER MAC and timestamp
                         // verification, so unauthenticated probes can never
@@ -210,11 +290,11 @@ impl TlsDispatcher {
                                 token_timestamp as u64,
                             ) {
                                 debug!("Camouflage Match: SNI={} valid session auth -> VPN", sni);
-                                return Ok(DispatchResult::Accept(stream));
+                                return Ok(DispatchResult::Accept(stream, Some(info), false));
                             }
 
                             info!("Camouflage Replay Detected: SNI={} duplicate nonce", sni);
-                            return Ok(self.route_non_vpn(stream));
+                            return Ok(self.route_non_vpn(stream, Some(info)));
                         }
                     }
                 }
@@ -223,14 +303,14 @@ impl TlsDispatcher {
                     "Camouflage Probe Detected: SNI={} No Valid Session Auth",
                     sni
                 );
-                return Ok(self.route_non_vpn(stream));
+                return Ok(self.route_non_vpn(stream, Some(info)));
             }
         }
 
         // SNI mismatch or no SNI: non-VPN traffic (mirage mode proxies it to
         // the impersonated site, exactly like any other probe).
         debug!("Non-VPN traffic: SNI={:?}", info.sni);
-        Ok(self.route_non_vpn(stream))
+        Ok(self.route_non_vpn(stream, Some(info)))
     }
 }
 
@@ -251,6 +331,28 @@ impl<S> PrefixedStream<S> {
             prefix: std::io::Cursor::new(prefix),
             stream,
         }
+    }
+
+    /// Returns the prefix bytes not yet consumed by reads from this wrapper.
+    ///
+    /// A reader can stop before the whole prefix is consumed (for example
+    /// `read_request_head` returning as soon as the head terminator is
+    /// seen, while the tail of an over-long sniff prefix still sits in
+    /// this cursor). Callers that unwrap the stream must append these
+    /// bytes to whatever prefix they already hold, or they would be lost.
+    pub fn remaining_prefix(&self) -> &[u8] {
+        let position = self.prefix.position() as usize;
+        &self.prefix.get_ref()[position..]
+    }
+
+    /// Returns the underlying stream, discarding any unread prefix bytes.
+    ///
+    /// The caller must have consumed the prefix already (for example by
+    /// reading a complete HTTP request head from this wrapper) and holds the
+    /// consumed bytes separately for replay. Use [`Self::remaining_prefix`]
+    /// first when the prefix may not be fully consumed.
+    pub fn into_inner(self) -> S {
+        self.stream
     }
 }
 
@@ -447,9 +549,17 @@ mod tests {
 
     fn variant(result: &DispatchResult) -> &'static str {
         match result {
-            DispatchResult::Accept(_) => "accept",
+            DispatchResult::Accept(_, _, _) => "accept",
             DispatchResult::Proxy(_, _) => "proxy",
-            DispatchResult::Fallback(_) => "fallback",
+            DispatchResult::Fallback(_, _, _) => "fallback",
+        }
+    }
+
+    fn via_cdn(result: &DispatchResult) -> bool {
+        match result {
+            DispatchResult::Accept(_, _, via_cdn) => *via_cdn,
+            DispatchResult::Fallback(_, _, via_cdn) => *via_cdn,
+            DispatchResult::Proxy(_, _) => panic!("Proxy carries no CDN flag"),
         }
     }
 
@@ -466,6 +576,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(variant(&result), "accept");
+        assert!(!via_cdn(&result));
     }
 
     #[test]
@@ -584,6 +695,139 @@ mod tests {
         assert_eq!(variant(&result), "fallback");
     }
 
+    fn test_server_config_with_cdn(cdn: &[&str]) -> ServerConfig {
+        let mut config = test_server_config("mirage", Some(SECRET));
+        config.cdn_server_names = cdn.iter().map(|name| (*name).to_string()).collect();
+        // A CDN bypass only exists when a transport can serve it.
+        config.websocket.enabled = true;
+        config
+    }
+
+    #[test]
+    fn cdn_sni_exact_match_skips_camouflage_gating() {
+        // A CDN connects to the origin with its own hostname. Such a
+        // ClientHello carries no camouflage token but must still reach the
+        // TLS endpoint (which then serves only WS/gRPC or the fallback page).
+        let dispatcher = TlsDispatcher::new(&test_server_config_with_cdn(&["cdn.example.com"]));
+
+        let result = dispatcher
+            .decide(Box::new(DummyStream), hello(Some("cdn.example.com"), None))
+            .unwrap();
+        assert_eq!(variant(&result), "accept");
+        assert!(via_cdn(&result), "CDN connections must carry the CDN flag");
+        match result {
+            DispatchResult::Accept(_, info, true) => {
+                assert_eq!(info.and_then(|i| i.sni).as_deref(), Some("cdn.example.com"));
+            }
+            other => panic!("expected CDN Accept, got {}", variant(&other)),
+        }
+
+        // Matching is case-insensitive.
+        let result = dispatcher
+            .decide(Box::new(DummyStream), hello(Some("CDN.Example.COM"), None))
+            .unwrap();
+        assert_eq!(variant(&result), "accept");
+        assert!(via_cdn(&result));
+    }
+
+    #[test]
+    fn cdn_sni_is_matched_exactly_not_by_subdomain_or_trailing_dot() {
+        let dispatcher = TlsDispatcher::new(&test_server_config_with_cdn(&["cdn.example.com"]));
+
+        for sni in [
+            "edge.cdn.example.com", // subdomain is a different name
+            "cdn.example.com.",     // trailing-dot form is a different name
+            "cdn.example.co",       // prefix only
+            "other.example.com",    // unrelated
+            "",                     // empty SNI never matches
+        ] {
+            let result = dispatcher
+                .decide(Box::new(DummyStream), hello(Some(sni), None))
+                .unwrap();
+            assert_eq!(
+                variant(&result),
+                "proxy",
+                "SNI {sni:?} must not match CDN name exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_configured_cdn_names_never_match() {
+        // Empty and trailing-dot configured names are ignored at startup.
+        let dispatcher =
+            TlsDispatcher::new(&test_server_config_with_cdn(&["", "cdn.example.com."]));
+
+        for sni in ["cdn.example.com", "cdn.example.com.", ""] {
+            let result = dispatcher
+                .decide(Box::new(DummyStream), hello(Some(sni), None))
+                .unwrap();
+            assert_eq!(variant(&result), "proxy", "SNI {sni:?} must not match");
+        }
+    }
+
+    #[test]
+    fn cdn_sni_with_valid_token_still_accepts_in_none_mode() {
+        // In camouflage-disabled mode the CDN short-circuit is a no-op: both
+        // paths terminate TLS, and the post-TLS branch serves WS/gRPC only.
+        let mut config = test_server_config("none", None);
+        config.cdn_server_names = vec!["cdn.example.com".to_string()];
+        config.websocket.enabled = true;
+        let dispatcher = TlsDispatcher::new(&config);
+
+        let result = dispatcher
+            .decide(Box::new(DummyStream), hello(Some("cdn.example.com"), None))
+            .unwrap();
+        assert_eq!(variant(&result), "accept");
+        assert!(via_cdn(&result));
+    }
+
+    #[test]
+    fn cdn_name_equal_to_target_sni_is_not_a_bypass() {
+        // Defence in depth (config validation already rejects this): a CDN
+        // name equal to the impersonated target must not skip camouflage
+        // gating. Without a token the probe is proxied; with a valid token
+        // it is an ordinary (non-CDN) Accept, so plain TCP clients keep
+        // working on the target SNI.
+        let dispatcher = TlsDispatcher::new(&test_server_config_with_cdn(&[TARGET_SNI]));
+
+        let result = dispatcher
+            .decide(Box::new(DummyStream), hello(Some(TARGET_SNI), None))
+            .unwrap();
+        assert_eq!(variant(&result), "proxy");
+
+        let key = CamouflageKey::derive(SECRET);
+        let sid = key.make_session_id(TARGET_SNI, unix_now_secs());
+        let result = dispatcher
+            .decide(
+                Box::new(DummyStream),
+                hello(Some(TARGET_SNI), Some(sid.to_vec())),
+            )
+            .unwrap();
+        assert_eq!(variant(&result), "accept");
+        assert!(
+            !via_cdn(&result),
+            "target-SNI traffic is never a CDN bypass"
+        );
+    }
+
+    #[test]
+    fn cdn_sni_without_any_advanced_transport_is_not_accepted() {
+        // Defence in depth: with neither WebSocket nor gRPC enabled a CDN
+        // name can serve nothing legitimate, so it must not bypass gating
+        // into plain TCP auth.
+        let mut config = test_server_config("mirage", Some(SECRET));
+        config.cdn_server_names = vec!["cdn.example.com".to_string()];
+        config.websocket.enabled = false;
+        config.grpc.enabled = false;
+        let dispatcher = TlsDispatcher::new(&config);
+
+        let result = dispatcher
+            .decide(Box::new(DummyStream), hello(Some("cdn.example.com"), None))
+            .unwrap();
+        assert_eq!(variant(&result), "proxy");
+    }
+
     #[test]
     fn none_mode_probe_falls_back() {
         // mode = none: even target-SNI traffic without valid auth goes to the
@@ -610,6 +854,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(variant(&result), "proxy");
+    }
+
+    #[tokio::test]
+    async fn prefixed_stream_remaining_prefix_reports_unread_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"tail").await.unwrap();
+        let mut replay = PrefixedStream::new(b"hello world".to_vec(), server);
+        assert_eq!(replay.remaining_prefix(), b"hello world");
+
+        // A short read leaves the rest of the prefix unconsumed; the caller
+        // that unwraps the stream must recover exactly those bytes.
+        let mut head = [0u8; 5];
+        replay.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"hello");
+        assert_eq!(replay.remaining_prefix(), b" world");
+
+        let mut rest = [0u8; 6];
+        replay.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b" world");
+        assert!(replay.remaining_prefix().is_empty());
     }
 
     // ─── dispatch()-level routing over real loopback sockets ────────────────
@@ -701,7 +967,7 @@ mod tests {
 
         let dispatcher = TlsDispatcher::new(&test_server_config("none", None));
         let result = dispatcher.dispatch(server).await.unwrap();
-        assert!(matches!(result, DispatchResult::Fallback(_)));
+        assert!(matches!(result, DispatchResult::Fallback(_, _, _)));
     }
 
     #[tokio::test]
@@ -719,7 +985,7 @@ mod tests {
         let dispatcher = TlsDispatcher::new(&test_server_config("none", None));
         let result = dispatcher.dispatch(server).await.unwrap();
         writer.await.unwrap();
-        assert!(matches!(result, DispatchResult::Fallback(_)));
+        assert!(matches!(result, DispatchResult::Fallback(_, _, _)));
     }
 
     #[tokio::test]

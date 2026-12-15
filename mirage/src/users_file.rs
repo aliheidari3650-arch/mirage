@@ -68,6 +68,7 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
         &self,
         authentication_payload: Value,
         skip_ip_allocation: bool,
+        allow_v6_primary: bool,
     ) -> Result<(String, IpNet, Option<IpNet>)> {
         let payload: UsersFilePayload = serde_json::from_value(authentication_payload)
             .map_err(|_| AuthError::InvalidPayload)?;
@@ -89,9 +90,11 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
         }
 
         // Allocate the primary address from whichever family the tunnel uses.
-        // Static requests are honoured by family: a static IP in the "wrong"
-        // legacy field is still used when its family matches the slot.
+        // A client that cannot install an IPv6-primary tunnel gets the IPv4
+        // secondary network as its primary (and only) address.
         let primary_is_v4 = matches!(self.address_pool.primary_network(), IpNet::V4(_));
+        let v4_primary_fallback = !primary_is_v4 && !allow_v6_primary;
+        let primary_is_v4 = primary_is_v4 || v4_primary_fallback;
         let static_primary = if primary_is_v4 {
             payload
                 .static_client_ip
@@ -103,7 +106,10 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
                 .filter(|ip| ip.is_ipv6())
                 .or_else(|| payload.static_client_ip.filter(|ip| ip.is_ipv6()))
         };
-        let static_secondary = if primary_is_v4 {
+        let static_secondary = if v4_primary_fallback {
+            // Single-stack V4 session: the V4 address IS the primary.
+            None
+        } else if primary_is_v4 {
             payload
                 .static_client_ip_v6
                 .filter(|ip| ip.is_ipv6())
@@ -120,10 +126,14 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
                 .address_pool
                 .try_reserve(static_ip)
                 .ok_or(AuthError::IpUnavailable)?,
-            None => self
-                .address_pool
-                .allocate_dynamic_primary()
-                .ok_or(AuthError::StoreUnavailable)?,
+            None => {
+                let allocated = if v4_primary_fallback {
+                    self.address_pool.allocate_dynamic_secondary()
+                } else {
+                    self.address_pool.allocate_dynamic_primary()
+                };
+                allocated.ok_or(AuthError::StoreUnavailable)?
+            }
         };
 
         // Reserve the secondary in a fallible step. If it fails, the primary
@@ -137,8 +147,13 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
                     .try_reserve(static_ip)
                     .map(Some)
                     .ok_or_else(|| AuthError::IpUnavailable.into()),
-                // No secondary configured is valid: single-stack session.
-                None => Ok(self.address_pool.allocate_dynamic_secondary()),
+                // No secondary configured is valid: single-stack session. A
+                // V4-primary-fallback session is single-stack by design.
+                None => Ok(if v4_primary_fallback {
+                    None
+                } else {
+                    self.address_pool.allocate_dynamic_secondary()
+                }),
             }
         };
 
@@ -345,6 +360,7 @@ mod tests {
                     "static_client_ip_v6": "fd00::9",
                 }),
                 false,
+                true,
             )
             .await
             .unwrap();
@@ -360,7 +376,11 @@ mod tests {
 
         // With no static request, each family is drawn from its own slot.
         let (_, primary, secondary) = auth
-            .authenticate_user(json!({ "username": "user", "password": "password" }), false)
+            .authenticate_user(
+                json!({ "username": "user", "password": "password" }),
+                false,
+                true,
+            )
             .await
             .unwrap();
         assert!(primary.addr().is_ipv6());
@@ -387,6 +407,7 @@ mod tests {
                         "static_client_ip": "192.168.0.9",
                     }),
                     false,
+                    true,
                 )
                 .await
                 .is_err());
@@ -395,9 +416,69 @@ mod tests {
         // The first dynamic address is still free: nothing was leaked by the
         // eight failed attempts.
         let (_, primary, _) = auth
-            .authenticate_user(json!({ "username": "user", "password": "password" }), false)
+            .authenticate_user(
+                json!({ "username": "user", "password": "password" }),
+                false,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(primary, "fd00::2/64".parse::<IpNet>().unwrap());
+    }
+
+    /// A client without the IPv6-primary capability on a V6-primary server
+    /// receives the V4 secondary network as its primary and no secondary
+    /// address (a configuration an older client can install).
+    #[tokio::test]
+    async fn legacy_client_on_v6_primary_gets_the_v4_secondary_as_primary() {
+        let (_dir, auth) = authenticator_for(
+            "fd00::1/64".parse().unwrap(),
+            Some("10.11.12.1/24".parse().unwrap()),
+        );
+
+        // Dynamic allocation: V4 primary, no secondary, no V6 address.
+        let (_, primary, secondary) = auth
+            .authenticate_user(
+                json!({ "username": "user", "password": "password" }),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(primary, "10.11.12.2/24".parse::<IpNet>().unwrap());
+        assert!(secondary.is_none());
+
+        // A static V4 request is honoured as the primary address.
+        let (_, primary, secondary) = auth
+            .authenticate_user(
+                json!({
+                    "username": "user",
+                    "password": "password",
+                    "static_client_ip": "10.11.12.9",
+                }),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(primary, "10.11.12.9/24".parse::<IpNet>().unwrap());
+        assert!(secondary.is_none());
+
+        // A static V6 request cannot be honoured by a legacy client: each
+        // session is single-stack V4.
+        let (_, primary, secondary) = auth
+            .authenticate_user(
+                json!({
+                    "username": "user",
+                    "password": "password",
+                    "static_client_ip_v6": "fd00::9",
+                }),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(primary.addr().is_ipv4());
+        assert!(secondary.is_none());
     }
 }

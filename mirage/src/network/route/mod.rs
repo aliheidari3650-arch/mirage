@@ -10,7 +10,9 @@ pub enum RouteTarget {
 #[cfg(all(unix, not(target_os = "ios")))]
 mod posix;
 #[cfg(all(unix, not(target_os = "ios")))]
-pub use posix::{add_routes, delete_routes, get_default_gateway, get_gateway_for};
+pub use posix::{
+    add_routes, delete_routes, get_default_gateway, get_default_gateway_for, get_gateway_for,
+};
 
 #[cfg(target_os = "macos")]
 mod route_socket;
@@ -22,7 +24,8 @@ mod netlink_socket;
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    add_routes, delete_routes, get_default_gateway, get_gateway_for, resolve_source_ip,
+    add_routes, delete_routes, get_default_gateway, get_default_gateway_for, get_gateway_for,
+    resolve_source_ip,
 };
 
 // iOS: routes are managed by NEPacketTunnelNetworkSettings
@@ -52,6 +55,12 @@ pub fn get_default_gateway() -> crate::Result<IpAddr> {
 pub fn get_gateway_for(_target: IpAddr) -> crate::Result<RouteTarget> {
     Err(crate::MirageError::system(
         "get_gateway_for not supported on iOS",
+    ))
+}
+#[cfg(target_os = "ios")]
+pub fn get_default_gateway_for(_family: IpAddr) -> crate::Result<IpAddr> {
+    Err(crate::MirageError::system(
+        "get_default_gateway_for not supported on iOS",
     ))
 }
 

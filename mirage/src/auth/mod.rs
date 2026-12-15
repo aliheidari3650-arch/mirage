@@ -18,9 +18,18 @@ pub trait ServerAuthenticator: Send + Sync {
     ///
     /// # Arguments
     /// * `authentication_payload` - The authentication data submitted by the client
+    /// * `skip_ip_allocation` - True for a session-join connection: the
+    ///   returned addresses are placeholders and the session's existing
+    ///   addresses are used instead
+    /// * `allow_v6_primary` - Whether the client can use an IPv6-primary
+    ///   tunnel address. When false and the pool's primary network is IPv6,
+    ///   the authenticator allocates the IPv4 secondary network as the
+    ///   client's primary (and only) address, so legacy clients receive a
+    ///   configuration they can install.
     ///
     /// # Returns
-    /// A tuple containing the authenticated username and assigned client IP address
+    /// A tuple containing the authenticated username, the assigned primary
+    /// client address and the optional opposite-family secondary address
     ///
     /// # Errors
     /// Returns `AuthError` variants for authentication failures, including:
@@ -31,6 +40,7 @@ pub trait ServerAuthenticator: Send + Sync {
         &self,
         authentication_payload: Value,
         skip_ip_allocation: bool,
+        allow_v6_primary: bool,
     ) -> Result<(String, IpNet, Option<IpNet>)>;
 }
 
