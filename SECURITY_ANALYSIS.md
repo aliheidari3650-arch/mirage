@@ -1,6 +1,6 @@
-# Mirage VPN — 安全与隐匿性分析
+# Turbo VPN — 安全与隐匿性分析
 
-> 本文档基于论文 *[Killing the Parrot: How to Fingerprint & Detect REALITY]* 的攻击模型，结合代码审计，对 Mirage 的安全性进行深度分析。
+> 本文档基于论文 *[Killing the Parrot: How to Fingerprint & Detect REALITY]* 的攻击模型，结合代码审计，对 Turbo 的安全性进行深度分析。
 
 ---
 
@@ -8,9 +8,9 @@
 
 ### 1. BoringSSL 全链路 — CCS 阈值攻击免疫 ✅
 
-Mirage 使用 `boring = "4"` (BoringSSL Rust 绑定)，服务端全链路均为 BoringSSL。
+Turbo 使用 `boring = "4"` (BoringSSL Rust 绑定)，服务端全链路均为 BoringSSL。
 
-| 探测方式 | Mirage (BoringSSL) | Reality (Go) |
+| 探测方式 | Turbo (BoringSSL) | Reality (Go) |
 |---|---|---|
 | Warning Alert 计数器 | **4** (原生) | 16 (暴露) |
 | TLS 1.3 明文 CCS | **Bad Record MAC** | 计入计数器 (暴露) |
@@ -19,8 +19,8 @@ Mirage 使用 `boring = "4"` (BoringSSL Rust 绑定)，服务端全链路均为 
 
 ### 2. TLS 指纹原生真实 ✅
 
-BoringSSL 是 Chrome 的底层 TLS 库。Mirage 不是"模拟" Chrome 指纹 (uTLS 的做法)，**就是 Chrome 的 TLS 栈本身**。
-任何 JA3/JA4 指纹检测、ECH GREASE 检测、注入式攻击 (论文 4.5) 都无法区分 Mirage 与真实 Chrome。
+BoringSSL 是 Chrome 的底层 TLS 库。Turbo 不是"模拟" Chrome 指纹 (uTLS 的做法)，**就是 Chrome 的 TLS 栈本身**。
+任何 JA3/JA4 指纹检测、ECH GREASE 检测、注入式攻击 (论文 4.5) 都无法区分 Turbo 与真实 Chrome。
 
 ### 3. ALPN ShortID 认证 — 常量时间比较 ✅
 
@@ -49,7 +49,7 @@ XMUX 多连接池 + 随机化 lifetime + EWMA 延迟追踪，对抗长连接指�
 
 ```
 正常 Chrome ALPN: ["h2", "http/1.1"]
-Mirage 客户端:    ["h2", "http/1.1", "abcd1234"]
+Turbo 客户端:    ["h2", "http/1.1", "abcd1234"]
                                       ^^^^^^^^^^^
                                       非标准 ALPN — 被动可检测
 ```
@@ -100,7 +100,7 @@ impl Drop for FrameCipher {
 
 **问题**: 论文 4.4 的重放式探测 — 审查者将 ClientHello 重放到真实目标服务器对比 ServerHello 响应。
 
-Mirage 的 Proxy 回落在 ClientHello 解析阶段就会介入（无有效 ShortID → TCP pipe to 真实服务器），探测者拿到的是真实服务器的 ServerHello。**但代理增加了一跳**：
+Turbo 的 Proxy 回落在 ClientHello 解析阶段就会介入（无有效 ShortID → TCP pipe to 真实服务器），探测者拿到的是真实服务器的 ServerHello。**但代理增加了一跳**：
 
 | 子问题 | 说明 |
 |---|---|
@@ -218,7 +218,7 @@ QUIC 连接的 TLS 行为是 rustls 的，不是 BoringSSL 的。如果审查者
 
 ## 三、论文攻击方式对照
 
-| 论文攻击方式 | Reality (Go/uTLS) | **Mirage** |
+| 论文攻击方式 | Reality (Go/uTLS) | **Turbo** |
 |---|---|---|
 | JA3/JA4 指纹 | ⚠️ uTLS 模拟 | ✅ BoringSSL 原生 |
 | CCS 计数器阈值 | ❌ 16 vs 32 | ✅ 32 (原生) |
@@ -235,7 +235,7 @@ QUIC 连接的 TLS 行为是 rustls 的，不是 BoringSSL 的。如果审查者
 
 | 检测手段 | 对策 | 状态 |
 |---------|------|------|
-| **SNI 阻断** | Mirage 伪装 (TCP) / JLS (QUIC) | ✅ |
+| **SNI 阻断** | Turbo 伪装 (TCP) / JLS (QUIC) | ✅ |
 | **TLS 指纹识别** | BoringSSL (Chrome 同源指纹) | ✅ |
 | **CCS 阈值攻击** | BoringSSL (阈值 32，全链路一致) | ✅ |
 | **注入式探测** | BoringSSL 原生行为 | ✅ |

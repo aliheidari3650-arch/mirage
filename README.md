@@ -1,10 +1,10 @@
-# Mirage（开发测试中）
+# Turbo（开发测试中）
 
-[![Crates.io](https://img.shields.io/crates/v/mirage.svg)](https://crates.io/crates/mirage)
-[![Documentation](https://docs.rs/mirage/badge.svg)](https://docs.rs/mirage/)
+[![Crates.io](https://img.shields.io/crates/v/turbo-vpn.svg)](https://crates.io/crates/turbo-vpn)
+[![Documentation](https://docs.rs/turbo-vpn/badge.svg)](https://docs.rs/turbo-vpn/)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENCE)
 
-> **Mirage** 是一款基于 Rust 开发的下一代隐匿 L3 VPN，集成 **BoringSSL** (Chrome 同源)、**Mirage 伪装协议** (TCP SNI 伪装 + 抗主动探测)、**JLS** (QUIC 层伪装 + 0-RTT)，以及智能流量混淆。
+> **Turbo** 是一款基于 Rust 开发的下一代隐匿 L3 VPN，集成 **BoringSSL** (Chrome 同源)、**Turbo 伪装协议** (TCP SNI 伪装 + 抗主动探测)、**JLS** (QUIC 层伪装 + 0-RTT)，以及智能流量混淆。
 
 <img src="resources/docs/gui.png" alt="GUI" width="800">
 
@@ -17,12 +17,12 @@
 不是"模拟"Chrome 指纹 (uTLS 的做法)，**就是 Chrome 的 TLS 栈本身**。
 针对论文 *Killing the Parrot* 揭示的 CCS 阈值攻击、注入式探测、ECH GREASE 泄露等问题**完全免疫**。
 
-### 🎭 Mirage 伪装协议
+### 🎭 Turbo 伪装协议
 TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法流量：
 - **TCP 层**: BoringSSL (Chrome 指纹) + SNI 伪装 + 认证，验证失败反向代理到真实网站
 - **QUIC 层**: JLS 伪装 (rustls-jls) + 0-RTT 超低延迟，未认证连接自动转发到上游真实网站
 - **伪装认证**: `camouflage.secret` (≥ 32 字节) 派生的 HMAC 令牌放在 ClientHello `legacy_session_id` 中，服务端常量时间校验 + 重放缓存 + 时间窗；`short_ids` 已废弃
-- **证书 pin**: `camouflage.server_pins` (`sha256/<base64 SPKI>`) 防止中间人，`mirage pin --cert <pem>` 生成；无需目标网站证书即可伪装任意域名，抗主动探测
+- **证书 pin**: `camouflage.server_pins` (`sha256/<base64 SPKI>`) 防止中间人，`turbo pin --cert <pem>` 生成；无需目标网站证书即可伪装任意域名，抗主动探测
 
 ### 🚀 高性能双协议传输
 - **TCP 模式**: Length-Prefixed 帧协议 + BBR 拥塞控制 + TCP_QUICKACK + Smart Batching
@@ -49,7 +49,7 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 
 ## 架构对比
 
-| 特性 | Mirage | Xray (Reality) | NaiveProxy | AnyTLS | OpenVPN |
+| 特性 | Turbo | Xray (Reality) | NaiveProxy | AnyTLS | OpenVPN |
 |------|--------|----------------|------------|--------|---------|
 | **传输层** | TCP/TLS + QUIC + WS/gRPC + 优先级回退 | TCP/TLS, QUIC, WS, gRPC | Chromium HTTP/2 | 自定义 TLS | TCP/UDP (自定义) |
 | **TLS 库** | **BoringSSL** (Chrome 同源) | uTLS (Go 模拟) | Chromium (原生) | OpenSSL | OpenSSL |
@@ -68,7 +68,7 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 
 **核心安全能力：**
 
-| 论文攻击方式 | Reality (Go/uTLS) | **Mirage** |
+| 论文攻击方式 | Reality (Go/uTLS) | **Turbo** |
 |---|---|---|
 | JA3/JA4 指纹 | ⚠️ uTLS 模拟 | ✅ BoringSSL 原生 |
 | CCS 计数器阈值 | ❌ 致命 (16 vs 32) | ✅ 免疫 (32 全链路) |
@@ -86,7 +86,7 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 **本版本新增的防护：**
 
 - **伪装认证**: ClientHello `legacy_session_id` 中的 HMAC-SHA256 令牌（由 `camouflage.secret` 派生），常量时间校验、重放缓存、±120 秒时间窗；`short_ids` 已废弃并忽略。
-- **证书 pin**: mirage 模式客户端默认必须配置 `camouflage.server_pins`（除非显式 `transport.insecure = true`、所有流协议都 `cdn = true` 由 CDN 终止，或协议只有 UDP），自签名证书也能防中间人；pin 在加载时校验格式且错误信息不回显内容。
+- **证书 pin**: turbo 模式客户端默认必须配置 `camouflage.server_pins`（除非显式 `transport.insecure = true`、所有流协议都 `cdn = true` 由 CDN 终止，或协议只有 UDP），自签名证书也能防中间人；pin 在加载时校验格式且错误信息不回显内容。
 - **每连接内层密钥**: 双方每次连接交换 nonce，经 HKDF 派生独立密钥；启用内层加密时，缺少密钥或 nonce 的旧对端会被拒绝（MUX 同样拒绝），绝不回退明文。
 - **有界伪装回落**: 未认证连接转发到 `target_sni` 时使用共享连接池：启动时解析 DNS 并后台刷新（探测路径无 DNS 查询）、预热连接、全局 256 并发上限、60 秒空闲 / 300 秒绝对超时、每连接 64 MiB 上限。
 - **生命周期钩子加固**: 接口名白名单（≤ 15 字符，仅字母数字与 `_ . -`），单条命令 10 秒超时并终止整个进程组，stdout/stderr 各截断到 64 KiB。
@@ -115,7 +115,7 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 
 ```bash
 cargo build --release
-cargo install --path mirage
+cargo install --path turbo
 ```
 
 **macOS / iOS GUI**:
@@ -125,37 +125,37 @@ cargo install --path mirage
 zsh resources/scripts/build-apple.sh
 
 # 用 Xcode 打开并构建
-open apple/Mirage/Mirage.xcodeproj
+open apple/Turbo/Turbo.xcodeproj
 # ⌘⇧K (Clean Build Folder) → ⌘R (Run)
 ```
 
 ### 使用
 
 ```bash
-mirage client --config client.toml   # 运行客户端
-mirage server --config server.toml   # 运行服务端
-mirage users --add users             # 管理用户
-mirage pin --cert server_cert.pem    # 打印证书公钥 pin（填入客户端的 camouflage.server_pins）
-mirage pin --fetch vpn.example.com:443          # 从运行中的服务器获取 pin（TOFU，需核对）
-mirage pin --fetch --config client.toml         # 从客户端配置读取 host/port/SNI/伪装设置
+turbo client --config client.toml   # 运行客户端
+turbo server --config server.toml   # 运行服务端
+turbo users --add users             # 管理用户
+turbo pin --cert server_cert.pem    # 打印证书公钥 pin（填入客户端的 camouflage.server_pins）
+turbo pin --fetch vpn.example.com:443          # 从运行中的服务器获取 pin（TOFU，需核对）
+turbo pin --fetch --config client.toml         # 从客户端配置读取 host/port/SNI/伪装设置
 ```
 
 ### Docker
 
-镜像以非 root 用户 `mirage` 运行，二进制仅带 `cap_net_admin` 与 `cap_net_bind_service` 文件能力；
-`ENTRYPOINT` 为 `/usr/local/bin/mirage`，默认 `CMD` 为 `server --config /etc/mirage/server.toml`：
+镜像以非 root 用户 `turbo` 运行，二进制仅带 `cap_net_admin` 与 `cap_net_bind_service` 文件能力；
+`ENTRYPOINT` 为 `/usr/local/bin/turbo`，默认 `CMD` 为 `server --config /etc/turbo/server.toml`：
 
 ```bash
 docker run --rm \
   --cap-add=NET_ADMIN --device=/dev/net/tun \
   -p 443:443/tcp -p 443:443/udp \
-  -v $(pwd)/config:/etc/mirage \
-  m0dex/mirage:latest
+  -v $(pwd)/config:/etc/turbo \
+  ghcr.io/aliheidari3650-arch/turbo-vpn:latest
 ```
 
 - `--cap-add=NET_ADMIN` 与 `--device=/dev/net/tun` 用于创建 TUN 接口；`cap_net_bind_service` 让非 root 进程可以绑定 443。
-- 把 `server.toml`（以及证书、私钥、users 文件）放在挂载的 `config/` 目录，容器内路径为 `/etc/mirage/`。
-- 运行客户端时覆盖默认命令：`m0dex/mirage:latest client --config /etc/mirage/client.toml`。
+- 把 `server.toml`（以及证书、私钥、users 文件）放在挂载的 `config/` 目录，容器内路径为 `/etc/turbo/`。
+- 运行客户端时覆盖默认命令：`ghcr.io/aliheidari3650-arch/turbo-vpn:latest client --config /etc/turbo/client.toml`。
 
 ---
 
@@ -170,18 +170,18 @@ docker run --rm \
 
 ### 伪装认证与证书 pin
 
-`camouflage.secret` 是客户端与服务端共享的伪装密钥（至少 32 字节，两端必须一致）。服务端在 mirage 模式下始终需要它；客户端在有 `tcp` 或未显式 `cdn = true` 的 `websocket`/`grpc` 时需要。用 `openssl rand -hex 32` 生成。示例配置中的 `<output of: openssl rand -hex 32>` 只是占位符，必须替换为实际生成的值（该字面量本身是公开的，不能直接使用）。
+`camouflage.secret` 是客户端与服务端共享的伪装密钥（至少 32 字节，两端必须一致）。服务端在 turbo 模式下始终需要它；客户端在有 `tcp` 或未显式 `cdn = true` 的 `websocket`/`grpc` 时需要。用 `openssl rand -hex 32` 生成。示例配置中的 `<output of: openssl rand -hex 32>` 只是占位符，必须替换为实际生成的值（该字面量本身是公开的，不能直接使用）。
 
 `camouflage.short_ids` 已废弃并被忽略（仅打印警告）：旧实现把 ShortID 放在 ALPN 中，可被被动识别；现在改为在 ClientHello `legacy_session_id` 中携带 HMAC 令牌。
 
-`camouflage.server_pins` 是客户端信任服务端的方式，格式为 `sha256/<base64 SPKI>`（HPKP 风格，对叶证书 DER SubjectPublicKeyInfo 做 SHA-256）。mirage 模式下，只要协议列表里有 `tcp`，或有未显式 `cdn = true` 的 `websocket`/`grpc`，且 `transport.insecure = false`，就至少需要一个 pin，否则启动失败（fail closed）。可同时配置多个 pin 以支持密钥轮换。在服务端运行 `mirage pin --cert <certificate_file>` 获取。
+`camouflage.server_pins` 是客户端信任服务端的方式，格式为 `sha256/<base64 SPKI>`（HPKP 风格，对叶证书 DER SubjectPublicKeyInfo 做 SHA-256）。turbo 模式下，只要协议列表里有 `tcp`，或有未显式 `cdn = true` 的 `websocket`/`grpc`，且 `transport.insecure = false`，就至少需要一个 pin，否则启动失败（fail closed）。可同时配置多个 pin 以支持密钥轮换。在服务端运行 `turbo pin --cert <certificate_file>` 获取。
 
 也可以直接从运行中的服务器获取 pin：
 
-- `mirage pin --fetch host:port [--sni <name>]`：连接服务器并打印 pin（`--sni` 覆盖默认 SNI；IPv6 目标写作 `[addr]:port`）。不带 `--config` 时不会携带伪装设置，mirage 模式下可能拿到伪装目标站点的 pin，必须核对。
-- `mirage pin --fetch --config client.toml`：从客户端配置读取 `server.host`/`server.port`、SNI 与 `[camouflage]` 设置（显式 `host:port` 优先；`--config`/`--sni` 必须与 `--fetch` 一起使用）。
-- mirage 模式下 fetch 会像真实客户端一样使用 `camouflage.secret` 做 session-id 认证，因此拿到的是 Mirage 服务端证书；没有 secret 时会在连接前拒绝（否则只会得到伪装目标站点的 pin）。
-- 获取到的 pin 是 TOFU（首次使用即信任）：必须与服务端运维执行 `mirage pin --cert <server_cert.pem>` 的输出核对后再使用。
+- `turbo pin --fetch host:port [--sni <name>]`：连接服务器并打印 pin（`--sni` 覆盖默认 SNI；IPv6 目标写作 `[addr]:port`）。不带 `--config` 时不会携带伪装设置，turbo 模式下可能拿到伪装目标站点的 pin，必须核对。
+- `turbo pin --fetch --config client.toml`：从客户端配置读取 `server.host`/`server.port`、SNI 与 `[camouflage]` 设置（显式 `host:port` 优先；`--config`/`--sni` 必须与 `--fetch` 一起使用）。
+- turbo 模式下 fetch 会像真实客户端一样使用 `camouflage.secret` 做 session-id 认证，因此拿到的是 Turbo 服务端证书；没有 secret 时会在连接前拒绝（否则只会得到伪装目标站点的 pin）。
+- 获取到的 pin 是 TOFU（首次使用即信任）：必须与服务端运维执行 `turbo pin --cert <server_cert.pem>` 的输出核对后再使用。
 
 桌面 GUI 提供 “Fetch server pin” / “Paste pin”。Apple 原生应用（macOS/iOS）也提供相同的 pin 获取/粘贴与 IPv6 主网络支持，Swift 部分需 macOS CI 验证（详见 [apple/README.md](apple/README.md)）。
 
@@ -198,7 +198,7 @@ password = "password"
 protocols = ["tcp"]
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
@@ -210,18 +210,18 @@ level = "info"
 服务端（pin 是客户端概念，服务端无需配置）：
 
 ```toml
-name = "mirage0"
-certificate_file = "/etc/mirage/server_cert.pem"
-certificate_key_file = "/etc/mirage/server_key.pem"
+name = "turbo0"
+certificate_file = "/etc/turbo/server_cert.pem"
+certificate_key_file = "/etc/turbo/server_key.pem"
 bind_address = "0.0.0.0"
 bind_port = 443
 tunnel_network = "10.11.12.1/24"
 
 [authentication]
-users_file = "/etc/mirage/users"
+users_file = "/etc/turbo/users"
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 
@@ -251,7 +251,7 @@ password = "password"
 protocols = ["tcp"]
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 inner_key = "<output of: openssl rand -hex 32>"
@@ -268,18 +268,18 @@ level = "info"
 服务端对应配置：
 
 ```toml
-name = "mirage0"
-certificate_file = "/etc/mirage/server_cert.pem"
-certificate_key_file = "/etc/mirage/server_key.pem"
+name = "turbo0"
+certificate_file = "/etc/turbo/server_cert.pem"
+certificate_key_file = "/etc/turbo/server_key.pem"
 bind_address = "0.0.0.0"
 bind_port = 443
 tunnel_network = "10.11.12.1/24"
 
 [authentication]
-users_file = "/etc/mirage/users"
+users_file = "/etc/turbo/users"
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 inner_key = "<output of: openssl rand -hex 32>"
@@ -295,9 +295,9 @@ level = "info"
 
 客户端在 `protocols` 中加入 `"websocket"` / `"grpc"`（顺序即优先级，可继续保留 `"tcp"` 作为回退；客户端不使用 `enabled` 字段），并用 `[transport.websocket]` / `[transport.grpc]` 配置路径与名字。服务端用 `[websocket] enabled` / `[grpc] enabled` 开启监听，`[fallback]` 控制未匹配请求返回的页面，`cdn_server_names` 列出 CDN 回源使用的 SNI（要求启用 websocket 或 grpc，且不能等于 `camouflage.target_sni`；空项或以点结尾的项会被忽略并记录警告）。
 
-命中 `cdn_server_names` 的连接只提供 WebSocket/gRPC：其他请求（包括普通 Mirage TCP 认证帧）一律返回 `[fallback]` 页面，绝不进入 Mirage 认证。`[fallback]` 是未匹配请求的回落页面（不含 `Server`/`Date`/版本头），WebSocket 握手不匹配、非 WS/gRPC 的 HTTP 请求以及 CDN SNI 上的其他流量使用它；注意 gRPC 路径的不匹配响应目前仍是固定的 `text/plain` 响应，只使用 `fallback.status`，不使用 `content_type`/`body`；非 CDN 域名上的普通 TCP 客户端不受影响，仍与 WS/gRPC 共存。
+命中 `cdn_server_names` 的连接只提供 WebSocket/gRPC：其他请求（包括普通 Turbo TCP 认证帧）一律返回 `[fallback]` 页面，绝不进入 Turbo 认证。`[fallback]` 是未匹配请求的回落页面（不含 `Server`/`Date`/版本头），WebSocket 握手不匹配、非 WS/gRPC 的 HTTP 请求以及 CDN SNI 上的其他流量使用它；注意 gRPC 路径的不匹配响应目前仍是固定的 `text/plain` 响应，只使用 `fallback.status`，不使用 `content_type`/`body`；非 CDN 域名上的普通 TCP 客户端不受影响，仍与 WS/gRPC 共存。
 
-`cdn = false`（默认）时信任规则与 TCP 完全一致：mirage 模式 = pin + 伪装 session id。`cdn = true` 是显式 opt-in：必须同时设置 `host`（WebSocket）或 `authority`（gRPC），TLS 由该 CDN 主机以标准 WebPKI 校验，不再使用 pin，也不发送伪装 session id。
+`cdn = false`（默认）时信任规则与 TCP 完全一致：turbo 模式 = pin + 伪装 session id。`cdn = true` 是显式 opt-in：必须同时设置 `host`（WebSocket）或 `authority`（gRPC），TLS 由该 CDN 主机以标准 WebPKI 校验，不再使用 pin，也不发送伪装 session id。
 
 客户端：
 
@@ -322,7 +322,7 @@ path = "/mirage.MirageTunnel/Stream"
 authority = "vpn.example.com"
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 server_pins = ["sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="]
@@ -334,19 +334,19 @@ level = "info"
 服务端：
 
 ```toml
-name = "mirage0"
-certificate_file = "/etc/mirage/server_cert.pem"
-certificate_key_file = "/etc/mirage/server_key.pem"
+name = "turbo0"
+certificate_file = "/etc/turbo/server_cert.pem"
+certificate_key_file = "/etc/turbo/server_key.pem"
 bind_address = "0.0.0.0"
 bind_port = 443
 tunnel_network = "10.11.12.1/24"
 cdn_server_names = ["cdn.example.com"]
 
 [authentication]
-users_file = "/etc/mirage/users"
+users_file = "/etc/turbo/users"
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 secret = "<output of: openssl rand -hex 32>"
 
@@ -367,7 +367,7 @@ body = "<html><head><title>Welcome</title></head><body>OK</body></html>"
 level = "info"
 ```
 
-显式 CDN 的客户端（所有 mirage 流都由 CDN 终止时不需要 pin/secret）：
+显式 CDN 的客户端（所有 turbo 流都由 CDN 终止时不需要 pin/secret）：
 
 ```toml
 [server]
@@ -386,7 +386,7 @@ host = "cdn.example.com"
 cdn = true
 
 [camouflage]
-mode = "mirage"
+mode = "turbo"
 target_sni = "www.microsoft.com"
 
 [log]
@@ -402,19 +402,19 @@ level = "info"
 
 旧客户端（未声明 IPv6-primary 能力）会拿到 IPv4 辅助网络作为其唯一地址；如果没有配置 IPv4 辅助网络，认证会被拒绝。
 
-客户端 `[server] host` 中的 IPv6 地址可写裸地址或方括号形式（`fd00::1` / `[fd00::1]`）：连接字符串始终输出 `[addr]:port`，SNI 不会使用 IP 字面量（此时证书按 IP SAN 校验），`mirage pin --fetch` 的目标写作 `[addr]:port`。
+客户端 `[server] host` 中的 IPv6 地址可写裸地址或方括号形式（`fd00::1` / `[fd00::1]`）：连接字符串始终输出 `[addr]:port`，SNI 不会使用 IP 字面量（此时证书按 IP SAN 校验），`turbo pin --fetch` 的目标写作 `[addr]:port`。
 
 ```toml
-name = "mirage0"
-certificate_file = "/etc/mirage/server_cert.pem"
-certificate_key_file = "/etc/mirage/server_key.pem"
+name = "turbo0"
+certificate_file = "/etc/turbo/server_cert.pem"
+certificate_key_file = "/etc/turbo/server_key.pem"
 bind_address = "::"
 bind_port = 443
 tunnel_network = "fd00::1/64"
 tunnel_network_v4 = "10.11.12.1/24"
 
 [authentication]
-users_file = "/etc/mirage/users"
+users_file = "/etc/turbo/users"
 
 [camouflage]
 mode = "none"
@@ -434,7 +434,7 @@ level = "info"
 
 IPv6 被禁用的主机会被识别（Linux 读取 `disable_ipv6`，macOS 用 socket 探测，Windows 查询 `GetIpForwardTable2(AF_INET6)`），IPv6 路由失败时不会强行中止连接；Windows 上的实际返回值仍需 CI 确认。
 
-仍需 CI/真机验证：Linux 的 netns 测试（需 root 与 `/dev/net/tun`，`cargo test -p mirage --lib linux_full_tunnel_blackhole_routes_in_private_netns -- --ignored`）目前只覆盖 IPv4-only 方向；macOS 需确认路由 socket 接受无该地址族地址的 utun 上的 on-link `/1` 路由、流量确实被捕获并丢弃、断开后路由被删除且主机连通性恢复；Windows 需确认 Wintun/`CreateIpForwardEntry2` 接受 unspecified next-hop 的 `/1` 对、metric 5 生效、断开时删除、跨地址族服务器排除，以及 IPv6 禁用时的查询结果；macOS/iOS CI 需确认 NetworkExtension 接受 Apple 的占位设置。
+仍需 CI/真机验证：Linux 的 netns 测试（需 root 与 `/dev/net/tun`，`cargo test -p turbo-vpn --lib linux_full_tunnel_blackhole_routes_in_private_netns -- --ignored`）目前只覆盖 IPv4-only 方向；macOS 需确认路由 socket 接受无该地址族地址的 utun 上的 on-link `/1` 路由、流量确实被捕获并丢弃、断开后路由被删除且主机连通性恢复；Windows 需确认 Wintun/`CreateIpForwardEntry2` 接受 unspecified next-hop 的 `/1` 对、metric 5 生效、断开时删除、跨地址族服务器排除，以及 IPv6 禁用时的查询结果；macOS/iOS CI 需确认 NetworkExtension 接受 Apple 的占位设置。
 
 ### 混淆与填充校验
 
@@ -447,7 +447,7 @@ IPv6 被禁用的主机会被识别（Linux 读取 `disable_ipv6`，macOS 用 so
 ## 网络配置 (服务端)
 
 使用 `post_up` / `post_down` 生命周期脚本配置网络，与 WireGuard 的 PostUp/PostDown 用法一致。
-`%i` 会自动替换为 TUN 接口名（如 `mirage0` 或 `interface_name` 指定的名称）。
+`%i` 会自动替换为 TUN 接口名（如 `turbo0` 或 `interface_name` 指定的名称）。
 
 > [!NOTE]
 > 生命周期钩子有安全限制：接口名必须在白名单内（≤ 15 字符，仅字母数字与 `_ . -`，不能以 `-` 开头），否则不执行任何钩子；每条命令 10 秒超时（超时终止整个进程组），stdout/stderr 各最多保留 64 KiB。
@@ -456,7 +456,7 @@ IPv6 被禁用的主机会被识别（Linux 读取 `disable_ipv6`，macOS 用 so
 
 ```toml
 # 指定 TUN 接口名（可选）
-interface_name = "mirage0"
+interface_name = "turbo0"
 
 post_up = [
     "sysctl -w net.ipv4.ip_forward=1",
@@ -481,21 +481,21 @@ post_down = [
 ### nftables (Debian 13+ / Ubuntu 22.04+ / RHEL 9+)
 
 ```toml
-interface_name = "mirage0"
+interface_name = "turbo0"
 
 post_up = [
     "sysctl -w net.ipv4.ip_forward=1",
     "sysctl -w net.ipv6.conf.all.forwarding=1",
-    "nft add table inet mirage",
-    "nft add chain inet mirage forward { type filter hook forward priority 0 \\; policy accept \\; }",
-    "nft add rule inet mirage forward iifname %i accept",
-    "nft add rule inet mirage forward oifname %i accept",
-    "nft add chain inet mirage postrouting { type nat hook postrouting priority 100 \\; }",
-    "nft add rule inet mirage postrouting ip saddr 10.0.0.0/24 oifname eth0 masquerade",
-    "nft add rule inet mirage postrouting ip6 saddr fd00::/64 oifname eth0 masquerade",
+    "nft add table inet turbo",
+    "nft add chain inet turbo forward { type filter hook forward priority 0 \\; policy accept \\; }",
+    "nft add rule inet turbo forward iifname %i accept",
+    "nft add rule inet turbo forward oifname %i accept",
+    "nft add chain inet turbo postrouting { type nat hook postrouting priority 100 \\; }",
+    "nft add rule inet turbo postrouting ip saddr 10.0.0.0/24 oifname eth0 masquerade",
+    "nft add rule inet turbo postrouting ip6 saddr fd00::/64 oifname eth0 masquerade",
 ]
 post_down = [
-    "nft delete table inet mirage",
+    "nft delete table inet turbo",
 ]
 ```
 
@@ -510,8 +510,8 @@ post_down = [
 使用 `Argon2` 加密存储密码：
 
 ```bash
-mirage users --add /path/to/users      # 添加用户（users 为用户文件路径，默认 ./users）
-mirage users --delete /path/to/users   # 删除用户
+turbo users --add /path/to/users      # 添加用户（users 为用户文件路径，默认 ./users）
+turbo users --delete /path/to/users   # 删除用户
 ```
 
 ---
@@ -519,11 +519,11 @@ mirage users --delete /path/to/users   # 删除用户
 ## 路线图
 
 - [x] **Phase 1**: TCP/TLS 隧道
-- [x] **Phase 2**: Mirage 伪装协议 (TCP 层 SNI 伪装 + 抗主动探测)
+- [x] **Phase 2**: Turbo 伪装协议 (TCP 层 SNI 伪装 + 抗主动探测)
 - [x] **Phase 3**: 流量混淆 (Padding, Jitter, Heartbeat)
 - [x] **Phase 4**: QUIC 传输 (h3 伪装, 0-RTT, Port Hopping)
 - [x] **Phase 5**: 双栈聚合 + 连接轮换
-- [x] **Phase 6**: **JLS 集成** — QUIC 层 Mirage 伪装 (无需证书, 0-RTT, 抗主动探测)
+- [x] **Phase 6**: **JLS 集成** — QUIC 层 Turbo 伪装 (无需证书, 0-RTT, 抗主动探测)
 - [x] **Phase 7**: **Apple 原生 GUI** — SwiftUI (macOS + iOS/iPadOS) + Network Extension
 - [x] **Phase 7.5**: **纵深加密** — 应用层 ChaCha20-Poly1305 AEAD + TLS 记录填充 + 双向填充对称
 - [x] **Phase 8**: CDN 支持 (WebSocket, gRPC)
@@ -532,4 +532,4 @@ mirage users --delete /path/to/users   # 删除用户
 
 ## 许可证
 
-Mirage 使用 AGPL-3.0 许可证。
+Turbo 使用 AGPL-3.0 许可证。
