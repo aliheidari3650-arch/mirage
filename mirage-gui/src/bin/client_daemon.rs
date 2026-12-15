@@ -1,14 +1,18 @@
 #![windows_subsystem = "windows"]
 
 use clap::Parser;
+use ipnet::IpNet;
 use mirage::client::MirageClient;
 use mirage::config::{ClientConfig, FromPath};
 use mirage::network::interface::tun_rs::TunRsInterface;
+use mirage::network::interface::InterfaceIO;
+use mirage::network::packet::Packet;
 use mirage::{MirageError, Result};
 use mirage_gui::gui::GuiError;
 use mirage_gui::ipc::{ClientStatus, ConnectionMetrics, ConnectionStatus, IpcClient, IpcMessage};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::time::sleep;
@@ -35,9 +39,168 @@ pub struct Args {
 #[derive(Clone, Default)]
 struct ConnectionState {
     start_time: Option<Instant>,
+    // Primary addresses of either family (IPv6 on an IPv6-primary server).
     client_address: Option<ipnet::IpNet>,
     server_address: Option<ipnet::IpNet>,
+    // Optional secondary addresses of the opposite family.
+    client_address_v6: Option<ipnet::IpNet>,
+    server_address_v6: Option<ipnet::IpNet>,
     is_running: bool,
+}
+
+/// Tunnel addresses the server assigned when the interface was created.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct AssignedTunnel {
+    client_address: Option<IpNet>,
+    client_address_v6: Option<IpNet>,
+    // Server tunnel gateways, captured when the interface configures routes.
+    server_gateway_v4: Option<IpAddr>,
+    server_gateway_v6: Option<IpAddr>,
+}
+
+impl AssignedTunnel {
+    /// Keeps both addresses verbatim: the primary may be IPv6 and the
+    /// secondary IPv4 (or the other way round).
+    fn from_interface(primary: IpNet, secondary: Option<IpNet>) -> Self {
+        Self {
+            client_address: Some(primary),
+            client_address_v6: secondary,
+            ..Default::default()
+        }
+    }
+
+    /// Records the per-family server gateways seen by `configure_routes`.
+    fn set_server_gateways(&mut self, gateway_v4: Option<IpAddr>, gateway_v6: Option<IpAddr>) {
+        self.server_gateway_v4 = gateway_v4;
+        self.server_gateway_v6 = gateway_v6;
+    }
+
+    /// Returns the server tunnel `(primary, secondary)` addresses, with the
+    /// primary in the same family as the client primary. The prefix is taken
+    /// from the client network of the same family (the gateway is a host in
+    /// that tunnel subnet), falling back to a host prefix.
+    fn server_addresses(&self) -> (Option<IpNet>, Option<IpNet>) {
+        let client_nets = [self.client_address, self.client_address_v6];
+        let prefix_for = |ip: IpAddr| -> u8 {
+            client_nets
+                .into_iter()
+                .flatten()
+                .find(|net| net.addr().is_ipv4() == ip.is_ipv4())
+                .map(|net| net.prefix_len())
+                .unwrap_or(if ip.is_ipv4() { 32 } else { 128 })
+        };
+        let v4 = self
+            .server_gateway_v4
+            .and_then(|ip| IpNet::new(ip, prefix_for(ip)).ok());
+        let v6 = self
+            .server_gateway_v6
+            .and_then(|ip| IpNet::new(ip, prefix_for(ip)).ok());
+
+        match self.client_address.map(|net| net.addr().is_ipv6()) {
+            Some(true) => (v6, v4),
+            Some(false) => (v4, v6),
+            None => (v4, v6),
+        }
+    }
+}
+
+/// Filled by [`ReportingTun::create_interface`] from inside the client task.
+static ASSIGNED_TUNNEL: StdMutex<Option<AssignedTunnel>> = StdMutex::new(None);
+
+/// `TunRsInterface` wrapper that records the addresses the server assigned.
+///
+/// The client owns its `MirageClient` while `start()` runs, so the daemon
+/// cannot read `MirageClient::client_address()` directly; the interface
+/// creation hook is the earliest place the assigned addresses are visible.
+/// Both families are kept as `IpNet`, so an IPv6 primary and an IPv4
+/// secondary survive unchanged.
+struct ReportingTun {
+    inner: TunRsInterface,
+}
+
+impl InterfaceIO for ReportingTun {
+    fn create_interface(
+        interface_address: IpNet,
+        interface_address_v6: Option<IpNet>,
+        mtu: u16,
+        tunnel_gateway: Option<IpAddr>,
+        interface_name: Option<&str>,
+        routes: Option<&[IpNet]>,
+        dns_servers: Option<&[IpAddr]>,
+    ) -> Result<Self> {
+        let inner = <TunRsInterface as InterfaceIO>::create_interface(
+            interface_address,
+            interface_address_v6,
+            mtu,
+            tunnel_gateway,
+            interface_name,
+            routes,
+            dns_servers,
+        )?;
+
+        if let Ok(mut assigned) = ASSIGNED_TUNNEL.lock() {
+            *assigned = Some(AssignedTunnel::from_interface(
+                interface_address,
+                interface_address_v6,
+            ));
+        }
+
+        Ok(Self { inner })
+    }
+
+    fn configure_routes(
+        &self,
+        routes: &[IpNet],
+        gateway_v4: Option<IpAddr>,
+        gateway_v6: Option<IpAddr>,
+    ) -> Result<()> {
+        if let Ok(mut assigned) = ASSIGNED_TUNNEL.lock() {
+            assigned
+                .get_or_insert_with(AssignedTunnel::default)
+                .set_server_gateways(gateway_v4, gateway_v6);
+        }
+        InterfaceIO::configure_routes(&self.inner, routes, gateway_v4, gateway_v6)
+    }
+
+    fn configure_dns(&self, dns_servers: &[IpAddr]) -> Result<()> {
+        InterfaceIO::configure_dns(&self.inner, dns_servers)
+    }
+
+    fn cleanup_routes(&self, routes: &[IpNet]) -> Result<()> {
+        InterfaceIO::cleanup_routes(&self.inner, routes)
+    }
+
+    fn cleanup_dns(&self, dns_servers: &[IpAddr]) -> Result<()> {
+        InterfaceIO::cleanup_dns(&self.inner, dns_servers)
+    }
+
+    fn down(&self) -> Result<()> {
+        InterfaceIO::down(&self.inner)
+    }
+
+    fn mtu(&self) -> u16 {
+        InterfaceIO::mtu(&self.inner)
+    }
+
+    fn name(&self) -> Option<String> {
+        InterfaceIO::name(&self.inner)
+    }
+
+    async fn read_packet(&self) -> Result<Packet> {
+        InterfaceIO::read_packet(&self.inner).await
+    }
+
+    async fn read_packets(&self) -> Result<Vec<Packet>> {
+        InterfaceIO::read_packets(&self.inner).await
+    }
+
+    async fn write_packet(&self, packet: Packet) -> Result<()> {
+        InterfaceIO::write_packet(&self.inner, packet).await
+    }
+
+    async fn write_packets(&self, packets: Vec<Packet>) -> Result<()> {
+        InterfaceIO::write_packets(&self.inner, packets).await
+    }
 }
 
 struct ClientDaemon {
@@ -70,6 +233,10 @@ impl ClientDaemon {
                 return Err(MirageError::system("Client is already running"));
             }
         }
+        // A new attempt starts with no reported addresses.
+        if let Ok(mut assigned) = ASSIGNED_TUNNEL.lock() {
+            *assigned = None;
+        }
 
         let config = ClientConfig::from_path(&config_path, env_prefix)?;
         config.validate()?;
@@ -82,7 +249,7 @@ impl ClientDaemon {
             // [修复] 传入 None 作为 shutdown_signal, Some(tx) 作为 connection_event_tx
             // 这里使用 std::future::Pending<()> 显式指定泛型 F
             let result = client
-                .start::<TunRsInterface, std::future::Pending<()>>(None, Some(tx))
+                .start::<ReportingTun, std::future::Pending<()>>(None, Some(tx))
                 .await;
 
             let mut state_guard = state_clone.lock().await;
@@ -90,6 +257,8 @@ impl ClientDaemon {
             state_guard.start_time = None;
             state_guard.client_address = None;
             state_guard.server_address = None;
+            state_guard.client_address_v6 = None;
+            state_guard.server_address_v6 = None;
 
             result
         });
@@ -98,6 +267,19 @@ impl ClientDaemon {
             _ = rx => {
                 info!("Connection established successfully!");
                 let mut state_guard = state.lock().await;
+                // Addresses captured by ReportingTun::create_interface and
+                // configure_routes.
+                let assigned = ASSIGNED_TUNNEL
+                    .lock()
+                    .ok()
+                    .and_then(|assigned| *assigned);
+                if let Some(assigned) = assigned {
+                    state_guard.client_address = assigned.client_address;
+                    state_guard.client_address_v6 = assigned.client_address_v6;
+                    let (server, server_v6) = assigned.server_addresses();
+                    state_guard.server_address = server;
+                    state_guard.server_address_v6 = server_v6;
+                }
                 state_guard.is_running = true;
                 state_guard.start_time = Some(Instant::now());
                 Ok(true)
@@ -133,6 +315,8 @@ impl ClientDaemon {
             state_guard.start_time = None;
             state_guard.client_address = None;
             state_guard.server_address = None;
+            state_guard.client_address_v6 = None;
+            state_guard.server_address_v6 = None;
             info!("Client stopped successfully");
         }
 
@@ -148,6 +332,9 @@ impl ClientDaemon {
                 .map(|start| start.elapsed())
                 .unwrap_or_default();
 
+            // The active outer transport is a global set by the client when
+            // it connects ("TCP", "UDP", "WEBSOCKET" or "GRPC").
+            let active_protocol = mirage::client::get_active_protocol();
             ClientStatus {
                 status: ConnectionStatus::Connected,
                 metrics: Some(ConnectionMetrics {
@@ -158,6 +345,9 @@ impl ClientDaemon {
                     connection_duration,
                     client_address: state_guard.client_address,
                     server_address: state_guard.server_address,
+                    client_address_v6: state_guard.client_address_v6,
+                    server_address_v6: state_guard.server_address_v6,
+                    active_protocol: (!active_protocol.is_empty()).then_some(active_protocol),
                 }),
             }
         } else {
@@ -433,5 +623,68 @@ fn initialize_logging(log_level: &str, log_path: &Path) {
             .with_env_filter(filter)
             .with_ansi(false)
             .init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AssignedTunnel;
+
+    #[test]
+    fn assigned_tunnel_keeps_an_ipv6_primary_and_ipv4_secondary() {
+        let assigned = AssignedTunnel::from_interface(
+            "fd00::2/64".parse().unwrap(),
+            Some("10.11.12.13/24".parse().unwrap()),
+        );
+
+        assert!(assigned.client_address.unwrap().addr().is_ipv6());
+        assert!(assigned.client_address_v6.unwrap().addr().is_ipv4());
+    }
+
+    #[test]
+    fn assigned_tunnel_keeps_a_v4_primary_and_v6_secondary() {
+        let assigned = AssignedTunnel::from_interface(
+            "10.11.12.13/24".parse().unwrap(),
+            Some("fd00::2/64".parse().unwrap()),
+        );
+
+        assert!(assigned.client_address.unwrap().addr().is_ipv4());
+        assert!(assigned.client_address_v6.unwrap().addr().is_ipv6());
+    }
+
+    #[test]
+    fn assigned_tunnel_supports_v6_only() {
+        let assigned = AssignedTunnel::from_interface("fd00::2/64".parse().unwrap(), None);
+        assert!(assigned.client_address.is_some());
+        assert!(assigned.client_address_v6.is_none());
+    }
+
+    #[test]
+    fn server_addresses_keep_the_client_primary_family_and_prefix() {
+        let mut assigned = AssignedTunnel::from_interface(
+            "fd00::2/64".parse().unwrap(),
+            Some("10.11.12.13/24".parse().unwrap()),
+        );
+        assigned.set_server_gateways(
+            Some("10.11.12.1".parse().unwrap()),
+            Some("fd00::1".parse().unwrap()),
+        );
+
+        let (primary, secondary) = assigned.server_addresses();
+        assert_eq!(primary.unwrap().to_string(), "fd00::1/64");
+        assert_eq!(secondary.unwrap().to_string(), "10.11.12.1/24");
+    }
+
+    #[test]
+    fn server_addresses_fall_back_to_a_host_prefix_without_client_networks() {
+        let mut assigned = AssignedTunnel::default();
+        assigned.set_server_gateways(
+            Some("10.11.12.1".parse().unwrap()),
+            Some("fd00::1".parse().unwrap()),
+        );
+
+        let (primary, secondary) = assigned.server_addresses();
+        assert_eq!(primary.unwrap().to_string(), "10.11.12.1/32");
+        assert_eq!(secondary.unwrap().to_string(), "fd00::1/128");
     }
 }

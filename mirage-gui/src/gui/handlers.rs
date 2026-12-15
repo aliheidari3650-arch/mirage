@@ -4,29 +4,72 @@ use mirage::config::{ClientConfig, FromPath};
 use std::fs;
 use std::path::Path;
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use super::app::MirageGui;
 use super::error::GuiError;
 use super::types::{
     ConfigEntry, ConfigState, ConfirmAction, ConfirmMsg, ConfirmationState, EditorState,
-    InstanceMsg, Message, MirageConfig, MirageInstance, SystemMsg,
+    InstanceMsg, Message, MirageConfig, MirageInstance, PinMsg, PinPasteState, SystemMsg,
 };
 use crate::ipc::{ConnectionMetrics, ConnectionStatus, IpcMessage};
 use crate::validation;
 use mirage::error::Result;
 
-/// Helper function to parse and validate a config file.
-/// Returns a tuple of (Option<ClientConfig>, Option<String>) where:
-/// - The first element is Some(config) if parsing succeeded, None otherwise
-/// - The second element is Some(error_string) if parsing or validation failed, None otherwise
-fn try_parse_config(path: &Path) -> Result<ClientConfig> {
-    // Parse the TOML configuration
-    let cfg = ClientConfig::from_path(path, "MIRAGE_")?;
-    // Config validation is now handled at connection time
+/// Loads a config file with mirage's real `ClientConfig` loader (no validation).
+fn load_config(path: &Path) -> Result<ClientConfig> {
+    ClientConfig::from_path(path, "MIRAGE_")
+}
 
-    Ok(cfg)
+/// Loads an entry's config file into the entry, optionally validating it.
+///
+/// A TOML/parse error clears `parsed`; a validation error keeps the parsed
+/// config so the details view can still show its fields next to the exact
+/// error message.
+fn load_entry_config(entry: &mut ConfigEntry, validate: bool) {
+    match load_config(&entry.config.path) {
+        Ok(cfg) => {
+            let validation_error = if validate { cfg.validate().err() } else { None };
+            entry.parsed = Some(cfg);
+            entry.parse_error = validation_error.map(|e| {
+                error!("Invalid config file {}: {}", entry.config.name, e);
+                e.to_string()
+            });
+        }
+        Err(e) => {
+            error!("Failed to parse config file {}: {}", entry.config.name, e);
+            entry.parsed = None;
+            entry.parse_error = Some(e.to_string());
+        }
+    }
+}
+
+/// Writes `updated` to `path`, runs `verify`, and restores `original` when
+/// verification fails.
+///
+/// Used for the pin insertion: an edit that cannot be re-loaded must never
+/// leave the user's config broken on disk.
+fn write_and_verify(
+    path: &Path,
+    original: &str,
+    updated: &str,
+    verify: impl FnOnce(&Path) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    fs::write(path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+
+    match verify(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            fs::write(path, original).map_err(|restore| {
+                format!(
+                    "{e}; additionally failed to restore {}: {restore}",
+                    path.display()
+                )
+            })?;
+            Err(format!("{e}; the original file was restored"))
+        }
+    }
 }
 
 impl MirageGui {
@@ -54,20 +97,10 @@ impl MirageGui {
             return Task::none();
         };
 
-        // Parse the config if not already parsed
-        if entry.parsed.is_none() && entry.parse_error.is_none() {
-            match try_parse_config(&entry.config.path) {
-                Ok(cfg) => {
-                    entry.parsed = Some(cfg);
-                    entry.parse_error = None;
-                }
-                Err(e) => {
-                    error!("Failed to parse config file {}: {}", entry.config.name, e);
-                    entry.parsed = None;
-                    entry.parse_error = Some(e.to_string());
-                }
-            }
-        }
+        // Re-read the config from disk. Validation happens on save/start
+        // (and in the daemon), so an incomplete config can still be displayed
+        // and edited here.
+        load_entry_config(entry, false);
 
         self.selected_config = Some(name.clone());
         info!("Config selected: {name}");
@@ -159,6 +192,9 @@ impl MirageGui {
         // Update the entry with new path
         entry.config.path = new_path;
 
+        // Validate the renamed config like any other save.
+        load_entry_config(&mut entry, true);
+
         // Insert under new key
         self.configs.insert(new_name.clone(), entry);
         self.selected_config = Some(new_name);
@@ -220,12 +256,16 @@ impl MirageGui {
             path: config_path,
         };
 
-        let entry = ConfigEntry {
+        let mut entry = ConfigEntry {
             config,
             state: ConfigState::default(),
             parsed: None,
             parse_error: None,
         };
+
+        // The template is written to disk: load and validate it like any
+        // other save so the exact missing/invalid fields are visible at once.
+        load_entry_config(&mut entry, true);
 
         self.configs.insert(new_config_name.clone(), entry);
         self.selected_config = Some(new_config_name);
@@ -355,18 +395,9 @@ impl MirageGui {
             Ok(_) => {
                 info!("Config file saved: {}", entry.config.path.display());
 
-                // Re-parse the configuration
-                match try_parse_config(&entry.config.path) {
-                    Ok(cfg) => {
-                        entry.parsed = Some(cfg);
-                        entry.parse_error = None;
-                    }
-                    Err(e) => {
-                        error!("Failed to parse config file {}: {}", entry.config.name, e);
-                        entry.parsed = None;
-                        entry.parse_error = Some(e.to_string());
-                    }
-                }
+                // Load with mirage's real loader and validate, surfacing the
+                // exact error (secrets are never included in the message).
+                load_entry_config(entry, true);
             }
             Err(e) => {
                 error!("Failed to save config file: {}", e);
@@ -374,6 +405,198 @@ impl MirageGui {
         }
 
         Task::none()
+    }
+
+    // ========== Camouflage Pin Handlers ==========
+
+    /// Fetches the selected config's server certificate pin over TLS.
+    ///
+    /// The pin is only *shown* first: inserting it into the config requires
+    /// an explicit confirmation (a fetched pin is trust-on-first-use).
+    pub fn handle_fetch_pin(&mut self) -> Task<Message> {
+        if self.editor_state.is_some() || self.pin_paste_state.is_some() || self.pin_fetch_in_flight
+        {
+            return Task::none();
+        }
+
+        let Some(config_name) = self.selected_config.clone() else {
+            error!("No configuration selected");
+            return Task::none();
+        };
+        let Some(entry) = self.configs.get(&config_name) else {
+            error!("Configuration not found: {}", config_name);
+            return Task::none();
+        };
+
+        // Parse only: a config without pins is exactly the one that needs
+        // this feature, so it must not be rejected by validate() here.
+        let config = match load_config(&entry.config.path) {
+            Ok(config) => config,
+            Err(e) => {
+                let message = e.to_string();
+                if let Some(entry) = self.configs.get_mut(&config_name) {
+                    entry.parse_error = Some(message);
+                }
+                return Task::none();
+            }
+        };
+
+        // Bare host for the fetch; display/logging re-bracket IPv6.
+        let host = config.server.bare_host().to_string();
+        let port = config.server.port;
+        // Mirage mode authenticates the target SNI; plain mode follows the
+        // normal connection SNI resolution (transport.sni, then host).
+        let sni = if config.camouflage.is_mirage() {
+            Some(config.camouflage.target_sni.clone())
+        } else {
+            config.transport.sni.clone()
+        };
+        // Carries mode, secret and target_sni: in mirage mode the fetch must
+        // authenticate exactly like a real client.
+        let camouflage = config.camouflage.clone();
+
+        let target = super::utils::format_host_port(&host, port);
+        // Debug formatting escapes any control characters in the configured host.
+        info!("Fetching server pin from {:?}", target);
+        self.pin_fetch_in_flight = true;
+
+        Task::future(async move {
+            let result = mirage::protocol::camouflage::pin::fetch_server_pin(
+                &host,
+                port,
+                sni.as_deref(),
+                Some(&camouflage),
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(GuiError::from);
+
+            Message::Pin(PinMsg::FetchCompleted(config_name, target, result))
+        })
+    }
+
+    /// Shows a fetched pin (with its certificate summary and TOFU warning) and
+    /// asks for confirmation before inserting it.
+    pub fn handle_fetch_pin_completed(
+        &mut self,
+        config_name: String,
+        target: String,
+        result: std::result::Result<(String, String), GuiError>,
+    ) -> Task<Message> {
+        self.pin_fetch_in_flight = false;
+
+        let confirmation = match result {
+            Ok((pin, summary)) => ConfirmationState {
+                title: "Fetched server pin".to_string(),
+                // The TOFU warning comes first: the certificate summary is
+                // attacker-controlled text and must never push it out of view.
+                message: format!(
+                    "WARNING: a fetched pin is trust-on-first-use (TOFU). Compare it with the \
+                     output of `mirage pin --cert <server_cert.pem>` from the server operator \
+                     before trusting it.\n\n\
+                     Fetch pin for '{config_name}' at {target}?\n\n\
+                     Pin: {pin}\nCertificate: {summary}\n\n\
+                     Insert it into camouflage.server_pins?"
+                ),
+                confirm_action: ConfirmAction::InsertPin { config_name, pin },
+            },
+            Err(e) => ConfirmationState {
+                title: "Could not fetch server pin".to_string(),
+                message: format!("Fetch pin for '{config_name}' at {target} failed: {e}"),
+                confirm_action: ConfirmAction::Dismiss,
+            },
+        };
+
+        Task::done(Message::Confirm(ConfirmMsg::Show(confirmation)))
+    }
+
+    /// Opens the "Paste pin" modal for the selected config.
+    pub fn handle_open_pin_paste(&mut self) -> Task<Message> {
+        if self.editor_state.is_some() {
+            return Task::none();
+        }
+
+        let Some(config_name) = self.selected_config.clone() else {
+            error!("No configuration selected");
+            return Task::none();
+        };
+
+        self.pin_paste_state = Some(PinPasteState {
+            config_name,
+            value: String::new(),
+            error: None,
+        });
+        Task::none()
+    }
+
+    /// Updates the pasted pin text and clears the previous error.
+    pub fn handle_pin_paste_changed(&mut self, value: String) -> Task<Message> {
+        if let Some(state) = self.pin_paste_state.as_mut() {
+            state.value = value;
+            state.error = None;
+        }
+        Task::none()
+    }
+
+    /// Validates the pasted pin with mirage's `parse_pin` and inserts it.
+    pub fn handle_confirm_pin_paste(&mut self) -> Task<Message> {
+        let Some(mut state) = self.pin_paste_state.take() else {
+            return Task::none();
+        };
+
+        // Outer whitespace from a copy/paste is harmless to trim and cannot
+        // weaken validation.
+        let pin = state.value.trim().to_string();
+        if let Err(e) = mirage::protocol::camouflage::pin::parse_pin(&pin) {
+            state.error = Some(e.to_string());
+            self.pin_paste_state = Some(state);
+            return Task::none();
+        }
+
+        match self.insert_pin(&state.config_name, &pin) {
+            Ok(()) => Task::none(),
+            Err(e) => {
+                state.error = Some(e);
+                self.pin_paste_state = Some(state);
+                Task::none()
+            }
+        }
+    }
+
+    /// Closes the "Paste pin" modal.
+    pub fn handle_cancel_pin_paste(&mut self) -> Task<Message> {
+        self.pin_paste_state = None;
+        Task::none()
+    }
+
+    /// Inserts a pin into the config file's `camouflage.server_pins` while
+    /// preserving comments and formatting, verifies the edited file with the
+    /// real loader and restores the original on any failure.
+    fn insert_pin(&mut self, config_name: &str, pin: &str) -> std::result::Result<(), String> {
+        let Some(entry) = self.configs.get_mut(config_name) else {
+            return Err(format!("configuration not found: {config_name}"));
+        };
+        let path = entry.config.path.clone();
+
+        let original = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let updated = crate::toml_pins::insert_server_pin(&original, pin)?;
+
+        if updated != original {
+            write_and_verify(&path, &original, &updated, |edited| {
+                let config = load_config(edited)
+                    .map_err(|e| format!("the edited config could not be loaded: {e}"))?;
+                if config.camouflage.server_pins.iter().any(|p| p == pin) {
+                    Ok(())
+                } else {
+                    Err("the pin was not present after reloading the edited config".to_string())
+                }
+            })?;
+            info!("Inserted server pin into {}", path.display());
+        }
+
+        load_entry_config(entry, true);
+        Ok(())
     }
 
     // ========== Connection State Machine Handlers ==========
@@ -405,6 +628,16 @@ impl MirageGui {
 
         if let Err(e) = validation::validate_config_name(config_name) {
             entry.state = ConfigState::Error { error: e.into() };
+            return Task::none();
+        }
+
+        // Validate exactly like the daemon will before starting: surface the
+        // exact error in the UI instead of spawning a process that fails.
+        load_entry_config(entry, true);
+        if let Some(err) = entry.parse_error.clone() {
+            entry.state = ConfigState::Error {
+                error: GuiError::other(err),
+            };
             return Task::none();
         }
 
@@ -784,6 +1017,17 @@ impl MirageGui {
                 self.editor_state = None;
                 Task::none()
             }
+            ConfirmAction::InsertPin { config_name, pin } => {
+                match self.insert_pin(&config_name, &pin) {
+                    Ok(()) => Task::none(),
+                    Err(e) => Task::done(Message::Confirm(ConfirmMsg::Show(ConfirmationState {
+                        title: "Could not insert pin".to_string(),
+                        message: e,
+                        confirm_action: ConfirmAction::Dismiss,
+                    }))),
+                }
+            }
+            ConfirmAction::Dismiss => Task::none(),
         }
     }
 
@@ -823,4 +1067,198 @@ impl MirageGui {
 /// Exits the application gracefully.
 async fn exit() -> Message {
     process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_temp_config(content: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "mirage-gui-validation-{}-{:?}.toml",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        path
+    }
+
+    fn entry_for(path: std::path::PathBuf) -> ConfigEntry {
+        ConfigEntry {
+            config: MirageConfig {
+                name: "test".to_string(),
+                path,
+            },
+            state: ConfigState::default(),
+            parsed: None,
+            parse_error: None,
+        }
+    }
+
+    #[test]
+    fn validated_load_surfaces_the_exact_error_without_secrets() {
+        let sentinel = "validation-secret-sentinel-0123456789";
+        let toml = format!(
+            r#"
+[server]
+host = "example.com"
+
+[authentication]
+username = "user"
+password = "pass"
+
+[transport]
+protocols = ["tcp"]
+
+[camouflage]
+mode = "mirage"
+target_sni = "www.example.com"
+secret = "0123456789abcdef0123456789abcdef"
+server_pins = ["{sentinel}"]
+
+[log]
+level = "info"
+"#
+        );
+        let path = write_temp_config(&toml);
+        let mut entry = entry_for(path.clone());
+
+        load_entry_config(&mut entry, true);
+
+        let error = entry.parse_error.expect("invalid pin must be reported");
+        assert!(error.contains("camouflage.server_pins"), "{error}");
+        assert!(!error.contains(sentinel), "error must not echo the value");
+        assert!(entry.parsed.is_some(), "parsed config stays visible");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn validated_load_accepts_a_valid_config() {
+        let toml = r#"
+[server]
+host = "example.com"
+
+[authentication]
+username = "user"
+password = "pass"
+
+[transport]
+protocols = ["tcp"]
+insecure = true
+
+[camouflage]
+mode = "none"
+target_sni = "www.example.com"
+
+[log]
+level = "info"
+"#;
+        let path = write_temp_config(toml);
+        let mut entry = entry_for(path.clone());
+
+        load_entry_config(&mut entry, true);
+
+        assert_eq!(entry.parse_error, None);
+        assert!(entry.parsed.is_some());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn parse_failure_clears_the_parsed_config() {
+        let path = write_temp_config("[server\nhost = ");
+        let mut entry = entry_for(path.clone());
+
+        load_entry_config(&mut entry, false);
+
+        assert!(entry.parsed.is_none());
+        assert!(entry.parse_error.is_some());
+        let _ = fs::remove_file(path);
+    }
+    fn gui_with_config(name: &str, path: std::path::PathBuf) -> MirageGui {
+        let mut configs = std::collections::BTreeMap::new();
+        configs.insert(name.to_string(), entry_for(path));
+        MirageGui {
+            config_dir: std::env::temp_dir(),
+            configs,
+            load_errors: Vec::new(),
+            selected_config: Some(name.to_string()),
+            editor_state: None,
+            confirmation_state: None,
+            pin_paste_state: None,
+            pin_fetch_in_flight: false,
+        }
+    }
+
+    const VALID_TOML: &str = r#"
+[server]
+host = "example.com"
+
+[authentication]
+username = "user"
+password = "pass"
+
+[transport]
+protocols = ["tcp"]
+insecure = true
+
+[camouflage]
+mode = "none"
+target_sni = "www.example.com"
+
+[log]
+level = "info"
+"#;
+
+    const GOOD_PIN: &str = "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA=";
+
+    #[test]
+    fn failed_verification_restores_the_original_file() {
+        let path = write_temp_config("[camouflage]\n");
+        let original = fs::read_to_string(&path).unwrap();
+
+        let err = write_and_verify(&path, &original, "[camouflage]\nserver_pins = []\n", |_| {
+            Err("verification failed".to_string())
+        })
+        .unwrap_err();
+
+        assert!(err.contains("verification failed"), "{err}");
+        assert!(err.contains("restored"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn insert_pin_writes_it_once_and_updates_the_entry() {
+        let path = write_temp_config(VALID_TOML);
+        let mut gui = gui_with_config("test", path.clone());
+
+        gui.insert_pin("test", GOOD_PIN).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.matches(GOOD_PIN).count(), 1, "{content}");
+        let entry = &gui.configs["test"];
+        assert_eq!(entry.parse_error, None);
+        assert!(entry
+            .parsed
+            .as_ref()
+            .unwrap()
+            .camouflage
+            .server_pins
+            .contains(&GOOD_PIN.to_string()));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn insert_pin_with_an_invalid_pin_leaves_the_file_unchanged() {
+        let path = write_temp_config(VALID_TOML);
+        let before = fs::read_to_string(&path).unwrap();
+        let mut gui = gui_with_config("test", path.clone());
+
+        assert!(gui.insert_pin("test", "not-a-pin").is_err());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let _ = fs::remove_file(path);
+    }
 }

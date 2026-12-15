@@ -30,6 +30,7 @@ mirage = { workspace = true }
 
 # Configuration
 clap = { workspace = true }
+toml_edit = "0.22"
 
 # GUI
 iced = { workspace = true }

@@ -33,8 +33,22 @@ pub struct ConnectionMetrics {
     pub packets_sent: u64,
     pub packets_received: u64,
     pub connection_duration: Duration,
+    /// Client tunnel primary address. Either family (`IpNet`): an
+    /// IPv6-primary server assigns an IPv6 primary.
     pub client_address: Option<IpNet>,
+    /// Server tunnel primary address, same family as `client_address`.
     pub server_address: Option<IpNet>,
+    /// Client tunnel secondary address of the opposite family (the optional
+    /// IPv4 secondary when the primary is IPv6, and vice versa). The `_v6`
+    /// suffix follows the cross-app naming; the value is not necessarily IPv6.
+    #[serde(default)]
+    pub client_address_v6: Option<IpNet>,
+    /// Server tunnel secondary address of the opposite family.
+    #[serde(default)]
+    pub server_address_v6: Option<IpNet>,
+    /// Active outer transport ("TCP", "UDP", "WEBSOCKET" or "GRPC").
+    #[serde(default)]
+    pub active_protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,5 +367,55 @@ pub fn get_log_file_path(instance_name: &str) -> PathBuf {
     #[cfg(not(unix))]
     {
         env::temp_dir().join(format!("mirage-{instance_name}.log"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_metrics() -> ConnectionMetrics {
+        ConnectionMetrics {
+            bytes_sent: 1,
+            bytes_received: 2,
+            packets_sent: 3,
+            packets_received: 4,
+            connection_duration: Duration::from_secs(5),
+            client_address: Some("fd00::2/64".parse().unwrap()),
+            server_address: Some("fd00::1/64".parse().unwrap()),
+            client_address_v6: Some("10.11.12.13/24".parse().unwrap()),
+            server_address_v6: Some("10.11.12.1/24".parse().unwrap()),
+            active_protocol: Some("WEBSOCKET".to_string()),
+        }
+    }
+
+    #[test]
+    fn metrics_roundtrip_ipv6_primary_with_ipv4_secondary() {
+        let metrics = sample_metrics();
+        let json = serde_json::to_string(&metrics).unwrap();
+        let back: ConnectionMetrics = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(back.client_address, metrics.client_address);
+        assert_eq!(back.server_address, metrics.server_address);
+        assert_eq!(back.client_address_v6, metrics.client_address_v6);
+        assert_eq!(back.server_address_v6, metrics.server_address_v6);
+        assert_eq!(back.active_protocol.as_deref(), Some("WEBSOCKET"));
+        // Either family survives as an IpNet, not a V4-only value.
+        assert!(back.client_address.unwrap().addr().is_ipv6());
+        assert!(back.client_address_v6.unwrap().addr().is_ipv4());
+    }
+
+    #[test]
+    fn metrics_accept_an_old_payload_without_the_new_fields() {
+        let json = format!(
+            r#"{{"bytes_sent":1,"bytes_received":2,"packets_sent":3,
+                "packets_received":4,"connection_duration":{},"client_address":null,
+                "server_address":null}}"#,
+            serde_json::to_string(&Duration::from_secs(5)).unwrap()
+        );
+        let metrics: ConnectionMetrics = serde_json::from_str(&json).unwrap();
+        assert!(metrics.client_address_v6.is_none());
+        assert!(metrics.server_address_v6.is_none());
+        assert!(metrics.active_protocol.is_none());
     }
 }

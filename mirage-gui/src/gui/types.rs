@@ -175,6 +175,13 @@ pub struct ConfirmationState {
 pub enum ConfirmAction {
     DeleteConfig(String), // config name to delete
     DiscardEditorChanges,
+    /// Insert a (fetched) pin into the config's `camouflage.server_pins`.
+    InsertPin {
+        config_name: String,
+        pin: String,
+    },
+    /// Close the confirmation dialog without doing anything.
+    Dismiss,
 }
 
 /// Domain-specific message groups to improve clarity.
@@ -192,6 +199,36 @@ pub enum ConfirmMsg {
     Show(ConfirmationState),
     Confirm,
     Cancel,
+}
+
+/// State for the "Paste pin" modal.
+#[derive(Debug, Clone)]
+pub struct PinPasteState {
+    /// Configuration the pin will be inserted into.
+    pub config_name: String,
+    /// Current text input value.
+    pub value: String,
+    /// Validation error from the last insertion attempt (never echoes the
+    /// pasted value: pin errors only describe the reason).
+    pub error: Option<String>,
+}
+
+/// Messages related to camouflage server pin management.
+#[derive(Debug, Clone)]
+pub enum PinMsg {
+    /// Fetch the pin of the selected config's server.
+    Fetch,
+    /// A fetch finished: config name, target (`host:port`), then the pin and
+    /// certificate summary or the error.
+    FetchCompleted(String, String, Result<(String, String), GuiError>),
+    /// Open the "Paste pin" modal for the selected config.
+    PasteOpen,
+    /// Text changed in the paste modal.
+    PasteChanged(String),
+    /// Insert the pasted pin after validating it.
+    PasteConfirm,
+    /// Close the paste modal.
+    PasteCancel,
 }
 
 #[derive(Debug, Clone)]
@@ -243,4 +280,5 @@ pub enum Message {
     Instance(InstanceMsg),
     System(SystemMsg),
     Confirm(ConfirmMsg),
+    Pin(PinMsg),
 }

@@ -20,7 +20,7 @@ use tracing::error;
 
 use super::types::{
     ConfigEntry, ConfigMsg, ConfigState, ConfirmMsg, ConfirmationState, EditorMsg, EditorState,
-    InstanceMsg, Message, MirageConfig, SystemMsg,
+    InstanceMsg, Message, MirageConfig, PinMsg, PinPasteState, SystemMsg,
 };
 use crate::validation;
 
@@ -42,6 +42,10 @@ pub struct MirageGui {
     pub(crate) editor_state: Option<EditorState>,
     /// Confirmation modal state (Some when confirmation is open, None when closed)
     pub(crate) confirmation_state: Option<ConfirmationState>,
+    /// Pin paste modal state (Some when open, None when closed)
+    pub(crate) pin_paste_state: Option<PinPasteState>,
+    /// True while a pin fetch is running (prevents parallel fetches).
+    pub(crate) pin_fetch_in_flight: bool,
 }
 
 impl MirageGui {
@@ -80,6 +84,8 @@ impl MirageGui {
                 selected_config: None,
                 editor_state: None,
                 confirmation_state: None,
+                pin_paste_state: None,
+                pin_fetch_in_flight: false,
             },
             Task::none(),
         )
@@ -175,6 +181,16 @@ impl MirageGui {
                 ConfirmMsg::Confirm => self.handle_confirm(),
                 ConfirmMsg::Cancel => self.handle_cancel_confirmation(),
             },
+            Message::Pin(msg) => match msg {
+                PinMsg::Fetch => self.handle_fetch_pin(),
+                PinMsg::FetchCompleted(name, target, result) => {
+                    self.handle_fetch_pin_completed(name, target, result)
+                }
+                PinMsg::PasteOpen => self.handle_open_pin_paste(),
+                PinMsg::PasteChanged(value) => self.handle_pin_paste_changed(value),
+                PinMsg::PasteConfirm => self.handle_confirm_pin_paste(),
+                PinMsg::PasteCancel => self.handle_cancel_pin_paste(),
+            },
         }
     }
 
@@ -203,8 +219,9 @@ impl MirageGui {
         // Build stack layers based on which modals are open
         let has_editor = self.editor_state.is_some();
         let has_confirmation = self.confirmation_state.is_some();
+        let has_pin_paste = self.pin_paste_state.is_some();
 
-        if !has_editor && !has_confirmation {
+        if !has_editor && !has_confirmation && !has_pin_paste {
             return main_content.into();
         }
 
@@ -230,9 +247,15 @@ impl MirageGui {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-        } else {
+        } else if has_confirmation {
             let confirmation_modal = self.build_confirmation_modal();
             stack![main_content, backdrop, confirmation_modal]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            let pin_paste_modal = self.build_pin_paste_modal();
+            stack![main_content, backdrop, pin_paste_modal]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()

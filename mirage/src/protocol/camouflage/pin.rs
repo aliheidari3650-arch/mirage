@@ -14,16 +14,30 @@
 //! be configured to cover key rotation.
 //!
 //! Server operators print a pin with `mirage pin --cert <server_cert.pem>`
-//! and copy it into the client's `camouflage.server_pins`.
+//! and copy it into the client's `camouflage.server_pins`; clients can also
+//! fetch it from a running server with `mirage pin --fetch host:port` (see
+//! [`fetch_server_pin`]), which is trust-on-first-use and must be compared
+//! with the operator's pin.
 //!
 //! Digest comparisons are constant time ([`subtle`]), and error messages
 //! never echo pin entries: a misconfigured entry could be any text (including
 //! a secret pasted in by mistake), so only the *reason* is reported.
 
+use super::apply_session_auth;
+use crate::config::CamouflageConfig;
+use crate::constants::TLS_ALPN_PROTOCOLS;
 use crate::error::{MirageError, Result};
+use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use boring::x509::X509Ref;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::net::TcpStream;
+
+/// Maximum characters kept from one certificate subject entry.
+const MAX_SUBJECT_ENTRY_CHARS: usize = 128;
+/// Maximum characters kept from the whole certificate subject.
+const MAX_SUBJECT_CHARS: usize = 512;
 
 /// Prefix of a pin string (HPKP style).
 pub const PIN_PREFIX: &str = "sha256/";
@@ -68,6 +82,274 @@ pub fn spki_digest(cert: &X509Ref) -> Result<[u8; PIN_LEN]> {
     let mut out = [0u8; PIN_LEN];
     out.copy_from_slice(digest.as_slice());
     Ok(out)
+}
+
+/// Fetches the public-key pin of a server's leaf certificate over TCP+TLS.
+///
+/// Opens a TLS connection to `host:port` (SNI `sni`, or `host` when `sni` is
+/// `None`), with certificate verification disabled *only* so the leaf
+/// certificate can be read; the certificate is not trusted, its public key is
+/// reported as a pin. No Mirage application data is ever sent and the
+/// connection is closed immediately after the handshake. The returned pin is
+/// trust-on-first-use (TOFU) and should be compared with the pin the server
+/// operator prints with `mirage pin --cert <server_cert.pem>`.
+///
+/// `camouflage` selects the trust mode:
+/// - `None` (or `mode = "none"`): a plain, unauthenticated fetch. This is all
+///   a standard-TLS server needs.
+/// - `mode = "mirage"`: the same HMAC session-id camouflage auth (and ALPN
+///   list) as a real client is applied, using `camouflage.secret`, so the
+///   Mirage dispatcher accepts the connection and returns *its* certificate
+///   instead of proxying the fetch to `target_sni`. The SNI is
+///   `camouflage.target_sni` (the server only authenticates that name). A
+///   missing secret is refused: an unauthenticated fetch would return the
+///   impersonated website's pin, not Mirage's.
+///
+/// Returns the pin and a human-readable certificate summary (sanitised,
+/// length-capped subject plus the SHA-256 fingerprint of the DER
+/// certificate). Neither contains secrets.
+pub async fn fetch_server_pin(
+    host: &str,
+    port: u16,
+    sni: Option<&str>,
+    camouflage: Option<&CamouflageConfig>,
+    timeout: Duration,
+) -> Result<(String, String)> {
+    // `[::1]` is only a display form: TCP connect and SNI both need the bare
+    // host, and BoringSSL must never receive an IP literal as SNI.
+    let host = crate::config::ServerEndpoint::strip_brackets(host);
+    validate_fetch_name(host, "host")?;
+
+    let mirage_mode = camouflage.is_some_and(CamouflageConfig::is_mirage);
+
+    // In mirage mode the dispatcher only authenticates its own target SNI;
+    // any other name (and an unauthenticated hello) is proxied upstream.
+    let domain = if mirage_mode {
+        camouflage
+            .map(|c| c.target_sni.as_str())
+            .filter(|name| !name.is_empty())
+            .or(sni)
+            .unwrap_or(host)
+    } else {
+        sni.filter(|name| !name.is_empty()).unwrap_or(host)
+    };
+    let domain = crate::config::ServerEndpoint::strip_brackets(domain);
+    validate_fetch_name(domain, "SNI")?;
+
+    let target = display_target(host, port);
+
+    // Verification is disabled ONLY to read the leaf certificate.
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|e| MirageError::system(format!("failed to create TLS client: {e}")))?;
+    builder.set_verify(SslVerifyMode::NONE);
+
+    // A mirage-mode fetch must look like the real client's hello: same ALPN
+    // list and the same camouflage session-id auth.
+    let camouflage_client = if mirage_mode {
+        let camouflage = camouflage.expect("mirage_mode implies camouflage");
+        if camouflage.secret.is_none() {
+            return Err(MirageError::config_error(
+                "camouflage.secret is required to fetch a pin from a mirage server: without it \
+                 the server treats the fetch as an unauthenticated probe and proxies it to \
+                 camouflage.target_sni, returning that site's pin instead of Mirage's \
+                 (configure camouflage.secret, or use `mirage pin --cert` on the server)",
+            ));
+        }
+
+        let alpn: Vec<u8> = TLS_ALPN_PROTOCOLS
+            .iter()
+            .flat_map(|protocol| {
+                let mut wire = vec![protocol.len() as u8];
+                wire.extend_from_slice(protocol);
+                wire
+            })
+            .collect();
+        builder
+            .set_alpn_protos(&alpn)
+            .map_err(|e| MirageError::system(format!("failed to set ALPN for pin fetch: {e}")))?;
+
+        Some(camouflage_client_config(camouflage))
+    } else {
+        None
+    };
+
+    let connector = builder.build();
+    let mut ssl_config = connector
+        .configure()
+        .map_err(|e| MirageError::system(format!("failed to configure TLS client: {e}")))?;
+    ssl_config.set_verify_hostname(false);
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        // Never send an IP literal as SNI (RFC 6066 requires a DNS name).
+        ssl_config.set_use_server_name_indication(false);
+    }
+
+    if let Some(client) = &camouflage_client {
+        apply_session_auth(&mut ssl_config, client, domain)?;
+    }
+
+    // Connect only after the settings were validated: a mirage-mode fetch
+    // without a secret is refused without opening a socket.
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| MirageError::connection_failed(format!("connection to {target} timed out")))?
+        .map_err(|e| {
+            MirageError::connection_failed(format!("failed to connect to {target}: {e}"))
+        })?;
+
+    let tls = tokio::time::timeout(timeout, tokio_boring::connect(ssl_config, domain, tcp))
+        .await
+        .map_err(|_| {
+            MirageError::connection_failed(format!("TLS handshake with {target} timed out"))
+        })?
+        .map_err(|e| {
+            MirageError::connection_failed(format!("TLS handshake with {target} failed: {e}"))
+        })?;
+
+    let cert = tls.ssl().peer_certificate().ok_or_else(|| {
+        MirageError::connection_failed(format!("{target} presented no certificate"))
+    })?;
+    let pin = spki_pin_from_x509(&cert)?;
+    let summary = certificate_summary(&cert)?;
+
+    // Close the connection without sending any application data.
+    drop(tls);
+
+    Ok((pin, summary))
+}
+
+/// Rejects empty, whitespace-bearing or control-bearing host/SNI names.
+///
+/// The value itself is never echoed: it can come from a config file or a CLI
+/// argument and may contain terminal escapes or newlines.
+fn validate_fetch_name(value: &str, field: &str) -> Result<()> {
+    if value.trim().is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(MirageError::config_error(format!(
+            "pin fetch {field} must be non-empty and contain no whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Formats `host:port`, bracketing IPv6 literals.
+fn display_target(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Builds the minimal client config needed by [`apply_session_auth`].
+fn camouflage_client_config(camouflage: &CamouflageConfig) -> crate::config::ClientConfig {
+    use crate::config::{AuthType, ClientAuthenticationConfig, LogConfig, ServerEndpoint};
+
+    crate::config::ClientConfig {
+        server: ServerEndpoint {
+            host: String::new(),
+            port: 0,
+        },
+        authentication: ClientAuthenticationConfig {
+            auth_type: AuthType::UsersFile,
+            username: String::new(),
+            password: String::new(),
+            trusted_certificate_paths: Vec::new(),
+            trusted_certificates: Vec::new(),
+        },
+        transport: Default::default(),
+        connection: Default::default(),
+        obfuscation: Default::default(),
+        network: Default::default(),
+        camouflage: camouflage.clone(),
+        log: LogConfig {
+            level: "info".to_string(),
+        },
+        static_client_ip: None,
+        static_client_ip_v6: None,
+    }
+}
+
+/// Builds a short, secret-free description of a certificate: its sanitised
+/// subject and the SHA-256 fingerprint of its DER encoding.
+///
+/// The subject is attacker-controlled (a MITM can put anything in it), so it
+/// is rendered inside the trust dialog only after neutralising control,
+/// newline and Unicode bidi/format characters and capping every entry and the
+/// total length.
+fn certificate_summary(cert: &X509Ref) -> Result<String> {
+    let entries = cert
+        .subject_name()
+        .entries()
+        .filter_map(|entry| {
+            let value = entry.data().as_utf8().ok()?;
+            let name = truncate_chars(&sanitize_untrusted(&entry.object().to_string()), 80);
+            let value = truncate_chars(&sanitize_untrusted(&value), MAX_SUBJECT_ENTRY_CHARS);
+            Some(format!("{name}={value}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let subject = truncate_chars(&entries, MAX_SUBJECT_CHARS);
+
+    let der = cert
+        .to_der()
+        .map_err(|e| MirageError::system(format!("failed to read certificate DER: {e}")))?;
+    let fingerprint = Sha256::digest(&der);
+    let fingerprint = fingerprint
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+
+    Ok(format!(
+        "subject={subject}; sha256 fingerprint={fingerprint}"
+    ))
+}
+
+/// Replaces control characters, line separators and Unicode bidi/format
+/// controls with `?`, so attacker-controlled text cannot forge dialog lines,
+/// emit terminal escapes or visually reorder the surrounding warning.
+fn sanitize_untrusted(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if is_untrusted_format_char(ch) {
+                '?'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// True for characters that can hide, reorder or reinterpret displayed text:
+/// C0/C1 controls (ESC, CR, LF, TAB…), line/paragraph separators, and the
+/// Unicode bidi/format controls commonly used for spoofing.
+fn is_untrusted_format_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'            // soft hyphen
+                | '\u{061C}'      // arabic letter mark
+                | '\u{200B}'..='\u{200F}' // zero-width + bidi marks
+                | '\u{2028}' | '\u{2029}' // line/paragraph separator
+                | '\u{202A}'..='\u{202E}' // bidi embeddings/override
+                | '\u{2060}'..='\u{2064}' // invisible operators
+                | '\u{2066}'..='\u{206F}' // bidi isolates + directional marks
+                | '\u{FEFF}'      // zero-width no-break space / BOM
+        )
+}
+
+/// Truncates to at most `max` characters, appending `...` when shortened.
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(max).collect();
+    out.push_str("...");
+    out
 }
 
 /// Validates and decodes one configured pin into its raw digest.
@@ -289,13 +571,24 @@ mod tests {
     /// Generates a key and self-signed certificate unrelated to the pinned
     /// one: what a man-in-the-middle would present.
     fn generate_unrelated_cert() -> (X509, PKey<Private>) {
+        generate_cert_with_cn("unrelated.example.com")
+    }
+
+    /// Generates a self-signed certificate with the given common name.
+    fn generate_cert_with_cn(cn: &str) -> (X509, PKey<Private>) {
+        generate_cert_with_subject(&[("CN", cn.to_string())])
+    }
+
+    /// Generates a self-signed certificate with the given subject entries.
+    fn generate_cert_with_subject(entries: &[(&str, String)]) -> (X509, PKey<Private>) {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let ec_key = EcKey::generate(&group).unwrap();
         let pkey = PKey::from_ec_key(ec_key).unwrap();
 
         let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "unrelated.example.com")
-            .unwrap();
+        for (field, value) in entries {
+            name.append_entry_by_text(field, value).unwrap();
+        }
         let name = name.build();
 
         let mut builder = X509Builder::new().unwrap();
@@ -359,6 +652,347 @@ mod tests {
         tokio_boring::connect(ssl_config, &sni, tcp)
             .await
             .map_err(|e| MirageError::system(format!("TLS handshake failed: {e}")))
+    }
+
+    #[tokio::test]
+    async fn fetch_server_pin_reads_the_leaf_certificate_without_sending_data() {
+        let cert = X509::from_pem(TEST_CERT_PEM).unwrap();
+        let pkey = PKey::private_key_from_pem(TEST_CERT_KEY).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut builder =
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+            builder.set_certificate(&cert).unwrap();
+            builder.set_private_key(&pkey).unwrap();
+            let acceptor = builder.build();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_boring::accept(&acceptor, stream).await.unwrap();
+
+            // The pin fetch must not send any application data (and no
+            // camouflage session id, which is part of the TLS handshake
+            // only when explicitly configured).
+            let mut buf = [0u8; 16];
+            match tls.read(&mut buf).await {
+                Ok(0) => {}
+                Ok(n) => panic!("fetch_server_pin sent {n} application byte(s)"),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        });
+
+        let (pin, summary) = fetch_server_pin(
+            "127.0.0.1",
+            addr.port(),
+            Some("localhost"),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("fetching the pin from the loopback TLS server must succeed");
+
+        assert_eq!(pin, TEST_CERT_PIN);
+        assert!(summary.contains("localhost"), "summary: {summary}");
+        assert!(
+            summary.contains("sha256 fingerprint="),
+            "summary: {summary}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_server_pin_accepts_a_bracketed_ipv6_host() {
+        // `[::1]` must be stripped before connect and must never reach
+        // BoringSSL as an SNI literal.
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("skipping: IPv6 loopback is unavailable");
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+
+        let cert = X509::from_pem(TEST_CERT_PEM).unwrap();
+        let pkey = PKey::private_key_from_pem(TEST_CERT_KEY).unwrap();
+        let server = tokio::spawn(async move {
+            let mut builder =
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+            builder.set_certificate(&cert).unwrap();
+            builder.set_private_key(&pkey).unwrap();
+            let acceptor = builder.build();
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = tokio_boring::accept(&acceptor, stream).await;
+        });
+
+        let (pin, _) = fetch_server_pin("[::1]", addr.port(), None, None, Duration::from_secs(5))
+            .await
+            .expect("a bracketed IPv6 host must be accepted");
+        assert_eq!(pin, TEST_CERT_PIN);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn certificate_summary_sanitizes_and_caps_hostile_subjects() {
+        // Newlines, ESC (terminal clear), bidi/format controls and a subject
+        // far longer than the caps: all attacker-controlled. X.509 limits one
+        // name entry to 64 bytes, so the total length is driven by many
+        // entries.
+        let hostile = format!(
+            "evil\n\r\t\u{1b}[2J\u{202e}\u{2066}\u{feff}{}",
+            "A".repeat(40)
+        );
+        let mut entries: Vec<(&str, String)> = vec![("CN", hostile)];
+        for _ in 0..12 {
+            entries.push(("OU", "B".repeat(60)));
+        }
+        let (cert, _) = generate_cert_with_subject(&entries);
+
+        let summary = certificate_summary(&cert).unwrap();
+
+        for bad in [
+            '\n', '\r', '\t', '\u{1b}', '\u{202e}', '\u{2066}', '\u{feff}',
+        ] {
+            assert!(
+                !summary.contains(bad),
+                "{bad:?} survived sanitising: {summary}"
+            );
+        }
+        assert!(
+            summary.contains("..."),
+            "long subject must be truncated: {summary}"
+        );
+        assert!(summary.contains("sha256 fingerprint="), "{summary}");
+        // 512 subject chars + "..." + the fixed fingerprint suffix.
+        assert!(
+            summary.chars().count() < 700,
+            "summary is not capped: {} chars",
+            summary.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_in_mirage_mode_without_a_secret_is_refused_before_connecting() {
+        let mut camouflage = CamouflageConfig::default();
+        camouflage.mode = "mirage".to_string();
+        camouflage.target_sni = "localhost".to_string();
+        camouflage.secret = None;
+
+        // Port 1 would fail to connect; the refusal must come first.
+        let err = fetch_server_pin(
+            "127.0.0.1",
+            1,
+            None,
+            Some(&camouflage),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("mirage mode without a secret must be refused");
+
+        let message = err.to_string();
+        assert!(message.contains("camouflage.secret"), "{message}");
+        assert!(message.contains("target_sni"), "{message}");
+    }
+
+    /// Minimal interface for running a real server in a unit test: the pin
+    /// fetch only needs the TLS front door, so no packets are exchanged.
+    struct TestInterface;
+
+    impl crate::network::interface::InterfaceIO for TestInterface {
+        fn create_interface(
+            _interface_address: ipnet::IpNet,
+            _interface_address_v6: Option<ipnet::IpNet>,
+            _mtu: u16,
+            _tunnel_gateway: Option<std::net::IpAddr>,
+            _interface_name: Option<&str>,
+            _routes: Option<&[ipnet::IpNet]>,
+            _dns_servers: Option<&[std::net::IpAddr]>,
+        ) -> crate::Result<Self> {
+            Ok(Self)
+        }
+
+        fn configure_routes(
+            &self,
+            _routes: &[ipnet::IpNet],
+            _gateway_v4: Option<std::net::IpAddr>,
+            _gateway_v6: Option<std::net::IpAddr>,
+        ) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn configure_dns(&self, _dns_servers: &[std::net::IpAddr]) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn cleanup_routes(&self, _routes: &[ipnet::IpNet]) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn cleanup_dns(&self, _dns_servers: &[std::net::IpAddr]) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn down(&self) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn mtu(&self) -> u16 {
+            1280
+        }
+
+        fn name(&self) -> Option<String> {
+            Some("test".to_string())
+        }
+
+        async fn read_packet(&self) -> crate::Result<crate::network::packet::Packet> {
+            std::future::pending().await
+        }
+
+        async fn write_packet(&self, _packet: crate::network::packet::Packet) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// End-to-end: an authenticated fetch reaches the real Mirage endpoint and
+    /// returns the Mirage certificate pin; a session-less fetch is proxied to
+    /// the impersonated target (a different certificate) instead.
+    #[tokio::test]
+    async fn fetch_server_pin_authenticates_to_a_real_mirage_server() {
+        use crate::config::{FromPath, ServerConfig};
+        use crate::server::MirageServer;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mirage-pin-fetch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("server_cert.pem");
+        let key_path = dir.join("server_key.pem");
+        let users_path = dir.join("users");
+        std::fs::write(&cert_path, TEST_CERT_PEM).unwrap();
+        std::fs::write(&key_path, TEST_CERT_KEY).unwrap();
+        std::fs::write(&users_path, "").unwrap();
+
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let toml = format!(
+            r#"
+name = "test"
+certificate_file = {cert_path:?}
+certificate_key_file = {key_path:?}
+bind_address = "127.0.0.1"
+bind_port = {port}
+tunnel_network = "10.11.12.1/24"
+
+[authentication]
+users_file = {users_path:?}
+
+[camouflage]
+mode = "mirage"
+target_sni = "localhost"
+secret = "{TEST_SECRET}"
+
+[log]
+level = "info"
+"#
+        );
+        let config_path = dir.join("server.toml");
+        std::fs::write(&config_path, toml).unwrap();
+        let server_config = ServerConfig::from_path(&config_path, "MIRAGE_").unwrap();
+        let server = MirageServer::new(server_config).unwrap();
+        let server_task = tokio::spawn(async move { server.run::<TestInterface>().await });
+
+        // Wait for the server listener.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(_) => break,
+                Err(e) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!("server never listened on 127.0.0.1:{port}: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+
+        // The impersonated target sits on the fixed upstream port (443).
+        // Best effort: if it cannot be bound, the session-less control simply
+        // fails instead of returning a different pin.
+        let target_task = match tokio::net::TcpListener::bind("127.0.0.1:443").await {
+            Ok(listener) => {
+                let (cert, pkey) = generate_unrelated_cert();
+                let mut builder =
+                    SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+                builder.set_certificate(&cert).unwrap();
+                builder.set_private_key(&pkey).unwrap();
+                let acceptor = std::sync::Arc::new(builder.build());
+                Some(tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let acceptor = acceptor.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut tls) = tokio_boring::accept(&acceptor, stream).await {
+                                let mut buf = [0u8; 1];
+                                let _ = tls.read(&mut buf).await;
+                            }
+                        });
+                    }
+                }))
+            }
+            Err(e) => {
+                eprintln!(
+                    "note: could not bind 127.0.0.1:443, skipping the proxy-target control: {e}"
+                );
+                None
+            }
+        };
+
+        let mut camouflage = CamouflageConfig::default();
+        camouflage.mode = "mirage".to_string();
+        camouflage.target_sni = "localhost".to_string();
+        camouflage.secret = Some(TEST_SECRET.to_string());
+
+        let (pin, summary) = fetch_server_pin(
+            "127.0.0.1",
+            port,
+            Some("localhost"),
+            Some(&camouflage),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the authenticated fetch must reach the Mirage endpoint");
+
+        assert_eq!(pin, TEST_CERT_PIN, "must be the Mirage server certificate");
+        assert!(summary.contains("localhost"), "summary: {summary}");
+
+        // Without session auth the dispatcher proxies the fetch to
+        // target_sni, so it can never return the Mirage pin.
+        let plain = fetch_server_pin(
+            "127.0.0.1",
+            port,
+            Some("localhost"),
+            None,
+            Duration::from_secs(10),
+        )
+        .await;
+        match plain {
+            Ok((plain_pin, _)) => assert_ne!(plain_pin, TEST_CERT_PIN),
+            Err(e) => eprintln!("session-less fetch failed as expected: {e}"),
+        }
+
+        server_task.abort();
+        let _ = server_task.await;
+        if let Some(target) = target_task {
+            target.abort();
+            let _ = target.await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

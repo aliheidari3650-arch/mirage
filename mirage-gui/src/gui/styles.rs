@@ -57,6 +57,8 @@ impl Layout {
     pub const EDITOR_WIDTH: f32 = 700.0;
     /// Editor modal height
     pub const EDITOR_HEIGHT: f32 = 500.0;
+    /// Pin paste modal width
+    pub const PIN_MODAL_WIDTH: f32 = 560.0;
 }
 
 /// Border radius values for consistent rounded corners.

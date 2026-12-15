@@ -39,11 +39,21 @@ enum Cli {
         #[arg(requires = "mode", default_value = "users")]
         users_file_path: PathBuf,
     },
-    /// Print the public-key pin of a certificate (for camouflage.server_pins)
+    /// Print or fetch the public-key pin for camouflage.server_pins
     Pin {
         /// Path to the server certificate (PEM), e.g. server_cert.pem
-        #[arg(long)]
-        cert: PathBuf,
+        #[arg(long, group = "pin_source")]
+        cert: Option<PathBuf>,
+        /// Fetch the pin from a running server: host:port (IPv6 hosts as
+        /// [addr]:port). The target may be omitted when --config is given.
+        #[arg(long, group = "pin_source", num_args = 0..=1, default_missing_value = "")]
+        fetch: Option<String>,
+        /// Client config to read host, port, SNI and camouflage settings from
+        #[arg(long, requires = "fetch")]
+        config: Option<PathBuf>,
+        /// SNI to use when fetching (default: the config's target SNI or the host)
+        #[arg(long, requires = "fetch")]
+        sni: Option<String>,
     },
 }
 
@@ -60,7 +70,12 @@ async fn main() {
             delete,
             users_file_path,
         } => run_users(add, delete, users_file_path),
-        Cli::Pin { cert } => run_pin(cert),
+        Cli::Pin {
+            cert,
+            fetch,
+            config,
+            sni,
+        } => run_pin(cert, fetch, config, sni).await,
     };
 
     if let Err(e) = result {
@@ -199,19 +214,102 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
 
 // ─── Pin ─────────────────────────────────────────────────────────────────────
 
-/// Prints the HPKP-style SPKI SHA-256 pin of a PEM certificate.
+/// Prints the HPKP-style SPKI SHA-256 pin of a PEM certificate, or fetches it
+/// from a running server.
 ///
-/// Server operators run this on their `server_cert.pem` and copy the printed
-/// pin into every client's `camouflage.server_pins`.
-fn run_pin(cert_path: PathBuf) -> Result<()> {
-    let pem = std::fs::read(&cert_path)?;
-    let pin = mirage::protocol::camouflage::spki_pin_from_pem(&pem)?;
-    info!(
-        "Pin for {} (copy into the client's camouflage.server_pins):",
-        cert_path.display()
-    );
-    println!("{pin}");
+/// Server operators run `mirage pin --cert server_cert.pem` and copy the
+/// printed pin into every client's `camouflage.server_pins`. Clients that
+/// cannot reach the operator can fetch it with `mirage pin --fetch host:port`,
+/// which is trust-on-first-use and must be compared with the operator's pin.
+async fn run_pin(
+    cert_path: Option<PathBuf>,
+    fetch: Option<String>,
+    config_path: Option<PathBuf>,
+    sni: Option<String>,
+) -> Result<()> {
+    match (cert_path, fetch) {
+        (Some(cert_path), None) => {
+            let pem = std::fs::read(&cert_path)?;
+            let pin = mirage::protocol::camouflage::spki_pin_from_pem(&pem)?;
+            info!(
+                "Pin for {} (copy into the client's camouflage.server_pins):",
+                cert_path.display()
+            );
+            println!("{pin}");
+        }
+        (None, Some(target)) => {
+            // With --config, the camouflage settings (mode, secret,
+            // target_sni) are read from it and host/port/SNI default to the
+            // config's values; an explicit host:port still wins.
+            let (host, port, sni, camouflage) = if let Some(config_path) = config_path {
+                let config = ClientConfig::from_path(&config_path, "MIRAGE_")?;
+                let (host, port) = if target.is_empty() {
+                    (config.server.host.clone(), config.server.port)
+                } else {
+                    parse_host_port(&target)?
+                };
+                let sni = sni.or_else(|| {
+                    if config.camouflage.is_mirage() {
+                        Some(config.camouflage.target_sni.clone())
+                    } else {
+                        config.transport.sni.clone()
+                    }
+                });
+                (host, port, sni, Some(config.camouflage))
+            } else {
+                let (host, port) = parse_host_port(&target)?;
+                (host, port, sni, None)
+            };
+
+            let (pin, summary) = mirage::protocol::camouflage::pin::fetch_server_pin(
+                &host,
+                port,
+                sni.as_deref(),
+                camouflage.as_ref(),
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+
+            // Summary and warnings on stderr so stdout stays exactly the pin
+            // (safe to pipe into a config). The summary is already sanitised
+            // and length-capped by fetch_server_pin.
+            eprintln!("Certificate: {summary}");
+            println!("{pin}");
+            eprintln!(
+                "WARNING: a fetched pin is trust-on-first-use (TOFU). Compare it with the \
+                 output of `mirage pin --cert <server_cert.pem>` from the server operator \
+                 before trusting it."
+            );
+        }
+        _ => {
+            eprintln!("Either --cert <path> or --fetch host:port must be specified");
+            exit(1);
+        }
+    }
     Ok(())
+}
+
+/// Parses `host:port`, accepting bracketed IPv6 literals (`[fd00::1]:443`).
+fn parse_host_port(target: &str) -> Result<(String, u16)> {
+    let invalid = || {
+        mirage::MirageError::config_error(format!(
+            "invalid address {target:?}: expected host:port (IPv6 as [addr]:port)"
+        ))
+    };
+
+    let (host, port) = if let Some(rest) = target.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:").ok_or_else(invalid)?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = target.rsplit_once(':').ok_or_else(invalid)?;
+        (host.to_string(), port)
+    };
+
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    let port: u16 = port.parse().map_err(|_| invalid())?;
+    Ok((host, port))
 }
 
 // ─── Signal Handling ─────────────────────────────────────────────────────────
@@ -264,6 +362,81 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = ctrl_c => { info!("Received Ctrl+C, shutting down..."); },
             _ = terminate => { info!("Received SIGTERM, shutting down..."); },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_host_port, Cli};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn fetch_accepts_a_bare_flag_with_a_config() {
+        let cli = Cli::try_parse_from(["mirage", "pin", "--fetch", "--config", "client.toml"])
+            .expect("--fetch without a target is allowed with --config");
+        match cli {
+            Cli::Pin {
+                fetch: Some(target),
+                config: Some(config),
+                ..
+            } => {
+                assert!(target.is_empty());
+                assert_eq!(config, PathBuf::from("client.toml"));
+            }
+            _ => panic!("unexpected CLI shape"),
+        }
+    }
+
+    #[test]
+    fn fetch_keeps_host_port_and_rejects_cert_together() {
+        let cli = Cli::try_parse_from(["mirage", "pin", "--fetch", "[fd00::1]:443"])
+            .expect("bracketed IPv6 target");
+        assert!(matches!(cli, Cli::Pin { fetch: Some(_), .. }));
+
+        assert!(Cli::try_parse_from([
+            "mirage",
+            "pin",
+            "--cert",
+            "server_cert.pem",
+            "--fetch",
+            "example.com:443",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parse_host_port_accepts_dns_v4_and_v6() {
+        assert_eq!(
+            parse_host_port("example.com:443").unwrap(),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1:8443").unwrap(),
+            ("127.0.0.1".to_string(), 8443)
+        );
+        // IPv6 literals are bracketed so the port separator stays unambiguous.
+        assert_eq!(
+            parse_host_port("[fd00::1]:443").unwrap(),
+            ("fd00::1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:443").unwrap(),
+            ("::1".to_string(), 443)
+        );
+    }
+
+    #[test]
+    fn parse_host_port_rejects_malformed_addresses() {
+        for bad in [
+            "example.com",
+            ":443",
+            "example.com:not-a-port",
+            "[fd00::1]443",
+            "",
+        ] {
+            assert!(parse_host_port(bad).is_err(), "{bad:?} must be rejected");
         }
     }
 }
