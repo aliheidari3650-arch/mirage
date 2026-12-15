@@ -181,6 +181,32 @@ impl MirageClient {
         // No TUN routes exist yet, so gateway discovery still uses the physical network.
         let _route_guards = Self::setup_exclusion_routes(&self.config, &excluded_server_ips);
 
+        // Select desktop DNS from the same assigned addresses used by the
+        // fail-closed route plan. Interface retains this exact list for both
+        // configure_dns() and cleanup_dns(), including any fallback resolvers.
+        #[cfg(not(target_os = "ios"))]
+        let dns_servers = {
+            let carries_ipv4 = matches!(session.client_address, IpNet::V4(_))
+                || matches!(session.client_address_v6, Some(IpNet::V4(_)));
+            let carries_ipv6 = matches!(session.client_address, IpNet::V6(_))
+                || matches!(session.client_address_v6, Some(IpNet::V6(_)));
+            let plan = crate::network::dns::plan_desktop_dns(
+                carries_ipv4,
+                carries_ipv6,
+                &self.config.network.dns_servers,
+            );
+            if !plan.dropped.is_empty() {
+                warn!(
+                    "Excluded DNS resolvers on address families not carried by the tunnel: {:?}; selected resolvers: {:?}",
+                    plan.dropped, plan.install
+                );
+            }
+            plan.install
+        };
+        // The Apple app applies its own family filter and fallback in Swift.
+        #[cfg(target_os = "ios")]
+        let dns_servers = self.config.network.dns_servers.clone();
+
         // 5. Create TUN interface
         let interface: Interface<I> = Interface::create(
             session.client_address,
@@ -192,7 +218,7 @@ impl MirageClient {
             // TunRsInterface owns the synthetic routes internally. Keeping the
             // original list here avoids changing FFI-managed mobile settings.
             Some(self.config.network.routes.clone()),
-            Some(self.config.network.dns_servers.clone()),
+            Some(dns_servers),
         )?;
 
         // 6. Start relay (single-connection or MUX)
