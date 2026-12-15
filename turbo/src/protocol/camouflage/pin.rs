@@ -288,9 +288,9 @@ async fn connect_fetch_socket(
     #[cfg(not(unix))]
     {
         let _ = hook;
-        return Err(TurboError::config_error(format!(
+        Err(TurboError::config_error(format!(
             "socket protect hooks are not supported on this platform (fetch to {target})"
-        )));
+        )))
     }
 
     #[cfg(unix)]
