@@ -3,6 +3,7 @@
 use clap::Parser;
 use ipnet::IpNet;
 use mirage::client::MirageClient;
+use mirage::config::error_display::{user_safe_config_error, ConfigErrorOrigin};
 use mirage::config::{ClientConfig, FromPath};
 use mirage::network::interface::tun_rs::TunRsInterface;
 use mirage::network::interface::InterfaceIO;
@@ -238,8 +239,14 @@ impl ClientDaemon {
             *assigned = None;
         }
 
-        let config = ClientConfig::from_path(&config_path, env_prefix)?;
-        config.validate()?;
+        // Config errors are rendered without source text (a secret pasted
+        // into a broken line must not reach the IPC client or the log).
+        let config = ClientConfig::from_path(&config_path, env_prefix).map_err(|e| {
+            MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
+        })?;
+        config.validate().map_err(|e| {
+            MirageError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
+        })?;
         let mut client = MirageClient::new(config);
 
         let (tx, rx) = oneshot::channel();

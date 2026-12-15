@@ -39,7 +39,7 @@ struct ContentView: View {
             allowedContentTypes: [.init(filenameExtension: "toml")!],
             allowsMultipleSelection: false
         ) { result in
-            handleImport(result)
+            Task { await handleImport(result) }
         }
         .alert("Error", isPresented: $showError) {
             Button("OK") {}
@@ -67,7 +67,7 @@ struct ContentView: View {
             allowedContentTypes: [.init(filenameExtension: "toml")!],
             allowsMultipleSelection: false
         ) { result in
-            handleImport(result)
+            Task { await handleImport(result) }
         }
         .alert("Error", isPresented: $showError) {
             Button("OK") {}
@@ -101,13 +101,28 @@ struct ContentView: View {
 
     // MARK: - Import Handler
 
-    private func handleImport(_ result: Result<[URL], Error>) {
+    /// Imports a TOML file, then validates it with `mirage_validate_config`.
+    ///
+    /// The tunnel is imported even when validation fails (mirroring the
+    /// desktop GUI): a mirage config without pins is exactly the one that
+    /// needs the in-app fetch/paste pin flow, and the sanitised error is
+    /// shown both here and persistently in the tunnel's detail view.
+    private func handleImport(_ result: Result<[URL], Error>) async {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
             do {
                 let tunnel = try store.importFromFile(url)
                 selectedTunnel = tunnel
+                let toml = tunnel.tomlContent
+                let validationError = await Task.detached(priority: .utility) {
+                    MirageConfigBridge.validateConfig(toml)
+                }.value
+                if let validationError {
+                    errorMessage = "Imported '\(tunnel.name)' with validation errors: "
+                        + validationError
+                    showError = true
+                }
             } catch {
                 errorMessage = "Failed to import: \(error.localizedDescription)"
                 showError = true

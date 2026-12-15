@@ -43,6 +43,18 @@ class VPNManager {
         NSLog("[Mirage] connect() called for tunnel: %@", tunnel.name)
         statusMessage = nil
 
+        // Validate exactly like the extension's mirage_create() will at
+        // tunnel start: refuse to start with the sanitised error instead of
+        // failing inside the extension process. The error text is produced
+        // by mirage_validate_config and never contains secret values.
+        if let validationError = await validateConfig(tunnel) {
+            NSLog("[Mirage] Configuration for tunnel '%@' is invalid; refusing to connect",
+                  tunnel.name)
+            statusMessage = validationError
+            _connectLock = false
+            throw MirageConfigValidationError(message: validationError)
+        }
+
         do {
             let manager = try await loadOrCreateManager(for: tunnel)
             NSLog("[Mirage] Manager loaded/created")
@@ -332,6 +344,45 @@ class VPNManager {
         }
     }
 
+    /// Syncs the saved provider configuration (TOML snapshot) of a tunnel's
+    /// VPN profile after the config was edited or a pin was inserted, so the
+    /// next `startVPNTunnel()` (including an iOS on-demand auto-restart)
+    /// uses the edited TOML. A tunnel that is already running is not
+    /// disturbed: the extension reads its TOML once, at start.
+    func syncProviderConfig(for tunnel: TunnelConfig) {
+        Task {
+            do {
+                let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+                for mgr in managers {
+                    guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol,
+                          let config = proto.providerConfiguration,
+                          let idStr = config["tunnel_id"] as? String,
+                          idStr == tunnel.id.uuidString else { continue }
+                    proto.providerConfiguration = [
+                        "config_toml": tunnel.tomlContent,
+                        "tunnel_id": tunnel.id.uuidString,
+                    ]
+                    proto.serverAddress = tunnel.serverDisplay
+                    mgr.protocolConfiguration = proto
+                    try await mgr.saveToPreferences()
+                    NSLog("[Mirage] Synced provider configuration for tunnel: %@", tunnel.name)
+                    return
+                }
+            } catch {
+                NSLog("[Mirage] Failed to sync provider configuration: %@",
+                      error.localizedDescription)
+            }
+        }
+    }
+
+    /// Runs `mirage_validate_config` off the main thread; nil when valid.
+    private func validateConfig(_ tunnel: TunnelConfig) async -> String? {
+        let toml = tunnel.tomlContent
+        return await Task.detached(priority: .utility) {
+            MirageConfigBridge.validateConfig(toml)
+        }.value
+    }
+
     // MARK: - Helpers
 
     var isConnected: Bool { status == .connected }
@@ -348,6 +399,14 @@ class VPNMetrics {
     var bytesReceived: UInt64 = 0
     var uptime: Int = 0
     var activeProtocol: String = ""
+}
+
+/// Connect was refused because the stored TOML is invalid. `message` is the
+/// sanitised error text from `mirage_validate_config` (no secret values).
+struct MirageConfigValidationError: LocalizedError {
+    let message: String
+
+    var errorDescription: String? { message }
 }
 
 // MARK: - Status Display Extensions

@@ -16,7 +16,17 @@
 //!   ├─ mirage_get_metrics(handle)     → polls metrics
 //!   ├─ mirage_stop(handle)            → graceful shutdown
 //!   └─ mirage_destroy(handle)         → frees all resources
+//!
+//! Swift app UI (config helpers, no handle needed)
+//!   │
+//!   ├─ mirage_validate_config(toml)            → parse + validate for the save dialog
+//!   ├─ mirage_fetch_server_pin(toml, …)        → TOFU pin fetch for the trust dialog
+//!   └─ mirage_insert_pin(toml, pin, out)        → comment-preserving pin insertion
 //! ```
+//!
+//! The config helpers are one-shot: they never create a tunnel instance and
+//! never touch the process-wide Apple tunnel slots, so the app can call them
+//! while a tunnel is running.
 //!
 //! # Tunnel configuration address families
 //!
@@ -41,8 +51,10 @@
 //!   fit, whole trailing entries are dropped (with a warning in the Rust
 //!   log) so the string always remains valid JSON.
 
+pub mod config;
 pub mod interface;
 pub mod runtime;
+pub mod toml_pins;
 pub mod types;
 
 use std::ffi::{c_char, c_void, CStr};
@@ -292,19 +304,24 @@ pub unsafe extern "C" fn mirage_free_string(s: *mut c_char) {
 //  Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Parses a TOML string into a `ClientConfig`.
+/// Parses a TOML string into a validated `ClientConfig`.
+///
+/// Error strings are rendered through mirage's
+/// [`user_safe_config_error`](mirage::config::error_display::user_safe_config_error)
+/// and never echo TOML source text or secret values.
 fn parse_config_from_toml(toml_str: &str) -> Result<mirage::config::ClientConfig, String> {
     use figment::providers::{Format, Toml};
     use figment::Figment;
+    use mirage::config::error_display::{user_safe_config_error, ConfigErrorOrigin};
 
     let config: mirage::config::ClientConfig = Figment::new()
         .merge(Toml::string(toml_str))
         .extract()
-        .map_err(|e| format!("Failed to parse config: {e}"))?;
+        .map_err(|e| user_safe_config_error(&ConfigErrorOrigin::Parse(e)))?;
 
     config
         .validate()
-        .map_err(|e| format!("Invalid config: {e}"))?;
+        .map_err(|e| user_safe_config_error(&ConfigErrorOrigin::Validation(e)))?;
 
     Ok(config)
 }

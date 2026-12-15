@@ -22,6 +22,14 @@ ipnet = { workspace = true }
 serde_json = { workspace = true }
 figment = { workspace = true }
 bytes = { workspace = true }
+# Comment-preserving edits of `camouflage.server_pins` in a TOML config
+# (mirage_insert_pin). Same version as mirage-gui's toml_pins module.
+toml_edit = "0.22"
+
+[dev-dependencies]
+# Loopback TLS acceptor for the mirage_fetch_server_pin unit tests.
+boring = { workspace = true }
+tokio-boring = { workspace = true }
 
 [build-dependencies]
 cbindgen = "0.27"

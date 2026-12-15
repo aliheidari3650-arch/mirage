@@ -56,16 +56,25 @@ impl MirageError {
     }
 
     /// Creates an error with the given code and message.
+    ///
+    /// Messages longer than the fixed buffer are truncated at a UTF-8
+    /// character boundary, so the NUL-terminated result is always valid
+    /// UTF-8 (Swift's `String(cString:)` never sees a split sequence).
     pub fn new(code: i32, msg: &str) -> Self {
         let mut error = Self {
             code,
             message: [0; 256],
         };
         let bytes = msg.as_bytes();
-        let len = bytes.len().min(255);
+        let mut len = bytes.len().min(255);
+        // Back up over continuation bytes so no multi-byte character is cut.
+        while len > 0 && len < bytes.len() && (bytes[len] & 0xC0) == 0x80 {
+            len -= 1;
+        }
         for (i, &b) in bytes[..len].iter().enumerate() {
             error.message[i] = b as c_char;
         }
+        error.message[len] = 0;
         error
     }
 }
@@ -168,4 +177,38 @@ pub(crate) fn copy_str_to_buf(s: &str, buf: &mut [c_char]) {
         buf[i] = b as c_char;
     }
     buf[len] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decodes the NUL-terminated message of an error.
+    fn message_string(error: &MirageError) -> String {
+        let end = error.message.iter().position(|&c| c == 0).unwrap();
+        let bytes: Vec<u8> = error.message[..end].iter().map(|&c| c as u8).collect();
+        String::from_utf8(bytes).expect("message must be valid UTF-8")
+    }
+
+    #[test]
+    fn short_messages_are_copied_verbatim() {
+        let error = MirageError::new(3, "invalid config");
+        assert_eq!(message_string(&error), "invalid config");
+    }
+
+    #[test]
+    fn long_messages_truncate_at_a_character_boundary() {
+        // 300 two-byte characters: byte-truncation at 255 would split a
+        // character in the middle of the buffer.
+        let long = "é".repeat(300);
+        assert!(long.len() > 255);
+        let error = MirageError::new(1, &long);
+        let truncated = message_string(&error);
+        assert!(
+            truncated.chars().all(|c| c == 'é'),
+            "split sequence: {truncated:?}"
+        );
+        // 127 whole characters fit in 255 bytes (with the NUL terminator).
+        assert_eq!(truncated.chars().count(), 127);
+    }
 }

@@ -1,5 +1,6 @@
 use iced::widget::text_editor;
 use iced::Task;
+use mirage::config::error_display::user_safe_config_error;
 use mirage::config::{ClientConfig, FromPath};
 use std::fs;
 use std::path::Path;
@@ -15,6 +16,7 @@ use super::types::{
 };
 use crate::ipc::{ConnectionMetrics, ConnectionStatus, IpcMessage};
 use crate::validation;
+use mirage::config::error_display::ConfigErrorOrigin;
 use mirage::error::Result;
 
 /// Loads a config file with mirage's real `ClientConfig` loader (no validation).
@@ -22,25 +24,41 @@ fn load_config(path: &Path) -> Result<ClientConfig> {
     ClientConfig::from_path(path, "MIRAGE_")
 }
 
+/// Renders a config *load* error (from `from_path`) for display and logs.
+///
+/// `From<figment::Error>` sanitises the structured kinds, but its parse
+/// branch embeds figment's Display — including the echoed source line, which
+/// can carry a secret. `user_safe_config_error` re-sanitises that branch.
+fn safe_load_error(err: mirage::error::MirageError) -> String {
+    user_safe_config_error(&ConfigErrorOrigin::Loaded(err))
+}
+
 /// Loads an entry's config file into the entry, optionally validating it.
 ///
 /// A TOML/parse error clears `parsed`; a validation error keeps the parsed
 /// config so the details view can still show its fields next to the exact
-/// error message.
+/// error message. All displayed/logged texts are rendered through
+/// `user_safe_config_error` and never echo source text or secret values.
 fn load_entry_config(entry: &mut ConfigEntry, validate: bool) {
     match load_config(&entry.config.path) {
         Ok(cfg) => {
             let validation_error = if validate { cfg.validate().err() } else { None };
             entry.parsed = Some(cfg);
             entry.parse_error = validation_error.map(|e| {
-                error!("Invalid config file {}: {}", entry.config.name, e);
-                e.to_string()
+                // Validation messages name the field and reason only.
+                let safe = user_safe_config_error(&ConfigErrorOrigin::Validation(e));
+                error!("Invalid config file {}: {}", entry.config.name, safe);
+                safe
             });
         }
         Err(e) => {
-            error!("Failed to parse config file {}: {}", entry.config.name, e);
+            let safe = safe_load_error(e);
+            error!(
+                "Failed to parse config file {}: {}",
+                entry.config.name, safe
+            );
             entry.parsed = None;
-            entry.parse_error = Some(e.to_string());
+            entry.parse_error = Some(safe);
         }
     }
 }
@@ -433,7 +451,9 @@ impl MirageGui {
         let config = match load_config(&entry.config.path) {
             Ok(config) => config,
             Err(e) => {
-                let message = e.to_string();
+                // Rendered without source text: a secret pasted into a broken
+                // line of this config must not reach the UI or the log.
+                let message = safe_load_error(e);
                 if let Some(entry) = self.configs.get_mut(&config_name) {
                     entry.parse_error = Some(message);
                 }
@@ -584,8 +604,13 @@ impl MirageGui {
 
         if updated != original {
             write_and_verify(&path, &original, &updated, |edited| {
-                let config = load_config(edited)
-                    .map_err(|e| format!("the edited config could not be loaded: {e}"))?;
+                let config = load_config(edited).map_err(|e| {
+                    // Never echo the edited file's source text.
+                    format!(
+                        "the edited config could not be loaded: {}",
+                        safe_load_error(e)
+                    )
+                })?;
                 if config.camouflage.server_pins.iter().any(|p| p == pin) {
                     Ok(())
                 } else {

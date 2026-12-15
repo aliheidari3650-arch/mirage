@@ -37,9 +37,13 @@ targets:
     sources:
       - path: Sources/MirageApp
         exclude:
-          # Only the MirageTunnel extension calls into libmirage_ffi; the
-          # host app talks to it over NETunnelProviderSession IPC and must
-          # not also compile MirageBridge.swift / link -lmirage_ffi.
+          # MirageBridge.swift drives a full tunnel instance (packet flow +
+          # status callbacks) and stays extension-only. The host app still
+          # links libmirage_ffi, but solely for the one-shot config helpers
+          # in MirageConfigBridge.swift (validate / fetch-pin / insert-pin),
+          # which need no tunnel instance and must work while no tunnel is
+          # running (the extension process does not exist while
+          # disconnected, so NETunnelProviderSession IPC cannot serve them).
           - "**/MirageBridge.swift"
       - path: Sources/Shared
     dependencies:
@@ -64,6 +68,10 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../../mirage-ffi/include"
         OTHER_LDFLAGS:
+          # One-shot config helpers (mirage_validate_config,
+          # mirage_fetch_server_pin, mirage_insert_pin) — see the exclusion
+          # comment under sources above.
+          - "-lmirage_ffi"
           - "-lresolv"
 
   MirageTunnel:

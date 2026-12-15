@@ -7,9 +7,15 @@
 mod client;
 mod connection;
 pub(crate) mod defaults;
+/// Secret-safe rendering of configuration errors for UIs and logs
+/// ([`user_safe_config_error`]).
+pub mod error_display;
 mod network;
 mod server;
 mod transport;
+
+pub use error_display::user_safe_config_error;
+pub use error_display::ConfigErrorOrigin;
 
 pub use client::{ClientAuthenticationConfig, ClientConfig, ServerEndpoint};
 pub use connection::{ConnectionConfig, ObfuscationConfig};

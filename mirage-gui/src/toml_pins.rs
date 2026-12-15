@@ -9,17 +9,57 @@
 use mirage::protocol::camouflage::pin::parse_pin;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
+/// Renders a `toml_edit` parse error without the echoed source line: the
+/// parser's kind message plus the line/column computed from `source`.
+///
+/// `toml_edit`'s `Display` embeds the offending line (which can carry a
+/// secret pasted by mistake); this renders from `message()` + `span()`
+/// instead, so no source text is ever included.
+fn safe_parse_error(err: &toml_edit::TomlError, source: &str) -> String {
+    match err.span() {
+        Some(span) => {
+            let (line, column) = line_column(source, span.start);
+            format!(
+                "configuration is not valid TOML: {} (line {}, column {})",
+                err.message(),
+                line + 1,
+                column + 1
+            )
+        }
+        None => format!("configuration is not valid TOML: {}", err.message()),
+    }
+}
+
+/// 0-based (line, column) of the character at `offset` in `source`.
+fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let mut line = 0;
+    let mut column = 0;
+    for (index, ch) in source.char_indices() {
+        if index >= offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
 /// Inserts `pin` into `camouflage.server_pins` in `toml`, preserving comments
 /// and formatting. The pin is validated first with mirage's [`parse_pin`].
 ///
 /// Returns the (possibly unchanged) document. An already-present pin is not
-/// duplicated.
+/// duplicated. Errors never echo source text or the pin value.
 pub fn insert_server_pin(toml: &str, pin: &str) -> Result<String, String> {
     parse_pin(pin).map_err(|e| e.to_string())?;
 
-    let mut doc: DocumentMut = toml
-        .parse()
-        .map_err(|e| format!("configuration is not valid TOML: {e}"))?;
+    let mut doc: DocumentMut = match toml.parse::<DocumentMut>() {
+        Ok(doc) => doc,
+        Err(e) => return Err(safe_parse_error(&e, toml)),
+    };
 
     let camouflage = doc.entry("camouflage").or_insert(Item::Table(Table::new()));
 
@@ -38,7 +78,11 @@ pub fn insert_server_pin(toml: &str, pin: &str) -> Result<String, String> {
                     .to_string(),
             )
         }
-        Item::None => unreachable!("entry() inserted a table"),
+        // `entry().or_insert()` always stores a concrete item; returning an
+        // error instead of panicking keeps the host process alive.
+        Item::None => {
+            return Err("camouflage could not be created in the document".to_string());
+        }
     }
 
     Ok(doc.to_string())
@@ -309,6 +353,22 @@ server_pins = ["{OTHER_PIN}"]
         let toml = "[camouflage]\nserver_pins = \"sha256/abc\"\n";
         let err = insert_server_pin(toml, PIN).unwrap_err();
         assert!(err.contains("array of strings"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_report_location_without_echoing_the_line() {
+        // A secret pasted into a broken line: toml_edit's Display echoes the
+        // whole line; the safe rendering keeps only kind + location.
+        let sentinel = "hunter2-secret-value-0123456789";
+        let toml =
+            format!("[server]\nhost = \"example.com\"\n\n[camouflage]\nmode = \"{sentinel}\n");
+        let err = insert_server_pin(&toml, PIN).unwrap_err();
+        assert!(!err.contains(sentinel), "secret echoed: {err}");
+        assert!(!err.contains("example.com"), "source line echoed: {err}");
+        assert!(
+            err.contains("configuration is not valid TOML") && err.contains("line 5"),
+            "{err}"
+        );
     }
 
     #[test]

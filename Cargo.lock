@@ -2790,6 +2790,7 @@ dependencies = [
 name = "mirage-ffi"
 version = "0.1.0"
 dependencies = [
+ "boring",
  "bytes",
  "cbindgen",
  "cc",
@@ -2798,6 +2799,8 @@ dependencies = [
  "mirage",
  "serde_json",
  "tokio",
+ "tokio-boring",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-subscriber",
 ]

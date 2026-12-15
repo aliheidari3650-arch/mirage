@@ -252,6 +252,94 @@ struct MirageMetrics mirage_get_metrics(const struct MirageHandle *handle);
  */
 void mirage_free_string(char *s);
 
+/**
+ * Validates a TOML client configuration without creating a tunnel instance.
+ *
+ * Parses the string and runs `ClientConfig::validate()`, exactly like
+ * `mirage_create()` would. Returns `true` when the configuration loads and
+ * validates; on failure returns `false` and fills `err` with the reason.
+ *
+ * The error text is safe to show in the UI and to log: it is rendered by
+ * mirage's `user_safe_config_error` from structured error data only and
+ * never contains TOML source text or secret values (a secret pasted into
+ * any field, in any TOML shape, is never echoed back).
+ *
+ * # Safety
+ * - `toml` must be a valid null-terminated UTF-8 string, or `NULL`.
+ * - `err` may be `NULL` (the error is then dropped).
+ */
+bool mirage_validate_config(const char *toml, struct MirageError *err);
+
+/**
+ * Fetches the server's public-key pin over TLS, without a tunnel instance.
+ *
+ * Reads `server.host`/`server.port`, the SNI and the camouflage settings
+ * from the configuration and performs the same pin fetch as
+ * `mirage pin --fetch host:port`: it opens a TLS connection to the server,
+ * reads the leaf certificate, and returns its SPKI SHA-256 pin plus a
+ * sanitised certificate summary. No Mirage application data is sent and no
+ * tunnel state is touched — the fetch runs on its own short-lived Tokio
+ * runtime and can be used while a tunnel is running.
+ *
+ * The configuration is parsed but NOT validated: a mirage-mode config
+ * without pins is exactly the one that needs this feature. In mirage mode
+ * `camouflage.secret` must be set (the fetch authenticates like a real
+ * client); a secret-less fetch is refused before any connection is opened.
+ *
+ * - `timeout_ms`: connect + handshake timeout; `0` selects a 10 s default.
+ * - `out_pin`: receives the pin (`sha256/<base64>`, always 51 chars);
+ *   provide at least 52 bytes.
+ * - `out_summary`: receives the sanitised subject + SHA-256 fingerprint of
+ *   the certificate (attacker-controlled text, already sanitised and
+ *   length-capped by the library); provide at least 4096 bytes.
+ *
+ * The returned pin is trust-on-first-use: compare it with the pin the
+ * server operator prints via `mirage pin --cert <server_cert.pem>` before
+ * trusting it. Buffers are NUL-terminated on success; a too-small buffer is
+ * an error (the pin is never truncated).
+ *
+ * # Safety
+ * - `toml` must be a valid null-terminated UTF-8 string, or `NULL`.
+ * - `out_pin` must point to `pin_len` writable bytes; `pin_len` must be at
+ *   least 52.
+ * - `out_summary` must point to `summary_len` writable bytes.
+ * - `err` may be `NULL`.
+ * - This call blocks for up to `timeout_ms`; call it off the main thread.
+ */
+bool mirage_fetch_server_pin(const char *toml,
+                             uint32_t timeout_ms,
+                             char *out_pin,
+                             uintptr_t pin_len,
+                             char *out_summary,
+                             uintptr_t summary_len,
+                             struct MirageError *err);
+
+/**
+ * Inserts a pin into `camouflage.server_pins`, preserving comments.
+ *
+ * The pin is validated with mirage's `parse_pin` (a malformed pin is
+ * rejected without its value ever appearing in the error). The insertion
+ * edits the TOML with a comment/formatting-preserving parser, and the
+ * result is re-parsed and re-validated as a whole configuration, so an
+ * edit that would leave the config unusable fails instead.
+ *
+ * `out_toml` receives the edited configuration (NUL-terminated). The
+ * buffer is never truncated: if the result does not fit, the call fails
+ * with an error naming the required size and nothing is written. The
+ * caller needs roughly the input size plus 80 bytes; allocating the input
+ * size plus 256 is always sufficient.
+ *
+ * # Safety
+ * - `toml` and `pin` must be valid null-terminated UTF-8 strings, or `NULL`.
+ * - `out_toml` must point to `out_len` writable bytes.
+ * - `err` may be `NULL`.
+ */
+bool mirage_insert_pin(const char *toml,
+                       const char *pin,
+                       char *out_toml,
+                       uintptr_t out_len,
+                       struct MirageError *err);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

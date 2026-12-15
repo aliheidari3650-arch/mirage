@@ -99,6 +99,21 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private var writeBuffer: PacketWriteBuffer?
     /// Server-assigned NE settings, populated by onTunnelConfig before completionHandler
     private var pendingSettings: NEPacketTunnelNetworkSettings?
+    /// Set when the server-assigned config carried no usable address of
+    /// either family: the tunnel start must fail instead of applying
+    /// routeless settings.
+    private var pendingSettingsError: String?
+    /// Address families carried by the tunnel. The family the server did
+    /// NOT assign is routed into the tunnel with a placeholder address and
+    /// dropped here (`startReadingPackets`), so its traffic never leaks
+    /// through the physical interface while the UI shows "Connected".
+    private var carriesIPv4 = false
+    private var carriesIPv6 = false
+    /// Placeholder addresses for blackholed families: 192.0.2.1 is
+    /// TEST-NET-1 (documentation range, never routed on real networks) and
+    /// fd00:: is an unrouted ULA.
+    private static let ipv4BlackholeAddress = "192.0.2.1"
+    private static let ipv6BlackholeAddress = "fd00::"
     /// Memory monitoring timer
     private var memoryTimer: DispatchSourceTimer?
     /// KVO observation for defaultPath (physical network change detection)
@@ -204,14 +219,45 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     // Rust connected! Apply NE settings (already built from onTunnelConfig)
                     // and tell the system the tunnel is up.
                     guard let self else { return }
+
+                    // A config with no usable address of either family must
+                    // fail the start: "connected" with routeless settings
+                    // would be a total bypass.
+                    if let settingsError = self.pendingSettingsError {
+                        Self.log.error("❌ \(settingsError, privacy: .public)")
+                        completeOnce(NSError(
+                            domain: "com.mciart.mirage.tunnel",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: settingsError]
+                        ))
+                        return
+                    }
+
                     guard self.pendingSettings != nil else {
                         Self.log.warning("⚠️ Connected but no tunnel config received — using fallback")
-                        // Fallback: use TOML-based settings
+                        // Fallback: TOML-derived settings (legacy key, IPv4)
+                        // with the same family-safety as the server path.
+                        guard let fallbackAddress = self.ipv4Network(
+                            (parsed["interface.address"] ?? "10.7.0.2") + "/32"
+                        ) else {
+                            // No parseable address: refuse rather than install
+                            // routeless settings.
+                            completeOnce(NSError(
+                                domain: "com.mciart.mirage.tunnel",
+                                code: 6,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                    "No usable tunnel address in the fallback configuration"]
+                            ))
+                            return
+                        }
                         let fallbackSettings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: serverIP)
-                        let ipv4 = NEIPv4Settings(addresses: [parsed["interface.address"] ?? "10.7.0.2"],
-                                                   subnetMasks: ["255.255.255.0"])
-                        ipv4.includedRoutes = [NEIPv4Route.default()]
-                        fallbackSettings.ipv4Settings = ipv4
+                        self.applyFamilySettings(
+                            v4: fallbackAddress,
+                            v6: nil,
+                            excludedRoutes: [],
+                            dnsServers: [],
+                            to: fallbackSettings
+                        )
                         fallbackSettings.mtu = NSNumber(value: 1280)
                         self.pendingSettings = fallbackSettings
                         self.applyPendingSettingsAndComplete(completeOnce: completeOnce)
@@ -252,7 +298,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 // This fires BEFORE onStatusChange(Connected) with server-assigned addresses
                 PacketTunnelProvider.log.info("🎯 Tunnel config from server: addr=\(config.clientAddress, privacy: .public), v6=\(config.clientAddressV6, privacy: .public), mtu=\(config.mtu, privacy: .public), excludedRoutes=\(config.excludedRoutes.description, privacy: .public)")
                 guard let self else { return }
-                self.pendingSettings = self.buildNetworkSettings(from: config, serverIP: serverIP)
+                if let settings = self.buildNetworkSettings(from: config, serverIP: serverIP) {
+                    self.pendingSettings = settings
+                } else {
+                    // No usable address of either family: refusing beats
+                    // installing settings with no routes (total bypass).
+                    self.pendingSettings = nil
+                    self.pendingSettingsError =
+                        "The server assigned no usable tunnel address of either family"
+                }
             }
         )
 
@@ -274,7 +328,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             Self.log.info("✅ Network settings applied — tunnel is UP")
             guard let self else { completeOnce(nil); return }
-            self.connectedAt = Date()
             self.writeBuffer = PacketWriteBuffer(provider: self)
             self.startReadingPackets()
             self.startMemoryMonitoring()
@@ -354,8 +407,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - App ↔ Extension IPC
 
-    private var connectedAt: Date?
-
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         // The main app sends messages to request metrics
         guard let bridge else {
@@ -363,7 +414,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         let m = bridge.metrics
-        let uptime = connectedAt.map { Int(Date().timeIntervalSince($0)) } ?? 0
+        // FFI uptime: counted by the Rust core from the tunnel-connected
+        // event and reset when the connection ends — no local start date to
+        // drift across extension restarts.
+        let uptime = Int(m.uptimeSeconds)
 
         // Pack metrics as JSON
         let dict: [String: Any] = [
@@ -388,12 +442,32 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startReadingPackets() {
         packetFlow.readPackets { [weak self] packets, protocols in
             guard let self, let bridge = self.bridge, let handle = bridge.handle else { return }
-            if packets.count == 1 {
-                // Fast path for single packet — avoid array allocation
-                _ = bridge.sendPacket(packets[0])
+
+            var packetsToSend: [Data] = []
+            var protocolsToSend: [NSNumber] = []
+            // A family the tunnel does not carry is routed here only to be
+            // blackholed: drop it before it reaches the Rust core, which
+            // would otherwise forward it through the tunnel. With both
+            // families carried (the common case) nothing is filtered.
+            if self.carriesIPv4 && self.carriesIPv6 {
+                packetsToSend = packets
+                protocolsToSend = protocols
             } else {
+                for (index, packet) in packets.enumerated() {
+                    let isIPv6 = protocols[index].int32Value == AF_INET6
+                    if isIPv6 == self.carriesIPv6 {
+                        packetsToSend.append(packet)
+                        protocolsToSend.append(protocols[index])
+                    }
+                }
+            }
+
+            if packetsToSend.count == 1 {
+                // Fast path for single packet — avoid array allocation
+                _ = bridge.sendPacket(packetsToSend[0])
+            } else if !packetsToSend.isEmpty {
                 // Batch path: send all packets in one FFI call
-                let nsPackets = packets.map { $0 as NSData }
+                let nsPackets = packetsToSend.map { $0 as NSData }
                 var ptrs: [UnsafePointer<UInt8>?] = nsPackets.map { nsd in
                     nsd.length > 0 ? nsd.bytes.assumingMemoryBound(to: UInt8.self) : nil
                 }
@@ -404,7 +478,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                             handle,
                             ptrsBuf.baseAddress,
                             lensBuf.baseAddress,
-                            UInt(packets.count)
+                            UInt(packetsToSend.count)
                         )
                     }
                 }
@@ -455,57 +529,114 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Helpers
 
-    /// Builds `NEPacketTunnelNetworkSettings` from a server-assigned tunnel config.
+    /// An interface address plus its prefix length parsed from a
+    /// `"addr/prefix"` tunnel-config string.
+    private struct TunnelAddress {
+        let address: String
+        let prefix: Int
+    }
+
+    /// Parses an IPv4 `"a.b.c.d/prefix"` tunnel address; nil for every other
+    /// family or an unparseable value.
+    private func ipv4Network(_ cidr: String) -> TunnelAddress? {
+        let parts = cidr.split(separator: "/")
+        guard let address = parts.first.map(String.init),
+              !address.isEmpty,
+              !address.contains(":") else { return nil }
+        var addr = in_addr()
+        guard inet_pton(AF_INET, address, &addr) == 1 else { return nil }
+        let prefix = parts.count > 1 ? Int(parts[1]) ?? 32 : 32
+        guard prefix >= 0, prefix <= 32 else { return nil }
+        return TunnelAddress(address: address, prefix: prefix)
+    }
+
+    /// Parses an IPv6 `"x::y/prefix"` tunnel address; nil for every other
+    /// family or an unparseable value.
+    private func ipv6Network(_ cidr: String) -> TunnelAddress? {
+        guard cidr.contains(":") else { return nil }
+        let parts = cidr.split(separator: "/")
+        guard let address = parts.first.map(String.init), !address.isEmpty else { return nil }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, address, &addr) == 1 else { return nil }
+        let prefix = parts.count > 1 ? Int(parts[1]) ?? 64 : 64
+        guard prefix >= 0, prefix <= 128 else { return nil }
+        return TunnelAddress(address: address, prefix: prefix)
+    }
+
+    /// Builds `NEPacketTunnelNetworkSettings` from a server-assigned tunnel
+    /// config, or `nil` when neither family's address parses (the tunnel
+    /// must then fail instead of applying routeless settings).
+    ///
+    /// `clientAddress` is the PRIMARY tunnel network and
+    /// `clientAddressV6` the SECONDARY network of the opposite family (the
+    /// `_v6` naming is legacy): on an IPv6-primary server the primary field
+    /// holds the IPv6 address (e.g. "fd00::2/64") and the secondary the
+    /// IPv4 one. Both fields are classified by family here.
+    ///
+    /// A family the server did NOT assign is *blackholed*: its settings get
+    /// a placeholder address and a default included route, so that family's
+    /// traffic flows into this extension and is dropped
+    /// (`startReadingPackets`), never via the physical interface — a
+    /// single-family tunnel must not leak the other family outside the VPN.
     private func buildNetworkSettings(
         from config: MirageTunnelNetworkConfig,
         serverIP: String
-    ) -> NEPacketTunnelNetworkSettings {
-        // Extract address (strip CIDR prefix, e.g. "10.9.8.17/24" → "10.9.8.17")
-        let clientAddr = config.clientAddress.split(separator: "/").first.map(String.init) ?? "10.7.0.2"
-        let mtu = config.mtu > 0 ? Int(config.mtu) : 1280
+    ) -> NEPacketTunnelNetworkSettings? {
+        // Classify both tunnel addresses by family: the primary may be IPv4
+        // or IPv6, and the secondary is of the opposite family (or absent).
+        let v4 = ipv4Network(config.clientAddress) ?? ipv4Network(config.clientAddressV6)
+        let v6 = ipv6Network(config.clientAddress) ?? ipv6Network(config.clientAddressV6)
+
+        guard v4 != nil || v6 != nil else {
+            Self.log.error("Neither tunnel address parsed: addr=\(config.clientAddress, privacy: .public), v6=\(config.clientAddressV6, privacy: .public)")
+            return nil
+        }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: serverIP)
+        applyFamilySettings(
+            v4: v4,
+            v6: v6,
+            excludedRoutes: config.excludedRoutes,
+            dnsServers: config.dnsServers,
+            to: settings
+        )
+        settings.mtu = NSNumber(value: config.mtu > 0 ? Int(config.mtu) : 1280)
+        return settings
+    }
 
-        // IPv4 — use /32 mask to avoid creating a connected route for the VPN subnet
-        let ipv4 = NEIPv4Settings(addresses: [clientAddr], subnetMasks: ["255.255.255.255"])
+    /// Applies per-family `NEIPv4Settings`/`NEIPv6Settings` to `settings`,
+    /// blackholing the family that was not assigned, plus per-family DNS.
+    private func applyFamilySettings(
+        v4: TunnelAddress?,
+        v6: TunnelAddress?,
+        excludedRoutes: [String],
+        dnsServers: [String],
+        to settings: NEPacketTunnelNetworkSettings
+    ) {
+        carriesIPv4 = v4 != nil
+        carriesIPv6 = v6 != nil
 
-        // Use .default() for both IPv4 & IPv6.
-        // DO NOT use includeAllNetworks=true in VPNManager — it creates a compulsory
-        // NECP agent that ignores excludedRoutes. Without it, .default() still captures
-        // traffic and excludedRoutes work via longest-prefix-match in the routing table.
-        var ipv4Included: [NEIPv4Route] = [NEIPv4Route.default()]
-
-        // Add VPN subnet as explicit included route — without this, the home network's
-        // 10.x route (more specific than default) would capture VPN subnet traffic.
-        if let prefix = config.clientAddress.split(separator: "/").last.flatMap({ Int($0) }),
-           prefix > 0 && prefix <= 32 {
-            let addrParts = clientAddr.split(separator: ".").compactMap { UInt32($0) }
-            if addrParts.count == 4 {
-                let addrInt = (addrParts[0] << 24) | (addrParts[1] << 16) | (addrParts[2] << 8) | addrParts[3]
-                let mask = ~UInt32(0) << (32 - prefix)
-                let netInt = addrInt & mask
-                let netStr = "\((netInt >> 24) & 0xFF).\((netInt >> 16) & 0xFF).\((netInt >> 8) & 0xFF).\(netInt & 0xFF)"
-                let maskStr = "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
-                ipv4Included.append(NEIPv4Route(destinationAddress: netStr, subnetMask: maskStr))
-                Self.log.debug("Added VPN subnet route: \(netStr, privacy: .public)/\(prefix, privacy: .public)")
-            }
-        }
-        ipv4.includedRoutes = ipv4Included
-
-        // Parse excluded routes from client config
+        // Excluded routes are already family-tagged ("::/x" vs "a.b.c.d/x")
+        // and only honored for a family the tunnel actually carries: an
+        // exclusion on a blackholed family would leak through the underlay.
+        // Prefixes are clamped before the shift below.
         var ipv4Excluded: [NEIPv4Route] = []
         var ipv6Excluded: [NEIPv6Route] = []
-        for route in config.excludedRoutes {
+        for route in excludedRoutes {
             let parts = route.split(separator: "/")
             guard let dest = parts.first.map(String.init),
-                  let prefix = parts.last.flatMap({ Int($0) })
+                  let rawPrefix = parts.last.flatMap({ Int($0) })
             else { continue }
             if dest.contains(":") {
+                guard carriesIPv6 else { continue }
+                let prefix = min(max(rawPrefix, 0), 128)
                 ipv6Excluded.append(NEIPv6Route(
                     destinationAddress: dest,
                     networkPrefixLength: prefix as NSNumber
                 ))
             } else {
+                guard carriesIPv4 else { continue }
+                let prefix = min(max(rawPrefix, 0), 32)
                 let mask = prefix == 0 ? UInt32(0) : ~UInt32(0) << (32 - prefix)
                 let maskStr = "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
                 ipv4Excluded.append(NEIPv4Route(
@@ -514,29 +645,65 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 ))
             }
         }
-        if !ipv4Excluded.isEmpty {
-            ipv4.excludedRoutes = ipv4Excluded
+
+        // IPv4 family (primary or secondary).
+        if let v4 = v4 {
+            // Use .default() for both IPv4 & IPv6.
+            // DO NOT use includeAllNetworks=true in VPNManager — it creates a compulsory
+            // NECP agent that ignores excludedRoutes. Without it, .default() still captures
+            // traffic and excludedRoutes work via longest-prefix-match in the routing table.
+            var ipv4Included: [NEIPv4Route] = [NEIPv4Route.default()]
+
+            // Use /32 on the interface to avoid creating a connected route for
+            // the VPN subnet; add the VPN subnet as an explicit included route
+            // instead — without this, the home network's 10.x route (more
+            // specific than default) would capture VPN subnet traffic.
+            let ipv4 = NEIPv4Settings(addresses: [v4.address], subnetMasks: ["255.255.255.255"])
+            if v4.prefix > 0 && v4.prefix <= 32 {
+                let addrParts = v4.address.split(separator: ".").compactMap { UInt32($0) }
+                if addrParts.count == 4 {
+                    let addrInt = (addrParts[0] << 24) | (addrParts[1] << 16) | (addrParts[2] << 8) | addrParts[3]
+                    let mask = ~UInt32(0) << (32 - v4.prefix)
+                    let netInt = addrInt & mask
+                    let netStr = "\((netInt >> 24) & 0xFF).\((netInt >> 16) & 0xFF).\((netInt >> 8) & 0xFF).\(netInt & 0xFF)"
+                    let maskStr = "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
+                    ipv4Included.append(NEIPv4Route(destinationAddress: netStr, subnetMask: maskStr))
+                    Self.log.debug("Added VPN subnet route: \(netStr, privacy: .public)/\(v4.prefix, privacy: .public)")
+                }
+            }
+            ipv4.includedRoutes = ipv4Included
+            if !ipv4Excluded.isEmpty {
+                ipv4.excludedRoutes = ipv4Excluded
+            }
+            Self.log.info("IPv4: addr=\(v4.address, privacy: .public) default route + \(ipv4Excluded.count, privacy: .public) excluded routes")
+            settings.ipv4Settings = ipv4
+        } else {
+            // No IPv4 was assigned: blackhole IPv4 instead of letting it
+            // leak via the physical interface. No excluded routes here —
+            // every exclusion would be an IPv4 leak.
+            let blackhole = NEIPv4Settings(
+                addresses: [Self.ipv4BlackholeAddress],
+                subnetMasks: ["255.255.255.255"]
+            )
+            blackhole.includedRoutes = [NEIPv4Route.default()]
+            settings.ipv4Settings = blackhole
+            Self.log.info("IPv4: no IPv4 tunnel address — blackholing IPv4 (dropped in the extension)")
         }
-        Self.log.info("IPv4: default route + \(ipv4Excluded.count, privacy: .public) excluded routes")
-        settings.ipv4Settings = ipv4
 
-        // IPv6
-        let v6Addr = config.clientAddressV6
-        if !v6Addr.isEmpty {
-            let v6Host = v6Addr.split(separator: "/").first.map(String.init) ?? v6Addr
-            let v6Prefix = v6Addr.split(separator: "/").last.flatMap { Int($0) } ?? 64
-            let ipv6 = NEIPv6Settings(addresses: [v6Host], networkPrefixLengths: [v6Prefix as NSNumber])
+        // IPv6 family (primary or secondary).
+        if let v6 = v6 {
+            let ipv6 = NEIPv6Settings(addresses: [v6.address], networkPrefixLengths: [v6.prefix as NSNumber])
 
-            // .default() + VPN subnet (same reason as IPv4: override local IPv6 routes)
+            // .default() + VPN subnet (same reason as IPv4: override local IPv6 routes).
             var ipv6Included: [NEIPv6Route] = [NEIPv6Route.default()]
-            if v6Prefix > 0 && v6Prefix <= 128 {
+            if v6.prefix > 0 && v6.prefix <= 128 {
                 // Compute network address by zeroing host bits
                 var addr = in6_addr()
-                if inet_pton(AF_INET6, v6Host, &addr) == 1 {
+                if inet_pton(AF_INET6, v6.address, &addr) == 1 {
                     var bytes = withUnsafeBytes(of: &addr) { Array($0) }
                     // Zero out host bits beyond the prefix
-                    let fullBytes = v6Prefix / 8
-                    let remainBits = v6Prefix % 8
+                    let fullBytes = v6.prefix / 8
+                    let remainBits = v6.prefix % 8
                     if remainBits > 0 && fullBytes < 16 {
                         bytes[fullBytes] &= ~UInt8(0) << (8 - remainBits)
                     }
@@ -553,33 +720,54 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     let netStr = String(cString: buf)
                     ipv6Included.append(NEIPv6Route(
                         destinationAddress: netStr,
-                        networkPrefixLength: v6Prefix as NSNumber
+                        networkPrefixLength: v6.prefix as NSNumber
                     ))
-                    Self.log.debug("Added VPN IPv6 subnet route: \(netStr, privacy: .public)/\(v6Prefix, privacy: .public)")
+                    Self.log.debug("Added VPN IPv6 subnet route: \(netStr, privacy: .public)/\(v6.prefix, privacy: .public)")
                 }
             }
             ipv6.includedRoutes = ipv6Included
             if !ipv6Excluded.isEmpty {
                 ipv6.excludedRoutes = ipv6Excluded
             }
-            Self.log.info("IPv6: default route + \(ipv6Excluded.count, privacy: .public) excluded routes")
+            Self.log.info("IPv6: addr=\(v6.address, privacy: .public) default route + \(ipv6Excluded.count, privacy: .public) excluded routes")
             settings.ipv6Settings = ipv6
-        }
-
-        // DNS from server config or fallback
-        let dnsServers = config.dnsServers
-        if !dnsServers.isEmpty {
-            settings.dnsSettings = NEDNSSettings(servers: dnsServers)
         } else {
-            settings.dnsSettings = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
+            // No IPv6 was assigned: blackhole IPv6 (::/0 into the tunnel,
+            // dropped in the extension) so dual-stack apps cannot bypass the
+            // VPN — including their DNS-over-IPv6 lookups.
+            let blackhole = NEIPv6Settings(
+                addresses: [Self.ipv6BlackholeAddress],
+                networkPrefixLengths: [128 as NSNumber]
+            )
+            blackhole.includedRoutes = [NEIPv6Route.default()]
+            settings.ipv6Settings = blackhole
+            Self.log.info("IPv6: no IPv6 tunnel address — blackholing IPv6 (dropped in the extension)")
         }
 
-        settings.mtu = NSNumber(value: mtu)
-        return settings
+        // DNS servers must be reachable through the tunnel's own families:
+        // a resolver of a blackholed family would either be dropped (no
+        // answers) or, worse, queried via the underlay. Filter to the
+        // carried families; fall back to well-known resolvers of those
+        // families only.
+        var dns = dnsServers.filter { server in
+            server.contains(":") ? carriesIPv6 : carriesIPv4
+        }
+        if dns.isEmpty {
+            if carriesIPv4 { dns.append(contentsOf: ["1.1.1.1", "8.8.8.8"]) }
+            if carriesIPv6 {
+                dns.append(contentsOf: ["2606:4700:4700::1111", "2001:4860:4860::8888"])
+            }
+        }
+        settings.dnsSettings = NEDNSSettings(servers: dns)
     }
 
     /// Resolves a hostname to an IP address string (prefers IPv6 if available, falls back to IPv4).
     private func resolveHostname(_ hostname: String) -> String? {
+        // Strip surrounding brackets from IPv6 literals ("[::1]" → "::1"):
+        // the value can come straight from the TOML `server.host`.
+        let hostname = (hostname.hasPrefix("[") && hostname.hasSuffix("]"))
+            ? String(hostname.dropFirst().dropLast()) : hostname
+
         // Already an IPv4 literal?
         var addr4 = in_addr()
         if inet_pton(AF_INET, hostname, &addr4) == 1 { return hostname }
