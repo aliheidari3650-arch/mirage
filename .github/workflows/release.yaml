@@ -103,9 +103,13 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/* release/
-          TAG_NAME="${{ github.event.inputs.version_tag }}"
-          if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           tar zcf turbo-${TAG_NAME}-linux-x86_64.tar.gz -C release .
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
       - name: Install AppImage dependencies
         run: sudo apt-get update && sudo apt-get install -y libfuse2
       - name: Install cargo-packager
@@ -121,11 +125,15 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p artifacts
-          TAG_NAME="${{ github.event.inputs.version_tag }}"
-          if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           mv turbo-*.tar.gz artifacts/
           mv target/release/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
           mv target/release/*.AppImage artifacts/turbo-${TAG_NAME}-linux-x86_64.AppImage
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -196,9 +204,13 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/* release/
-          TAG_NAME="${{ github.event.inputs.version_tag }}"
-          if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           tar zcf turbo-${TAG_NAME}-macos-arm64.tar.gz -C release .
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Inject version into packager config
@@ -212,10 +224,14 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p artifacts
-          TAG_NAME="${{ github.event.inputs.version_tag }}"
-          if [ -z "$TAG_NAME" ]; then TAG_NAME="${{ github.ref_name }}"; fi
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           mv turbo-*.tar.gz artifacts/
           mv target/release/*.dmg artifacts/turbo-${TAG_NAME}-macos-arm64.dmg
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -286,9 +302,13 @@ jobs:
         run: |
           mkdir ./release
           cp target/release/* release/
-          $TAG_NAME = "${{ github.event.inputs.version_tag }}"
-          if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = "${{ github.ref_name }}" }
+          $TAG_NAME = $env:TAG_INPUT
+          if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = $env:TAG_REF }
+          if ($TAG_NAME -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') { Write-Error "invalid version"; exit 1 }
           Compress-Archive -Path release/* -DestinationPath turbo-$TAG_NAME-windows-x86_64.zip
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Inject version into packager config
@@ -303,10 +323,14 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir artifacts
-          $TAG_NAME = "${{ github.event.inputs.version_tag }}"
-          if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = "${{ github.ref_name }}" }
+          $TAG_NAME = $env:TAG_INPUT
+          if ([string]::IsNullOrEmpty($TAG_NAME)) { $TAG_NAME = $env:TAG_REF }
+          if ($TAG_NAME -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') { Write-Error "invalid version"; exit 1 }
           Move-Item turbo-*-windows-x86_64.zip artifacts/
           Move-Item target/release/*-setup.exe artifacts/turbo-$TAG_NAME-windows-x86_64-setup.exe
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         name: Upload Test Packages
@@ -343,6 +367,8 @@ jobs:
         name: Build and push
         with:
           push: true
+          provenance: mode=max
+          sbom: true
           platforms: linux/amd64,linux/arm64
           build-args: |
             FEATURES=jemalloc,offload
