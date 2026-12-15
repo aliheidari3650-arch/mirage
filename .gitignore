@@ -115,6 +115,9 @@ coverage/
 # Android (M7): build outputs and signing material are never committed
 android/app/src/main/jniLibs/**/*.so
 android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
 keystore.properties
 *.keystore
 *.jks

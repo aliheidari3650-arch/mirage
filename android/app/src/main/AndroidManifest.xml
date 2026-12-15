@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Outbound tunnel sockets (protected via VpnService.protect). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- registerDefaultNetworkCallback (network-change restart, §9.3). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Foreground-service notification while the tunnel is up (targetSdk 34
+         specialUse declaration on the service below, design §10.5). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Requested at runtime after the first successful connect (API 33+).
+         Declaring it here is harmless on older APIs. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name=".MirageApp"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="false"
+        tools:targetApi="34">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- mirage:// deep links (design §8.4); import lands in 7C.
+                 The full form carries secrets in the fragment: the URI is
+                 never logged anywhere in the app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="mirage" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          No direct boot (owner Q7): directBootAware stays false, so an
+          always-on restart before first unlock waits for credential-
+          encrypted storage / Keystore availability (documented in README).
+          START_STICKY + null-intent restart reconnects the last profile
+          after first unlock (§9.1).
+        -->
+        <service
+            android:name=".MirageVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <!-- Required for the specialUse FGS type on API 34+ (sideload;
+                 Play declaration review is out of scope, owner Q9). -->
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="VPN tunnel: user-initiated secure connectivity to a Mirage server" />
+        </service>
+    </application>
+</manifest>
