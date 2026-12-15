@@ -23,7 +23,8 @@ cd apple/Mirage && xcodegen generate
 # 3. Open apple/Mirage/Mirage.xcodeproj, pick a signing team, ⌘R
 ```
 
-`apple/Mirage/build.sh` builds the Rust library alone. The per-SDK library
+`apple/Mirage/build.sh` builds the Rust library and, when `xcodegen` is
+available, regenerates the Xcode project. The per-SDK library
 search paths live in `CrossPlatform.xcconfig`; keep `project.yml` and the
 committed `project.pbxproj` in sync when targets change.
 
@@ -38,8 +39,9 @@ config allows, mirroring the desktop GUI:
   the tunnel's detail view.
 - **Detail view** shows protocols (including `websocket`/`grpc`), the
   per-protocol CDN opt-in (`transport.websocket.cdn`,
-  `transport.grpc.cdn`), the camouflage mode, whether the camouflage secret
-  is configured (never its value) and the number of configured server pins.
+  `transport.grpc.cdn`), the camouflage mode, whether `camouflage.secret` is
+  configured (never its value) and the number of `camouflage.server_pins`
+  entries (pins are public key hashes, but only the count is shown).
 - **Fetch server pin** opens a TLS connection to the configured server and
   reports its public-key pin (`sha256/<base64>`) plus a sanitised certificate
   subject. The confirmation dialog shows the TOFU warning *first*: a fetched
@@ -68,20 +70,25 @@ primary field and `10.9.8.17/24` in the secondary. The provider classifies
 both fields by family and configures `NEIPv6Settings`/`NEIPv4Settings`
 accordingly, with default routes per family.
 
-**Single-family tunnels blackhole the other family** (the same decision as
-the Android client): when the server assigns only an IPv4 address, the
-provider still installs IPv6 settings — a placeholder ULA (`fd00::/128`)
-with an included `::/0` default route — so all IPv6 traffic (including
-DNS-over-IPv6) flows *into* the extension and is dropped there in
-`startReadingPackets`, never via the physical interface while the UI shows
-"Connected". The IPv6-only case is symmetric (placeholder `192.0.2.1`
-(TEST-NET-1) with `0.0.0.0/0`). If neither family's address parses, the
-tunnel start fails with an error instead of applying routeless settings.
-DNS servers are filtered to the carried families (a resolver of the
-blackholed family would be dropped or leak via the underlay), and excluded
-routes are only honored for a carried family — an exclusion on a blackholed
-family would be a leak. macOS/iOS CI must verify NetworkExtension accepts
-these placeholder settings.
+**Single-family tunnels blackhole the other family**: when the server assigns
+only an IPv4 address, the provider still installs IPv6 settings — a placeholder
+ULA (`fd00::/128`) with an included `::/0` default route — so IPv6 traffic
+(including DNS-over-IPv6) flows *into* the extension and is dropped there in
+`startReadingPackets`, instead of following the physical default route while
+the UI shows "Connected". The IPv6-only case is symmetric (placeholder
+`192.0.2.1` (TEST-NET-1) with `0.0.0.0/0`). The included route is a default
+route, so a more-specific route on the physical interface (a connected LAN
+prefix, link-local, multicast) can still win for those destinations. If
+neither family's address parses, the tunnel start fails with an error instead
+of applying routeless settings. DNS servers are filtered to the carried
+families (a resolver of the blackholed family would be dropped or leak via the
+underlay); if the filtered list is empty (no servers configured, or all of them
+belong to the blackholed family), public resolvers of the carried family are
+used (`1.1.1.1`/`8.8.8.8` or `2606:4700:4700::1111`/`2001:4860:4860::8888`), so
+configured servers are not necessarily the ones used. Excluded routes are only
+honored for a carried family — an exclusion on a blackholed family would be a
+leak. macOS/iOS CI must verify NetworkExtension accepts these placeholder
+settings.
 
 Uptime in the app's statistics comes from the Rust core
 (`mirage_get_metrics().uptime_seconds`), which counts from the
