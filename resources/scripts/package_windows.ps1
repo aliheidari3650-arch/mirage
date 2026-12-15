@@ -1,11 +1,8 @@
 $ErrorActionPreference = "Stop"
 
 $WINTUN_URL = "https://www.wintun.net/builds/wintun-0.14.1.zip"
-# TODO(owner): Replace with the official SHA-256 of wintun-0.14.1.zip as
-# published by the Wintun project. It cannot be verified offline from this
-# repository, so the placeholder is deliberately invalid: downloads fail
-# closed until a real 64-character hex digest is supplied here.
-$WINTUN_SHA256 = "TODO_REPLACE_WITH_OFFICIAL_SHA256"
+# SHA-256 of wintun-0.14.1.zip: matches the file from wintun.net and the value pinned by OpenConnect (https://gitlab.com/openconnect/openconnect/-/merge_requests/294, Makefile.am WINTUNSHA256).
+$WINTUN_SHA256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
 
 if (-not $env:SKIP_BUILD) {
     cargo build --release --bin mirage-client-gui --bin mirage-client-daemon
