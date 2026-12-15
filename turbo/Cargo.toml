@@ -1,0 +1,116 @@
+[package]
+name = "turbo-vpn"
+description = "Turbo VPN - Stealth L3 VPN with Camouflage and Traffic Obfuscation"
+readme = "README.md"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords = ["vpn", "reality", "tls", "tunnel", "networking"]
+categories.workspace = true
+
+[lib]
+name = "turbo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "turbo"
+path = "src/bin/main.rs"
+
+[features]
+default = []
+offload = []
+jemalloc = ["jemallocator"]
+debug = []
+
+[dependencies]
+# BoringSSL TLS (Chrome fingerprint)
+boring = { workspace = true }
+tokio-boring = { workspace = true }
+
+# QUIC support
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { workspace = true, features = ["ring", "std"] }
+rustls-native-certs = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+# Interfaces and networking
+tun-rs = { workspace = true }
+socket2 = { workspace = true }
+libc = { workspace = true }
+bytes = { workspace = true }
+ipnet = { workspace = true }
+
+# WebSocket / gRPC transports (M4)
+tokio-tungstenite = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+
+# Tokio
+tokio = { workspace = true }
+dashmap = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+
+# Configuration
+figment = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+
+# Randomness
+rand = { workspace = true }
+
+# Authentication (for turbo users)
+argon2 = { workspace = true }
+rpassword = { workspace = true }
+rand_core = { workspace = true }
+hex = { workspace = true }
+
+# Security hardening
+zeroize = { workspace = true }
+subtle = { workspace = true }
+
+# Inner encryption (application-layer)
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+
+# Camouflage session authentication (HMAC tag in legacy_session_id)
+hmac = "0.12"
+
+# Tracing/Logging
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+nu-ansi-term = { workspace = true }
+
+# Utils
+thiserror = { workspace = true }
+
+# Alloc
+[target.'cfg(unix)'.dependencies]
+jemallocator = { workspace = true, optional = true }
+
+# Android: the native root store is empty in an app sandbox (openssl-probe
+# only knows Termux paths), so QUIC in `none` mode falls back to the Mozilla
+# bundle. Owner decision Q12; desktop/iOS keep native roots only.
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots = { workspace = true }
+
+# WinTun & Windows Native
+[target.'cfg(windows)'.dependencies]
+wintun-bindings = { workspace = true }
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

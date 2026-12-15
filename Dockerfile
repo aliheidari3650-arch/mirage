@@ -1,40 +1,80 @@
-FROM rust:alpine3.22 AS builder
+# syntax=docker/dockerfile:1
 
-# Install pre-requisites
-RUN apk add build-base gcompat jemalloc-dev
+# Base images are pinned by multi-arch index digest (tag kept for readability).
+# Resolved 2026-12-15 from Docker Hub. To refresh, re-resolve the digest of each
+# tag (e.g. `docker buildx imagetools inspect rust:1-slim-bookworm`) and update
+# both lines; consider Dependabot or Renovate to automate this.
 
-# Create a new directory for our application
-WORKDIR /tmp/mirage-build
+# ---- Build stage -----------------------------------------------------------
+# Use a glibc (Debian) toolchain: boring-sys needs cmake/clang/llvm/perl/go/nasm,
+# and musl introduces friction with jemalloc and BoringSSL.
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
-# Copy the source code into the container
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        clang \
+        llvm \
+        libclang-dev \
+        linux-libc-dev \
+        perl \
+        golang \
+        nasm \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/turbo-build
 COPY . .
 
-# Build the application
-ARG FEATURES="jemalloc,offload"
-RUN cargo build --release --workspace --no-default-features --features "${FEATURES}" --exclude mirage-gui
+# Build only the server binary (no workspace-wide feature flags).
+ARG FEATURES=jemalloc,offload
+RUN cargo build --release --locked -p turbo-vpn --bin turbo --no-default-features --features "${FEATURES}"
 
-FROM alpine:3.22 AS runner
+# ---- Runtime stage ---------------------------------------------------------
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runner
 
-# Create needed directories
-RUN mkdir -p /etc/mirage
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install glibc
-RUN apk add gcompat jemalloc libcap-setcap
+# Non-root service user. Config directories (/etc/turbo and the legacy
+# /etc/mirage, which the binary falls back to) are root-owned and group-readable
+# by turbo (root:turbo 0750): the server only reads config, so a compromised
+# process cannot plant or alter it. Only the state/data dirs are turbo-owned.
+# Mount a server.toml at /etc/turbo/server.toml (or override CMD) at runtime;
+# mounted files must be readable by group turbo (or world).
+RUN groupadd --system turbo \
+    && useradd --system --gid turbo --home-dir /var/lib/turbo turbo \
+    && mkdir -p /etc/turbo /etc/mirage /var/lib/turbo /usr/srv/turbo \
+    && chown root:turbo /etc/turbo /etc/mirage \
+    && chmod 0750 /etc/turbo /etc/mirage \
+    && chown -R turbo:turbo /var/lib/turbo /usr/srv/turbo
 
-# Copy the binary from the builder stage
-COPY --from=builder /tmp/mirage-build/target/release/mirage /usr/local/bin/
+COPY --from=builder /tmp/turbo-build/target/release/turbo /usr/local/bin/turbo
 
-# Add a non-root user
-RUN addgroup -S mirage && adduser -S mirage -G mirage
-RUN chown -R mirage:mirage /usr/local/bin/mirage
+# The binary stays root:root 0755.
+RUN chown root:root /usr/local/bin/turbo && chmod 0755 /usr/local/bin/turbo
 
-# Add required capabilities to executables
-RUN setcap \
-    'cap_net_admin,cap_net_bind_service=+ep' /usr/local/bin/mirage \
-    'cap_net_admin=+ep' /bin/busybox
+# Runtime capability requirements:
+#   cap_net_admin      - create/manage the TUN interface (tun-rs).
+#   cap_net_bind_service - bind the privileged port 443 as a non-root user.
+# Grant file capabilities to the turbo binary only. Never setcap busybox/sh.
+RUN setcap 'cap_net_admin,cap_net_bind_service+ep' /usr/local/bin/turbo
 
-# Run under a non-root account
-USER mirage
+# Back-compat wrapper for legacy invocations (no setcap on the wrapper).
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    "echo \"WARNING: '/usr/local/bin/mirage' is deprecated; use '/usr/local/bin/turbo' instead (wrapper will be removed in Turbo 1.0.0).\" >&2" \
+    'exec /usr/local/bin/turbo "$@"' \
+    > /usr/local/bin/mirage \
+    && chown root:root /usr/local/bin/mirage \
+    && chmod 0755 /usr/local/bin/mirage
 
-# Set the working directory
-WORKDIR /usr/srv/mirage
+USER turbo
+WORKDIR /var/lib/turbo
+
+EXPOSE 443/tcp 443/udp
+
+ENTRYPOINT ["/usr/local/bin/turbo"]
+CMD ["server", "--config", "/etc/turbo/server.toml"]

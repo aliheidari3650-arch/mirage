@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build libmirage_ffi.a for all Apple platforms
+# Build libturbo_ffi.a for all Apple platforms
 # Usage: ./resources/scripts/build-apple.sh [--debug]
 #
 # Targets:
@@ -33,7 +33,7 @@ TARGETS=(
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-echo "🔨 Building libmirage_ffi.a ($PROFILE) for ${#TARGETS[@]} Apple targets..."
+echo "🔨 Building libturbo_ffi.a ($PROFILE) for ${#TARGETS[@]} Apple targets..."
 echo ""
 
 FAILED=()
@@ -41,11 +41,11 @@ FAILED=()
 for target in "${TARGETS[@]}"; do
     echo "━━━ Building for $target ━━━"
     if cargo rustc \
-        -p mirage-ffi \
+        -p turbo-ffi \
         --target "$target" \
         $PROFILE_FLAG \
         --crate-type staticlib 2>&1; then
-        LIB="target/$target/$PROFILE/libmirage_ffi.a"
+        LIB="target/$target/$PROFILE/libturbo_ffi.a"
         SIZE=$(stat -f "%z" "$LIB" 2>/dev/null || echo "?")
         echo "  ✅ $LIB ($SIZE bytes)"
     else
@@ -57,7 +57,7 @@ done
 
 # Also generate C header (cbindgen runs during any cargo build)
 echo "━━━ C Header ━━━"
-echo "  📄 mirage-ffi/include/mirage_ffi.h"
+echo "  📄 turbo-ffi/include/turbo_ffi.h"
 echo ""
 
 # Summary

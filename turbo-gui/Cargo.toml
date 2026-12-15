@@ -1,0 +1,81 @@
+[package]
+name = "turbo-vpn-gui"
+description = "Turbo VPN - GUI client and daemon"
+readme = "README.md"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "turbo_gui"
+
+[[bin]]
+name = "turbo-client-gui"
+path = "src/bin/client_gui.rs"
+
+[[bin]]
+name = "turbo-client-daemon"
+path = "src/bin/client_daemon.rs"
+
+[features]
+default = ["offload", "jemalloc"]
+offload = ["turbo-vpn/offload"]
+jemalloc = ["turbo-vpn/jemalloc"]
+
+[dependencies]
+turbo-vpn = { workspace = true }
+
+# Configuration
+clap = { workspace = true }
+toml_edit = "0.22"
+
+# GUI
+iced = { workspace = true }
+
+# Networking
+ipnet = { workspace = true }
+
+# Utils
+dashmap = { workspace = true }
+
+# Tokio
+tokio = { workspace = true }
+
+# Tracing/Logging
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+nu-ansi-term = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Privilege escalation
+privesc = { workspace = true }
+
+# Utils
+regex = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+iced = { workspace = true, features = ["image"] }
+# Named-pipe DACL and peer-identity checks for the IPC channel.
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+embed-resource = "3"

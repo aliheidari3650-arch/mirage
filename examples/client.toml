@@ -1,21 +1,21 @@
-# ========== 服务器 ==========
-[server]
-# 服务器地址 (域名或 IP)
-host = "mirage"
-# 服务器端口 (默认: 443)
-port = 443
-
-# ========== 静态 IP 配置 (可选) ==========
+# ========== 静态 IP 配置 (可选，顶层键，必须写在任何 [section] 之前) ==========
 # 请求服务器分配指定的内网 IP，如果已被占用，连接将被拒绝
 # static_client_ip = "10.11.12.13"
 # static_client_ip_v6 = "fd00::fd00"
 
+# ========== 服务器 ==========
+[server]
+# 服务器地址 (域名或 IP)
+host = "vpn.example.com"
+# 服务器端口 (默认: 443)
+port = 443
+
 # ========== 认证 ==========
 [authentication]
-# 认证使用的用户名
-username = "test"
-# 认证使用的密码
-password = "test"
+# 认证使用的用户名（请通过 turbo users --add 在服务端创建真实用户）
+username = "CHANGE_ME_USERNAME"
+# 认证使用的密码（请通过 turbo users --add 在服务端创建真实用户）
+password = "CHANGE_ME_PASSWORD"
 # 信任的证书文件路径列表（服务器证书或自签名 CA）
 # trusted_certificate_paths = ["examples/cert/server_cert.pem"]
 # 信任的 PEM 格式证书字符串列表（可选）
@@ -25,9 +25,14 @@ password = "test"
 
 # ========== 传输层 ==========
 [transport]
-# 传输协议优先级列表: "tcp" (TCP+TLS) 和/或 "udp" (QUIC)
+# 传输协议优先级列表: "tcp" (TCP+TLS)、"udp" (QUIC)、
+# "websocket" (WebSocket over TLS)、"grpc" (gRPC over HTTP/2)
 # 按顺序尝试，第一个协议优先，失败后回退到下一个
 # 例如 ["udp", "tcp"] 表示优先使用 QUIC，失败后回退到 TCP+TLS
+# ["websocket", "grpc", "tcp"] 表示先试 WebSocket，再试 gRPC，最后回退 TCP
+# 注意: websocket/grpc 每次连接只发送一个 ALPN (http/1.1 或 h2)
+# 注意: 协议列表也是信任列表 — 失败会按顺序回退到下一个协议，
+#       不要把显式 CDN (cdn = true) 协议和 pin 协议混在同一列表里
 protocols = ["udp", "tcp"]
 # 并行连接数 (1-4, 默认: 1)
 # 多连接可提高带宽聚合，但占用更多资源
@@ -35,9 +40,10 @@ parallel_connections = 1
 # IPv4/IPv6 双栈并发聚合 (默认: false)
 # 开启后将同时使用 IPv4 和 IPv6 连接，并在它们之间进行负载均衡
 dual_stack = false
-# 自定义 SNI (Server Name Indication)
+# 自定义 SNI (Server Name Indication) — 仅用于指定连接的域名，不改变信任模式
 # 如果指定，将使用此域名进行 TLS/QUIC 握手，而不是 server.host 中的地址
-# 这允许你直接连接到 IP (如 CDN 节点) 但伪装成正确的域名
+# 注意: 在 turbo 模式下 TLS 仍使用 camouflage.target_sni 并校验证书 pin；
+#       sni / websocket.host / grpc.authority 都不会切换信任模式
 # sni = "www.example.com"
 # 仅供测试：禁用 TLS 证书验证（适用于自签名证书）
 # 警告：不安全！
@@ -48,22 +54,53 @@ tcp_nodelay = true
 # 使用 UDP (QUIC) 时，每隔指定秒数自动轮换 UDP 端口
 # 可有效对抗 ISP 对长 UDP 连接的阻断 (QoS)
 port_hopping_interval_s = 0
+# WebSocket 传输 (可选，默认禁用); 需在 protocols 中包含 "websocket"
+# 客户端不使用 enabled 字段，仅由 protocols 列表决定是否启用
+# [transport.websocket]
+# path = "/ws"                     # 默认 "/ws"
+# host = "www.microsoft.com"       # 可选，HTTP Host 头；默认使用 SNI / server.host
+# cdn = false                      # 显式 CDN 开关，默认 false
+# gRPC 传输 (可选，默认禁用); 需在 protocols 中包含 "grpc"
+# 客户端不使用 enabled 字段，仅由 protocols 列表决定是否启用
+# [transport.grpc]
+# path = "/mirage.MirageTunnel/Stream"  # 默认 "/mirage.MirageTunnel/Stream"
+# authority = "www.microsoft.com"       # 可选，:authority 头；默认使用 SNI / server.host
+# cdn = false                           # 显式 CDN 开关，默认 false
+#
+# CDN 模式 (显式 opt-in): 设置 websocket.cdn = true / grpc.cdn = true 时必须
+# 同时设置对应的 host / authority (CDN 域名)。TLS 在该 CDN 终止:
+# 客户端用标准 WebPKI 校验该 CDN 主机 (PEER + hostname)，不使用服务器 pin、
+# 不发送伪装 session id。警告: CDN 终止 TLS 后能看到认证交换 (用户名/密码)。
+# cdn = false (默认) 时信任模式只由 camouflage.mode 决定，与 TCP 完全一致:
+# turbo = pin + session id；none = 普通 WebPKI。sni/host/authority 的名字
+# 差异不会改变信任模式。
 
 # ========== 伪装层 ==========
 [camouflage]
-# 伪装模式: "none" (标准 TLS) 或 "mirage" (SNI 伪装 + 反主动探测)
-mode = "mirage"
+# 伪装模式: "none" (标准 TLS) 或 "turbo" (SNI 伪装 + 反主动探测)
+mode = "turbo"
 # 伪装目标 SNI (必须与 Server 一致)
 target_sni = "www.microsoft.com"
-# 客户端认证 ShortId (取列表第一个)
-short_ids = ["abcd1234deadbeef"]
+# 伪装认证共享密钥 (必须与 Server 一致，至少 32 字节)
+# Shared camouflage secret (>= 32 bytes, must match the server).
+# Required for mode = "turbo" with tcp or cdn = false websocket/grpc.
+# Generate: openssl rand -hex 32
+# secret = "<output of: openssl rand -hex 32>"
+# 服务器证书公钥指纹 (HPKP 格式: "sha256/<base64>")
+# mode = "turbo" 且使用 tcp / (cdn = false 的) websocket/grpc 传输、
+# insecure = false 时必须配置至少一个 pin，否则无法防御中间人攻击。
+# 所有 turbo 流协议都显式 cdn = true 时不需要 pin (改由 WebPKI 校验 CDN)。
+# 在服务器上运行 `turbo pin --cert <证书文件>` 获取，例如:
+# server_pins = ["sha256/<your-server-pin>"]
+# 服务器更换密钥时可同时保留新旧两个 pin (密钥轮换):
+# server_pins = ["sha256/new-pin-base64==", "sha256/old-pin-base64=="]
 # JLS 伪装密码 (启用 QUIC/UDP 传输时填写，客户端和服务端必须一致)
 # jls_password = "your-jls-password"
 # JLS 初始化向量 (启用 QUIC/UDP 传输时填写，客户端和服务端必须一致)
 # jls_iv = "your-jls-iv"
 # 应用层加密密钥 (与 inner_encryption 配合使用)
 # 客户端和服务端必须设置相同的密钥
-# inner_key = "your-inner-encryption-key"
+# inner_key = "<at least 32 bytes, e.g. output of: openssl rand -hex 32>"
 
 # ========== 连接管理 ==========
 [connection]
@@ -133,7 +170,7 @@ excluded_routes = [
 ]
 # 指定本地 TUN 网卡名称 (例如 "tun0" 或 "utun3")
 # 不填则由系统自动分配
-# interface_name = "mirage0"
+# interface_name = "turbo0"
 # 隧道使用的 DNS 服务器
 dns_servers = [
     "1.1.1.1",

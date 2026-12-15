@@ -2,9 +2,12 @@ name: CI/CD
 
 on:
   push:
-    branches: [ "dev" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "dev" ]
+    branches: [ "main", "dev" ]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,12 +18,12 @@ jobs:
     name: Quality Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -30,9 +33,11 @@ jobs:
       - name: Check Lints
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run Tests
-        # Using check --tests first to ensure compilation, then running actual tests could follow
+      - name: Check Compilation
         run: cargo check --tests --all
+
+      - name: Run Tests
+        run: cargo test --all
 
   # Job 2: Build Release Artifacts (Only on Push & if Check passes)
   build:
@@ -45,27 +50,27 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: mirage-linux-x64
+            artifact_name: turbo-linux-x64
             use_cross: false
             cmd: cargo
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            artifact_name: mirage-linux-aarch64
+            artifact_name: turbo-linux-aarch64
             use_cross: true
             cmd: cross
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: mirage-windows-x64
+            artifact_name: turbo-windows-x64
             use_cross: false
             cmd: cargo
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact_name: mirage-macos-arm64
+            artifact_name: turbo-macos-arm64
             use_cross: false
             cmd: cargo
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -85,10 +90,10 @@ jobs:
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -97,13 +102,13 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Build Release
-        run: ${{ matrix.cmd }} build --release --verbose --target ${{ matrix.target }} -p mirage
+        run: ${{ matrix.cmd }} build --release --verbose --target ${{ matrix.target }} -p turbo-vpn
 
       - name: Prepare Artifacts (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/mirage dist/
+          cp target/${{ matrix.target }}/release/turbo dist/
           cp examples/client.toml dist/client-example.toml
           cp examples/server.toml dist/server-example.toml
 
@@ -111,13 +116,56 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           mkdir dist
-          copy target\${{ matrix.target }}\release\mirage.exe dist\
+          copy target\${{ matrix.target }}\release\turbo.exe dist\
           copy examples\client.toml dist\client-example.toml
           copy examples\server.toml dist\server-example.toml
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/
           retention-days: 5
+
+  # Job 3: Cross-platform lint + test on Windows and macOS (no release build dependency)
+  platform-check:
+    name: Platform Check ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS arm64 hosted runners were not acquired (capacity); the Intel
+        # image runs the same macOS-only cfg code paths.
+        os: [windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install nasm
+          # cmake is typically pre-installed on macos-latest runner
+          if ! command -v cmake &> /dev/null; then
+            brew install cmake
+          fi
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+
+      - name: Show toolchain versions (cmake, nasm, go)
+        shell: bash
+        run: |
+          cmake --version
+          nasm -v
+          go version || echo "go: not installed (not needed)"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Tests
+        run: cargo test --workspace --no-fail-fast

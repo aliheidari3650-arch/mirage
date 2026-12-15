@@ -1,0 +1,21 @@
+name = "tun0"
+certificate_file = "tests/static/server_cert.pem"
+certificate_key_file = "tests/static/server_key.pem"
+tunnel_network = "10.0.0.1/24"
+# Test servers must only ever listen on the loopback interface: the fixture
+# credentials (test/test) are public, so a wildcard bind would expose the
+# pre-authentication surface to every interface on the host during a test run.
+bind_address = "127.0.0.1"
+bind_port = 55155
+
+[authentication]
+users_file = "tests/static/users"
+
+[connection]
+mtu = 1420
+
+[log]
+level = "info"
+
+[camouflage]
+mode = "none"

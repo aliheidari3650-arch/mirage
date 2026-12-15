@@ -1,22 +1,20 @@
 [workspace]
-members = ["mirage", "mirage-gui", "mirage-ffi", "mirage-tests"]
+members = ["turbo", "turbo-gui", "turbo-ffi", "turbo-tests"]
 resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
 authors = ["mciart"]
 license = "AGPL-3.0-or-later"
-readme = "README.md"
 edition = "2021"
 rust-version = "1.80"
-homepage = "https://github.com/mciart/mirage"
-repository = "https://github.com/mciart/mirage"
-keywords = ["vpn", "reality", "tls", "tunnel", "networking", "tokio"]
+repository = "https://github.com/aliheidari3650-arch/mirage"
+keywords = ["vpn", "reality", "tls", "tunnel", "networking"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 # Internal crates
-mirage = { path = "mirage", version = "0.1.0" }
+turbo-vpn = { path = "turbo", version = "0.1.0" }
 
 
 # BoringSSL TLS (Chrome fingerprint)
@@ -29,6 +27,11 @@ socket2 = { version = "^0.6.0", features = ["all"] }
 libc = "^0.2"
 bytes = "^1.4"
 ipnet = { version = "^2.7", features = ["serde"] }
+
+# WebSocket / gRPC transports (M4)
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+h2 = "0.4"
+http = "1"
 
 # Tokio
 tokio = { version = "^1.44.2", features = [
@@ -49,8 +52,7 @@ figment = { version = "^0.10.8", features = ["toml", "env"] }
 serde = { version = "^1.0", features = ["derive"] }
 serde_json = "^1.0"
 
-# Cryptography (for Reality x25519)
-x25519-dalek = "2"
+# Randomness
 rand = "0.8"
 
 # Authentication
@@ -94,6 +96,12 @@ iced = { version = "^0.14.0", features = [
 # Alloc
 jemallocator = { version = "0.5" }
 
+# JNI (Android FFI layer, M7)
+jni = "0.21"
+
+# Bundled Mozilla CA roots for Android QUIC (owner decision Q12)
+webpki-roots = "1"
+
 # WinTun
 wintun-bindings = { version = "0.7.31", features = ["verify_binary_signature"] }
 
@@ -102,3 +110,12 @@ strip = true
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# Android release profile (M7 stage 7A decision): thin LTO keeps the build
+# inside the host RAM rule, and panic=unwind lets the JNI boundary turn a
+# Rust panic into a Kotlin exception instead of killing the app process
+# (the workspace release profile aborts).
+[profile.android-release]
+inherits = "release"
+lto = "thin"
+panic = "unwind"
