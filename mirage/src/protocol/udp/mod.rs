@@ -3,7 +3,7 @@
 //! Provides functions to build QUIC client configurations including
 //! rustls crypto setup, certificate loading, and endpoint creation.
 
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, ServerEndpoint};
 use crate::crypto::no_verify::NoVerifier;
 use crate::error::{MirageError, Result};
 use crate::transport::udp::common_transport_config;
@@ -367,20 +367,24 @@ impl quinn::UdpPoller for UdpPollHelper {
 /// Resolves the SNI host for QUIC connections.
 /// When camouflage is enabled, uses `target_sni` so the connection
 /// appears to be for the camouflage domain, not the real server.
+///
+/// The result is the bare host with no brackets and no port: it becomes the
+/// QUIC/rustls server name, which is sent as SNI only for DNS names — an IP
+/// literal is used solely for verification against an IP SAN. Brackets are
+/// stripped so a bracketed `[::1]` can never reach the handshake.
 pub fn resolve_sni<'a>(config: &'a ClientConfig, connection_string: &'a str) -> &'a str {
     // Camouflage: use the target_sni to disguise the connection
     if config.camouflage.is_mirage() {
-        debug!(
-            "Using camouflage target_sni for QUIC: {}",
-            config.camouflage.target_sni
-        );
-        return &config.camouflage.target_sni;
+        let target_sni = ServerEndpoint::strip_brackets(&config.camouflage.target_sni);
+        debug!("Using camouflage target_sni for QUIC: {}", target_sni);
+        return target_sni;
     }
     if let Some(sni) = &config.transport.sni {
+        let sni = ServerEndpoint::strip_brackets(sni);
         debug!("Using configured SNI for QUIC: {}", sni);
-        sni.as_str()
+        sni
     } else {
-        connection_string.split(':').next().unwrap_or("localhost")
+        ServerEndpoint::host_from_connection_string(connection_string)
     }
 }
 
@@ -548,6 +552,34 @@ uaOPcO1H55m3NYOgBG1HAcDsyveLr/QZteqLn0vxL2PtjZQubyN8OBrHiPNmwqRd
             }
         }
         false
+    }
+
+    #[test]
+    fn resolve_sni_derives_bare_host_from_connection_string() {
+        let config = minimal_client_config();
+        assert_eq!(resolve_sni(&config, "example.com:443"), "example.com");
+        assert_eq!(resolve_sni(&config, "192.0.2.1:443"), "192.0.2.1");
+        assert_eq!(resolve_sni(&config, "[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(resolve_sni(&config, "[::1]:8443"), "::1");
+        assert_eq!(resolve_sni(&config, "::1"), "::1");
+    }
+
+    #[test]
+    fn resolve_sni_prefers_configured_sni_without_brackets() {
+        let mut config = minimal_client_config();
+        config.transport.sni = Some("vpn.example.com".to_string());
+        assert_eq!(resolve_sni(&config, "[::1]:443"), "vpn.example.com");
+
+        config.transport.sni = Some("[::1]".to_string());
+        assert_eq!(resolve_sni(&config, "example.com:443"), "::1");
+    }
+
+    #[test]
+    fn resolve_sni_uses_camouflage_target_without_brackets() {
+        let mut config = minimal_client_config();
+        config.camouflage.mode = "mirage".to_string();
+        config.camouflage.target_sni = "www.microsoft.com".to_string();
+        assert_eq!(resolve_sni(&config, "[::1]:443"), "www.microsoft.com");
     }
 
     #[test]

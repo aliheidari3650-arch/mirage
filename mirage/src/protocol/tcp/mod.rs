@@ -5,7 +5,7 @@
 //! Root certificates are cached per-process to avoid repeated disk I/O
 //! and memory allocation (critical for iOS 50 MB jetsam limit).
 
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, ServerEndpoint};
 use crate::error::{MirageError, Result};
 
 use boring::ssl::{SslConnector, SslConnectorBuilder, SslMethod, SslVerifyMode};
@@ -89,13 +89,58 @@ pub fn build_connector(config: &ClientConfig) -> Result<SslConnectorBuilder> {
 }
 
 /// Resolves the SNI host for standard TCP connections.
+///
+/// The result is the bare host with no brackets and no port: it is passed to
+/// BoringSSL as the TLS server name, which sends it as the SNI extension only
+/// for DNS names — an IP literal is never sent as SNI, it is used solely for
+/// hostname verification against an IP SAN. A bracketed `[::1]` would instead
+/// be sent verbatim as SNI and fail IP parsing, so brackets are stripped here
+/// (including from a bracketed configured `transport.sni`).
 pub fn resolve_sni<'a>(config: &'a ClientConfig, connection_string: &'a str) -> &'a str {
     if let Some(sni) = &config.transport.sni {
+        let sni = ServerEndpoint::strip_brackets(sni);
         debug!("Using configured SNI: {}", sni);
-        sni.as_str()
+        sni
     } else {
-        let h = connection_string.split(':').next().unwrap_or("");
+        let h = ServerEndpoint::host_from_connection_string(connection_string);
         debug!("Using SNI (derived from connection string): {}", h);
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_config(sni: Option<&str>) -> ClientConfig {
+        let mut config: ClientConfig = serde_json::from_str(
+            r#"{
+                "server": {"host": "127.0.0.1", "port": 443},
+                "authentication": {"username": "u", "password": "p"},
+                "log": {}
+            }"#,
+        )
+        .expect("minimal client config must parse");
+        config.transport.sni = sni.map(str::to_owned);
+        config
+    }
+
+    #[test]
+    fn resolve_sni_derives_bare_host_from_connection_string() {
+        let config = make_config(None);
+        assert_eq!(resolve_sni(&config, "example.com:443"), "example.com");
+        assert_eq!(resolve_sni(&config, "192.0.2.1:443"), "192.0.2.1");
+        assert_eq!(resolve_sni(&config, "[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(resolve_sni(&config, "[::1]:8443"), "::1");
+        assert_eq!(resolve_sni(&config, "[::1]"), "::1");
+        assert_eq!(resolve_sni(&config, "::1"), "::1");
+    }
+
+    #[test]
+    fn resolve_sni_prefers_configured_sni_without_brackets() {
+        let config = make_config(Some("vpn.example.com"));
+        assert_eq!(resolve_sni(&config, "[::1]:443"), "vpn.example.com");
+        let config = make_config(Some("[::1]"));
+        assert_eq!(resolve_sni(&config, "example.com:443"), "::1");
     }
 }

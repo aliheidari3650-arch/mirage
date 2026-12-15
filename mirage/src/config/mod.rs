@@ -176,6 +176,52 @@ mod tests {
         assert_eq!(config.static_client_ip_v6, None);
     }
 
+    #[test]
+    fn parse_client_config_ipv6_server_host_connection_string() {
+        for (host, expected) in [
+            ("2001:db8::1", "[2001:db8::1]:8443"),
+            ("::1", "[::1]:8443"),
+            // Already bracketed in the file: normalised, not double-bracketed.
+            ("[2001:db8::1]", "[2001:db8::1]:8443"),
+            ("[::1]", "[::1]:8443"),
+            ("192.0.2.1", "192.0.2.1:8443"),
+            ("example.com", "example.com:8443"),
+        ] {
+            let toml = format!(
+                r#"
+                [server]
+                host = "{host}"
+                port = 8443
+
+                [authentication]
+                username = "u"
+                password = "p"
+
+                [camouflage]
+                mode = "none"
+
+                [log]
+                level = "info"
+                "#
+            );
+            let config: ClientConfig = Figment::new()
+                .merge(Toml::string(&toml))
+                .extract()
+                .unwrap_or_else(|e| panic!("client config with host {host:?} must parse: {e}"));
+            assert_eq!(config.server.host, host);
+            assert_eq!(
+                config.server.to_connection_string(),
+                expected,
+                "host {host:?}"
+            );
+            let bare_expected = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            assert_eq!(config.server.bare_host(), bare_expected);
+        }
+    }
+
     fn camo(mode: &str, secret: Option<&str>, inner_key: Option<&str>) -> CamouflageConfig {
         camo_pins(mode, secret, inner_key, &[])
     }

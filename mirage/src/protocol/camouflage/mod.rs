@@ -83,7 +83,9 @@ pub fn configure(
         );
     }
 
-    let sni = &config.camouflage.target_sni;
+    // SNI must never carry brackets: strip them defensively so the name
+    // handed to BoringSSL (and used for session auth) is the bare host.
+    let sni = crate::config::ServerEndpoint::strip_brackets(&config.camouflage.target_sni);
     debug!("Using SNI (camouflage): {}", sni);
 
     crate::crypto::impersonate::apply_chrome_fingerprint(connector_builder)?;
@@ -103,7 +105,7 @@ pub fn configure(
         .set_alpn_protos(&alpn_protocols)
         .map_err(|e| MirageError::system(format!("Failed to set ALPN: {e}")))?;
 
-    Ok(sni.clone())
+    Ok(sni.to_owned())
 }
 
 /// Installs the pinning verify callback on the connector.

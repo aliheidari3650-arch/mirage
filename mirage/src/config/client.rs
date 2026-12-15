@@ -22,9 +22,67 @@ pub struct ServerEndpoint {
 }
 
 impl ServerEndpoint {
-    /// Returns the connection string in "host:port" format
+    /// Strips surrounding square brackets from a host literal, if present.
+    ///
+    /// `[::1]` becomes `::1`; every other value is returned unchanged. The
+    /// result borrows from `host`.
+    pub(crate) fn strip_brackets(host: &str) -> &str {
+        if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
+            &host[1..host.len() - 1]
+        } else {
+            host
+        }
+    }
+
+    /// The configured host with any surrounding brackets removed.
+    ///
+    /// `[::1]` and `::1` both yield `::1`; this bare form is what TLS/QUIC
+    /// stacks expect as their server-name argument (see
+    /// `crate::protocol::tcp::resolve_sni`).
+    pub fn bare_host(&self) -> &str {
+        Self::strip_brackets(&self.host)
+    }
+
+    /// Extracts the bare host from a `host:port` connection string.
+    ///
+    /// Bracketed IPv6 (`[2001:db8::1]:443`) yields `2001:db8::1`, as do the
+    /// unbracketed legacy form (`2001:db8::1:443`) and a bare `::1` with no
+    /// port. Hostnames and IPv4 literals lose only their `:port` suffix. The
+    /// result never contains brackets and borrows from `connection_string`.
+    pub(crate) fn host_from_connection_string(connection_string: &str) -> &str {
+        if let Some(rest) = connection_string.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                return &rest[..end];
+            }
+            return rest;
+        }
+        if let Some((host, port)) = connection_string.rsplit_once(':') {
+            if !host.is_empty() && port.parse::<u16>().is_ok() {
+                // A hostname/IPv4 host never contains ':'. An unbracketed
+                // IPv6 host + port is only unambiguous when the part before
+                // the last ':' still parses as an IPv6 literal (a bare IPv6
+                // address without a port must survive whole).
+                if !host.contains(':') || host.parse::<std::net::Ipv6Addr>().is_ok() {
+                    return host;
+                }
+            }
+        }
+        connection_string
+    }
+
+    /// Returns the connection string in "host:port" format.
+    ///
+    /// IPv6 literals are bracketed (`[2001:db8::1]:443`) so the port
+    /// separator stays unambiguous for resolvers and parsers. A host already
+    /// given in brackets (`[::1]`) is normalised, never double-bracketed.
+    /// Hostnames and IPv4 literals are left unchanged.
     pub fn to_connection_string(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        let host = self.bare_host();
+        if host.contains(':') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
     }
 }
 
@@ -200,6 +258,105 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint(host: &str, port: u16) -> ServerEndpoint {
+        ServerEndpoint {
+            host: host.to_string(),
+            port,
+        }
+    }
+
+    #[test]
+    fn to_connection_string_brackets_ipv6_literals() {
+        assert_eq!(
+            endpoint("2001:db8::1", 443).to_connection_string(),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(endpoint("::1", 8443).to_connection_string(), "[::1]:8443");
+        assert_eq!(
+            endpoint("fd00::1", 443).to_connection_string(),
+            "[fd00::1]:443"
+        );
+    }
+
+    #[test]
+    fn to_connection_string_accepts_already_bracketed_ipv6() {
+        assert_eq!(
+            endpoint("[2001:db8::1]", 443).to_connection_string(),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(endpoint("[::1]", 443).to_connection_string(), "[::1]:443");
+    }
+
+    #[test]
+    fn to_connection_string_leaves_hostname_and_ipv4_unchanged() {
+        assert_eq!(
+            endpoint("example.com", 443).to_connection_string(),
+            "example.com:443"
+        );
+        assert_eq!(
+            endpoint("vpn.internal", 8443).to_connection_string(),
+            "vpn.internal:8443"
+        );
+        assert_eq!(
+            endpoint("192.0.2.1", 443).to_connection_string(),
+            "192.0.2.1:443"
+        );
+        assert_eq!(
+            endpoint("127.0.0.1", 9).to_connection_string(),
+            "127.0.0.1:9"
+        );
+    }
+
+    #[test]
+    fn bare_host_strips_brackets_only() {
+        assert_eq!(endpoint("[::1]", 443).bare_host(), "::1");
+        assert_eq!(endpoint("::1", 443).bare_host(), "::1");
+        assert_eq!(endpoint("example.com", 443).bare_host(), "example.com");
+        assert_eq!(endpoint("192.0.2.1", 443).bare_host(), "192.0.2.1");
+        assert_eq!(ServerEndpoint::strip_brackets("[fd00::1]"), "fd00::1");
+        assert_eq!(ServerEndpoint::strip_brackets("fd00::1"), "fd00::1");
+        assert_eq!(ServerEndpoint::strip_brackets("[]"), "");
+    }
+
+    #[test]
+    fn host_from_connection_string_extracts_bare_host() {
+        use ServerEndpoint as E;
+        // Bracketed IPv6, with and without a port.
+        assert_eq!(
+            E::host_from_connection_string("[2001:db8::1]:443"),
+            "2001:db8::1"
+        );
+        assert_eq!(E::host_from_connection_string("[::1]:8443"), "::1");
+        assert_eq!(E::host_from_connection_string("[::1]"), "::1");
+        // Bare IPv6 without a port survives whole.
+        assert_eq!(E::host_from_connection_string("::1"), "::1");
+        assert_eq!(E::host_from_connection_string("2001:db8::1"), "2001:db8::1");
+        assert_eq!(E::host_from_connection_string("fd00::1"), "fd00::1");
+        // Unbracketed legacy IPv6+port: last ':' separates the port.
+        assert_eq!(
+            E::host_from_connection_string("2001:db8::1:443"),
+            "2001:db8::1"
+        );
+        // Hostname and IPv4 forms.
+        assert_eq!(
+            E::host_from_connection_string("example.com:443"),
+            "example.com"
+        );
+        assert_eq!(E::host_from_connection_string("example.com"), "example.com");
+        assert_eq!(E::host_from_connection_string("192.0.2.1:443"), "192.0.2.1");
+        assert_eq!(E::host_from_connection_string("192.0.2.1"), "192.0.2.1");
+        assert_eq!(E::host_from_connection_string("127.0.0.1:9"), "127.0.0.1");
+        assert_eq!(E::host_from_connection_string(""), "");
+        // Results never carry brackets.
+        for input in ["[::1]:443", "[2001:db8::1]:443", "example.com:443"] {
+            let host = E::host_from_connection_string(input);
+            assert!(
+                !host.contains('[') && !host.contains(']'),
+                "host from {input:?} must not contain brackets: {host:?}"
+            );
+        }
+    }
 
     #[test]
     fn client_config_debug_never_contains_secrets() {

@@ -269,19 +269,41 @@ pub(super) fn alpn_for_protocol(protocol: &TransportProtocol) -> &'static [u8] {
     }
 }
 
+/// Formats a host name as a URI authority: bare IPv6 literals are bracketed
+/// (`[::1]`) because the WebSocket/gRPC client handshakes embed the name in
+/// `wss://{name}{path}` / `https://{name}{path}` URIs, where an unbracketed
+/// IPv6 literal is unparsable. Already-bracketed input is normalised (never
+/// double-bracketed); hostnames and IPv4 literals pass through unchanged.
+///
+/// This is the opposite form from the TLS server name: [`crate::protocol::tcp::resolve_sni`]
+/// returns the bare host (no brackets), suitable for BoringSSL.
+pub(super) fn authority_name(name: &str) -> String {
+    let bare = crate::config::ServerEndpoint::strip_brackets(name);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]")
+    } else {
+        bare.to_owned()
+    }
+}
+
 /// Resolves the host/authority used in the WS `Host` header or the gRPC
 /// `:authority` header: the per-protocol override, then `transport.sni`, then
 /// the SNI derived from the server host. This is only the HTTP-layer name; it
 /// never influences the TLS trust decision (that is the explicit `cdn` flag).
+///
+/// The result is URI-authority form (see [`authority_name`]): an IPv6 server
+/// host without an override/SNI yields `[::1]`, not the bare `::1` that the
+/// TLS layer needs.
 pub(super) fn connection_name(
     config: &ClientConfig,
     conn_string: &str,
     override_name: Option<&str>,
 ) -> String {
-    override_name
+    let name = override_name
         .map(str::to_owned)
         .or_else(|| config.transport.sni.clone())
-        .unwrap_or_else(|| crate::protocol::tcp::resolve_sni(config, conn_string).to_owned())
+        .unwrap_or_else(|| crate::protocol::tcp::resolve_sni(config, conn_string).to_owned());
+    authority_name(&name)
 }
 
 /// Performs the TCP + BoringSSL TLS setup shared by the TCP, WebSocket and
@@ -319,9 +341,13 @@ pub(super) async fn connect_tls_stream(
             // name; otherwise it is the historical `resolve_sni` (which may
             // read `transport.sni`, but only as a *name*, never as a trust
             // switch).
-            let sni = cdn_host.map(str::to_owned).unwrap_or_else(|| {
-                crate::protocol::tcp::resolve_sni(config, conn_string).to_owned()
-            });
+            // Strip brackets so the name handed to BoringSSL is bare: a
+            // bracketed literal would be sent verbatim as SNI.
+            let sni = cdn_host
+                .map(|host| crate::config::ServerEndpoint::strip_brackets(host).to_owned())
+                .unwrap_or_else(|| {
+                    crate::protocol::tcp::resolve_sni(config, conn_string).to_owned()
+                });
             connector_builder.set_alpn_protos(alpn)?;
             sni
         }
@@ -886,6 +912,41 @@ mod tests {
         // Even an explicit host override (the HTTP-layer field) is inert for
         // trust unless the caller passes the CDN opt-in.
         assert_eq!(tls_trust_mode(&config, false), TlsTrustMode::Camouflage);
+    }
+
+    #[test]
+    fn authority_name_brackets_only_ipv6_literals() {
+        assert_eq!(authority_name("example.com"), "example.com");
+        assert_eq!(authority_name("192.0.2.1"), "192.0.2.1");
+        assert_eq!(authority_name("::1"), "[::1]");
+        assert_eq!(authority_name("2001:db8::1"), "[2001:db8::1]");
+        // Already bracketed input is normalised, never double-bracketed.
+        assert_eq!(authority_name("[::1]"), "[::1]");
+        assert_eq!(authority_name("[2001:db8::1]"), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn connection_name_brackets_derived_ipv6_host() {
+        // No override and no configured SNI: the derived IPv6 host must be
+        // bracketed for the WS/gRPC URI authority (the TLS layer separately
+        // receives the bare form via `resolve_sni`).
+        let config = client_config("none", None);
+        assert_eq!(connection_name(&config, "[::1]:443", None), "[::1]");
+        assert_eq!(
+            connection_name(&config, "[2001:db8::1]:443", None),
+            "[2001:db8::1]"
+        );
+        assert_eq!(connection_name(&config, "192.0.2.1:443", None), "192.0.2.1");
+        assert_eq!(
+            connection_name(&config, "server.example:443", None),
+            "server.example"
+        );
+        // An explicit hostname SNI/override still wins unbracketed.
+        let config = client_config("none", Some("sni.example.com"));
+        assert_eq!(
+            connection_name(&config, "[::1]:443", None),
+            "sni.example.com"
+        );
     }
 
     #[test]
