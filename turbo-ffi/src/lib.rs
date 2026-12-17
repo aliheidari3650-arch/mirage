@@ -126,17 +126,19 @@ pub unsafe extern "C" fn turbo_create(
     Box::into_raw(Box::new(TurboHandle { inner: Some(rt) }))
 }
 
+/// Maximum batch count accepted by `turbo_send_packets` to bound per-call allocation.
+const MAX_FFI_PACKET_BATCH: usize = 4096;
+/// Maximum single packet byte length accepted over FFI.
+const MAX_FFI_PACKET_LEN: usize = 65_535;
+
 /// Starts the VPN connection asynchronously.
 ///
-/// This function is non-blocking. Connection progress is reported via callbacks:
-/// - `write_cb`: called when Rust has a packet to send to the TUN (→ Swift packetFlow)
-/// - `status_cb`: called on status transitions (Connecting → Connected / Error)
-/// - `tunnel_config_cb`: called after auth with tunnel parameters (addresses, DNS, routes)
-/// - `context`: opaque pointer passed to all callbacks
+/// The connection runs on an internal Tokio runtime. Status updates,
+/// received packets, and tunnel configuration are delivered via the provided callbacks.
 ///
 /// # Safety
 /// - `handle` must be a valid pointer from `turbo_create()`.
-/// - `context` must remain valid for the duration of the connection.
+/// - `context` must remain valid until `turbo_destroy()` is called.
 /// - Callbacks will be invoked from a Tokio worker thread.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_start(
@@ -146,13 +148,15 @@ pub unsafe extern "C" fn turbo_start(
     tunnel_config_cb: TurboTunnelConfigCallback,
     context: *mut c_void,
 ) {
-    if handle.is_null() {
-        return;
-    }
-    let handle = &mut *handle;
-    if let Some(rt) = &mut handle.inner {
-        rt.start(write_cb, status_cb, tunnel_config_cb, context);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        let handle = &*handle;
+        if let Some(rt) = &handle.inner {
+            rt.start(write_cb, status_cb, tunnel_config_cb, context);
+        }
+    }));
 }
 
 /// Sends a packet from Swift into the Rust VPN tunnel.
@@ -170,16 +174,19 @@ pub unsafe extern "C" fn turbo_send_packet(
     data: *const u8,
     len: usize,
 ) -> bool {
-    if handle.is_null() || data.is_null() || len == 0 {
-        return false;
-    }
-    let handle = &*handle;
-    if let Some(rt) = &handle.inner {
-        let slice = std::slice::from_raw_parts(data, len);
-        rt.write_packet(slice)
-    } else {
-        false
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || data.is_null() || len == 0 || len > MAX_FFI_PACKET_LEN {
+            return false;
+        }
+        let handle = &*handle;
+        if let Some(rt) = &handle.inner {
+            let slice = std::slice::from_raw_parts(data, len);
+            rt.write_packet(slice)
+        } else {
+            false
+        }
+    }))
+    .unwrap_or(false)
 }
 
 /// Sends multiple packets from Swift to Rust in a single FFI call.
@@ -199,23 +206,27 @@ pub unsafe extern "C" fn turbo_send_packets(
     data_lens: *const usize,
     count: usize,
 ) -> usize {
-    if handle.is_null() || data_ptrs.is_null() || data_lens.is_null() || count == 0 {
-        return 0;
-    }
-    let handle = &*handle;
-    if let Some(rt) = &handle.inner {
-        let ptrs = std::slice::from_raw_parts(data_ptrs, count);
-        let lens = std::slice::from_raw_parts(data_lens, count);
-        let packets: Vec<&[u8]> = ptrs
-            .iter()
-            .zip(lens.iter())
-            .filter(|(p, l)| !p.is_null() && **l > 0)
-            .map(|(p, l)| std::slice::from_raw_parts(*p, *l))
-            .collect();
-        rt.write_packets_batch(&packets)
-    } else {
-        0
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || data_ptrs.is_null() || data_lens.is_null() || count == 0 {
+            return 0;
+        }
+        let bounded_count = count.min(MAX_FFI_PACKET_BATCH);
+        let handle = &*handle;
+        if let Some(rt) = &handle.inner {
+            let ptrs = std::slice::from_raw_parts(data_ptrs, bounded_count);
+            let lens = std::slice::from_raw_parts(data_lens, bounded_count);
+            let packets: Vec<&[u8]> = ptrs
+                .iter()
+                .zip(lens.iter())
+                .filter(|(p, l)| !p.is_null() && **l > 0 && **l <= MAX_FFI_PACKET_LEN)
+                .map(|(p, l)| std::slice::from_raw_parts(*p, *l))
+                .collect();
+            rt.write_packets_batch(&packets)
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// Stops the VPN connection gracefully.
@@ -224,13 +235,15 @@ pub unsafe extern "C" fn turbo_send_packets(
 /// - `handle` must be a valid pointer from `turbo_create()`.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_stop(handle: *mut TurboHandle) {
-    if handle.is_null() {
-        return;
-    }
-    let handle = &mut *handle;
-    if let Some(rt) = &mut handle.inner {
-        rt.stop();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        let handle = &*handle;
+        if let Some(rt) = &handle.inner {
+            rt.stop();
+        }
+    }));
 }
 
 /// Frees all resources associated with the handle.
@@ -242,15 +255,17 @@ pub unsafe extern "C" fn turbo_stop(handle: *mut TurboHandle) {
 /// - Must not be called while `turbo_start` callbacks are still running.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_destroy(handle: *mut TurboHandle) {
-    if !handle.is_null() {
-        let mut boxed = Box::from_raw(handle);
-        // Stop if still running
-        if let Some(rt) = &mut boxed.inner {
-            rt.stop();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let boxed = Box::from_raw(handle);
+            // Stop if still running
+            if let Some(rt) = &boxed.inner {
+                rt.stop();
+            }
+            // Drop will clean up the Tokio runtime
+            drop(boxed);
         }
-        // Drop will clean up the Tokio runtime
-        drop(boxed);
-    }
+    }));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -263,15 +278,18 @@ pub unsafe extern "C" fn turbo_destroy(handle: *mut TurboHandle) {
 /// - `handle` must be a valid pointer from `turbo_create()`.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_get_status(handle: *const TurboHandle) -> TurboStatus {
-    if handle.is_null() {
-        return TurboStatus::Disconnected;
-    }
-    let handle = &*handle;
-    handle
-        .inner
-        .as_ref()
-        .map(|rt| rt.status())
-        .unwrap_or(TurboStatus::Disconnected)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return TurboStatus::Disconnected;
+        }
+        let handle = &*handle;
+        handle
+            .inner
+            .as_ref()
+            .map(|rt| rt.status())
+            .unwrap_or(TurboStatus::Disconnected)
+    }))
+    .unwrap_or(TurboStatus::Error)
 }
 
 /// Returns a snapshot of current connection metrics.
@@ -280,15 +298,18 @@ pub unsafe extern "C" fn turbo_get_status(handle: *const TurboHandle) -> TurboSt
 /// - `handle` must be a valid pointer from `turbo_create()`.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_get_metrics(handle: *const TurboHandle) -> TurboMetrics {
-    if handle.is_null() {
-        return TurboMetrics::default();
-    }
-    let handle = &*handle;
-    handle
-        .inner
-        .as_ref()
-        .map(|rt| rt.metrics_snapshot())
-        .unwrap_or_default()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return TurboMetrics::default();
+        }
+        let handle = &*handle;
+        handle
+            .inner
+            .as_ref()
+            .map(|rt| rt.metrics_snapshot())
+            .unwrap_or_default()
+    }))
+    .unwrap_or_default()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -301,9 +322,11 @@ pub unsafe extern "C" fn turbo_get_metrics(handle: *const TurboHandle) -> TurboM
 /// - `s` must be a pointer returned by a `turbo_get_*` function, or `NULL`.
 #[no_mangle]
 pub unsafe extern "C" fn turbo_free_string(s: *mut c_char) {
-    if !s.is_null() {
-        drop(std::ffi::CString::from_raw(s));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !s.is_null() {
+            drop(std::ffi::CString::from_raw(s));
+        }
+    }));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

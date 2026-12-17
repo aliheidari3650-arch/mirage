@@ -3,6 +3,7 @@
 .gitignore
 .github
 apple/
+android/
 target/
 examples/
 resources/
@@ -16,3 +17,8 @@ packager.*.toml
 .env.*
 *.key
 *.pem
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+keystore.properties

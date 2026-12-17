@@ -10,12 +10,12 @@ use turbo::{Result, TurboError};
 static NAME_RE: OnceLock<Regex> = OnceLock::new();
 
 fn name_re() -> &'static Regex {
-    NAME_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid name regex"))
+    NAME_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$").expect("valid name regex"))
 }
 
 /// Returns true if the provided name matches the allowed pattern.
 ///
-/// Allowed: ASCII letters, digits, spaces, '-' and '_'.
+/// Allowed: ASCII letters, digits, '-' and '_', must not start with '-'.
 pub fn is_valid_config_name(name: &str) -> bool {
     !name.is_empty() && name_re().is_match(name)
 }
@@ -27,7 +27,7 @@ pub fn validate_config_name(name: &str) -> Result<()> {
     is_valid_config_name(name).then_some(()).ok_or_else(|| {
         TurboError::Config(ConfigError::InvalidValue {
             field: "config_name".to_string(),
-            reason: "contains unsupported characters (allowed: letters, digits, '-', '_')"
+            reason: "must start with a letter, digit, or '_' (allowed: letters, digits, '-', '_')"
                 .to_string(),
         })
     })

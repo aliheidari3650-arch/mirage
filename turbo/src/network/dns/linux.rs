@@ -3,43 +3,121 @@ use crate::utils::command::run_command;
 use crate::Result;
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Mutex;
 
-const RESOLVCONF_COMMAND: &str = "resolvconf";
+const RESOLVCONF_PATHS: &[&str] = &[
+    "/usr/sbin/resolvconf",
+    "/sbin/resolvconf",
+    "/usr/bin/resolvconf",
+];
+const RESOLVECTL_PATHS: &[&str] = &["/usr/bin/resolvectl", "/bin/resolvectl"];
 
-/// Adds a list of DNS servers to the given interface.
-///
-/// ### Arguments
-/// - `dns_servers` - the DNS servers to be added
-/// - `interface_name` - the name of the interface to add the DNS servers to
-pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
-    // Attempt 1: Try `resolvconf` (Debian/Ubuntu legacy)
-    if let Err(e) = add_dns_via_resolvconf(dns_servers, interface_name) {
-        tracing::warn!("Failed to configure DNS via resolvconf: {}", e);
+#[derive(Clone, Copy, Debug)]
+enum LinuxDnsBackend {
+    Resolvconf,
+    Resolvectl,
+}
 
-        // Attempt 2: Try `resolvectl` (systemd-resolved)
-        if let Err(e) = add_dns_via_resolvectl(dns_servers, interface_name) {
-            tracing::warn!("Failed to configure DNS via resolvectl: {}", e);
-            tracing::error!("Could not configure DNS. Please manually set DNS if needed.");
-            // We returning Ok here to avoid crashing the client if DNS setup fails.
-            // Connectivity might still work via IP.
+/// Tracks the last configured DNS backend and interface name so
+/// `delete_dns_servers()` can explicitly revert `resolvectl` / `resolvconf`.
+static ACTIVE_LINUX_DNS: Mutex<Option<(LinuxDnsBackend, String)>> = Mutex::new(None);
+
+/// Validates an interface name before passing it as a CLI argument to
+/// `resolvconf` / `resolvectl` (prevents option injection via leading `-`).
+fn validate_interface_name(interface_name: &str) -> Result<()> {
+    if interface_name.is_empty()
+        || interface_name.len() > 15
+        || interface_name.starts_with('-')
+        || !interface_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+    {
+        return Err(DnsError::PlatformError {
+            message: format!("invalid interface name for DNS configuration: {interface_name:?}"),
         }
+        .into());
     }
-
     Ok(())
 }
 
+/// Resolves the first existing absolute system binary path from `candidates`.
+fn find_system_binary(candidates: &[&str], name: &str) -> Result<&'static str> {
+    // Pick the first static path that exists on disk; never search untrusted PATH entries.
+    for path in candidates {
+        if Path::new(path).is_file() {
+            // SAFETY-equivalent: `candidates` elements are `'static` literals at all call sites.
+            return Ok(match *path {
+                "/usr/sbin/resolvconf" => "/usr/sbin/resolvconf",
+                "/sbin/resolvconf" => "/sbin/resolvconf",
+                "/usr/bin/resolvconf" => "/usr/bin/resolvconf",
+                "/usr/bin/resolvectl" => "/usr/bin/resolvectl",
+                "/bin/resolvectl" => "/bin/resolvectl",
+                _ => unreachable!(),
+            });
+        }
+    }
+    Err(DnsError::PlatformError {
+        message: format!("system binary '{name}' not found in standard system directories"),
+    }
+    .into())
+}
+
+/// Adds a list of DNS servers to the given interface.
+///
+/// Fails closed if neither `resolvectl` nor `resolvconf` succeeds so the
+/// client never silently leaks DNS queries to the local network.
+pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
+    validate_interface_name(interface_name)?;
+
+    // Attempt 1: Try `resolvectl` (systemd-resolved — supports `~.` catch-all routing domain)
+    match add_dns_via_resolvectl(dns_servers, interface_name) {
+        Ok(()) => {
+            *ACTIVE_LINUX_DNS.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((LinuxDnsBackend::Resolvectl, interface_name.to_string()));
+            Ok(())
+        }
+        Err(resolvectl_err) => {
+            tracing::warn!("Failed to configure DNS via resolvectl: {}", resolvectl_err);
+
+            // Attempt 2: Try `resolvconf` (Debian/Ubuntu/openresolv legacy)
+            match add_dns_via_resolvconf(dns_servers, interface_name) {
+                Ok(()) => {
+                    *ACTIVE_LINUX_DNS.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((LinuxDnsBackend::Resolvconf, interface_name.to_string()));
+                    Ok(())
+                }
+                Err(resolvconf_err) => {
+                    tracing::error!(
+                        "Could not configure DNS via resolvectl ({}) or resolvconf ({})",
+                        resolvectl_err,
+                        resolvconf_err
+                    );
+                    Err(DnsError::PlatformError {
+                        message: format!(
+                            "failed to configure DNS (resolvectl: {resolvectl_err}; resolvconf: {resolvconf_err})"
+                        ),
+                    }
+                    .into())
+                }
+            }
+        }
+    }
+}
+
 fn add_dns_via_resolvconf(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
+    let bin = find_system_binary(RESOLVCONF_PATHS, "resolvconf")?;
     let set_args = ["-a", interface_name, "-x"];
-    let input = dns_servers
+    let mut input = dns_servers
         .iter()
         .map(|ip| format!("nameserver {ip}"))
         .collect::<Vec<_>>()
         .join("\n");
+    input.push('\n');
 
-    let mut process =
-        run_command(RESOLVCONF_COMMAND, set_args).map_err(|e| DnsError::PlatformError {
-            message: format!("failed to execute resolvconf: {e}"),
-        })?;
+    let mut process = run_command(bin, set_args).map_err(|e| DnsError::PlatformError {
+        message: format!("failed to execute {bin}: {e}"),
+    })?;
 
     if let Some(mut stdin) = process.stdin.take() {
         stdin
@@ -63,7 +141,7 @@ fn add_dns_via_resolvconf(dns_servers: &[IpAddr], interface_name: &str) -> Resul
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(DnsError::PlatformError {
-            message: format!("resolvconf failed: {}", stderr),
+            message: format!("resolvconf failed: {}", stderr.trim()),
         }
         .into());
     }
@@ -71,43 +149,86 @@ fn add_dns_via_resolvconf(dns_servers: &[IpAddr], interface_name: &str) -> Resul
     Ok(())
 }
 
-fn add_dns_via_resolvectl(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
-    // resolvectl dns <interface> <ip1> <ip2>...
-    let mut args = vec!["dns", interface_name];
-    let ip_strings: Vec<String> = dns_servers.iter().map(|ip| ip.to_string()).collect();
-    for ip in &ip_strings {
-        args.push(ip);
-    }
-
-    let output = run_command("resolvectl", args)
+fn run_resolvectl(bin: &str, args: &[&str]) -> Result<()> {
+    let output = run_command(bin, args)
         .map_err(|e| DnsError::PlatformError {
-            message: format!("failed to execute resolvectl: {}", e),
+            message: format!("failed to execute {bin}: {e}"),
         })?
         .wait_with_output()
         .map_err(|e| DnsError::PlatformError {
-            message: format!("failed to wait for resolvectl: {}", e),
+            message: format!("failed to wait for {bin}: {e}"),
         })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(DnsError::PlatformError {
-            message: format!("resolvectl failed: {}", stderr),
+            message: format!("resolvectl {:?} failed: {}", args, stderr.trim()),
         }
         .into());
     }
+    Ok(())
+}
 
-    // Also set the domain if needed, but for now just setting DNS is enough
-    // to start routing queries.
+fn add_dns_via_resolvectl(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
+    let bin = find_system_binary(RESOLVECTL_PATHS, "resolvectl")?;
+
+    // 1. Set DNS servers on the TUN interface.
+    let mut dns_args = vec!["dns", interface_name];
+    let ip_strings: Vec<String> = dns_servers.iter().map(|ip| ip.to_string()).collect();
+    for ip in &ip_strings {
+        dns_args.push(ip);
+    }
+    run_resolvectl(bin, &dns_args)?;
+
+    // 2. Route ALL DNS queries (`~.`) exclusively to the TUN interface so
+    //    systemd-resolved does not leak queries to the physical link's DNS.
+    if let Err(e) = run_resolvectl(bin, &["domain", interface_name, "~."]) {
+        let _ = run_resolvectl(bin, &["revert", interface_name]);
+        return Err(e);
+    }
+
+    // 3. Mark the TUN link as the default DNS route (best-effort rollback on failure).
+    if let Err(e) = run_resolvectl(bin, &["default-route", interface_name, "true"]) {
+        let _ = run_resolvectl(bin, &["revert", interface_name]);
+        return Err(e);
+    }
 
     Ok(())
 }
 
-/// Deletes all DNS servers from the given interface.
-///
-/// No-op on Linux/FreeBSD as interface destruction handles it,
-/// usually.
+/// Deletes/reverts DNS servers previously configured via `resolvectl` or `resolvconf`.
 pub fn delete_dns_servers() -> Result<()> {
-    // This is a no-op on Linux and FreeBSD as the interface is deleted when the process exits
-    // along with its routes and DNS servers
+    let active = ACTIVE_LINUX_DNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some((backend, interface_name)) = active else {
+        return Ok(());
+    };
+
+    match backend {
+        LinuxDnsBackend::Resolvectl => {
+            if let Ok(bin) = find_system_binary(RESOLVECTL_PATHS, "resolvectl") {
+                if let Err(e) = run_resolvectl(bin, &["revert", &interface_name]) {
+                    tracing::warn!("Failed to revert DNS via resolvectl: {}", e);
+                }
+            }
+        }
+        LinuxDnsBackend::Resolvconf => {
+            if let Ok(bin) = find_system_binary(RESOLVCONF_PATHS, "resolvconf") {
+                if let Ok(child) = run_command(bin, ["-d", &interface_name, "-f"]) {
+                    if let Ok(output) = child.wait_with_output() {
+                        if !output.status.success() {
+                            tracing::warn!(
+                                "resolvconf -d failed: {}",
+                                String::from_utf8_lossy(&output.stderr).trim()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }

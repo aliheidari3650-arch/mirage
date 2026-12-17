@@ -205,9 +205,21 @@ pub fn detect_outbound_interface(target: IpAddr, tun_name: Option<&str>) -> Resu
         return reject_tun(detect_default_interface()?, target, tun_name);
     }
 
+    #[cfg(target_os = "windows")]
+    if let Ok(src_ip) = resolve_source_ip_for(target) {
+        if let Ok(mut cache) = WINDOWS_INTERFACE_SOURCE_IPS.lock() {
+            cache.insert((iface.clone(), target.is_ipv6()), src_ip);
+        }
+    }
+
     info!("Detected outbound interface for {}: {}", target, iface);
     Ok(iface)
 }
+
+#[cfg(target_os = "windows")]
+static WINDOWS_INTERFACE_SOURCE_IPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, bool), IpAddr>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Rejects an interface equal to the configured TUN name, including when it
 /// came from the default-interface fallback.
@@ -349,8 +361,9 @@ pub fn protect_socket(_fd: RawFd, _interface: &str, _is_ipv6: bool) -> Result<()
     Ok(())
 }
 
-/// Windows: Bind socket to the physical interface's local IP address.
-/// This prevents the socket from using the TUN interface.
+/// Windows: Bind socket to the physical interface's local IP address captured
+/// before TUN routes were installed. This prevents the socket from binding to
+/// the TUN interface's own IP during reconnects/mux rotation.
 #[cfg(target_os = "windows")]
 pub fn protect_socket(
     fd: std::os::windows::io::RawSocket,
@@ -359,25 +372,32 @@ pub fn protect_socket(
 ) -> Result<()> {
     use std::os::windows::io::FromRawSocket;
 
-    // Look up the physical interface's local IP by probing the routing table.
-    // We resolve the interface's address via GetBestRoute2 for a well-known
-    // public IP, which returns the source address on the matched interface.
-    let probe: IpAddr = if is_ipv6 {
-        "2001:4860:4860::8888".parse().unwrap()
-    } else {
-        "8.8.8.8".parse().unwrap()
-    };
+    let cached_ip = WINDOWS_INTERFACE_SOURCE_IPS
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&(interface.to_string(), is_ipv6)).copied());
 
-    let local_ip = resolve_source_ip_for(probe)?;
+    let Some(local_ip) = cached_ip else {
+        // Do not probe 8.8.8.8 while TUN /1 routes are active — that would
+        // resolve to the TUN adapter's own IP and break every subsequent socket.
+        // Windows host exclusion routes cover the server endpoint.
+        debug!(
+            "No cached pre-TUN source IP for Windows interface '{}' (ipv6={}); relying on host exclusion routes",
+            interface, is_ipv6
+        );
+        return Err(RouteError::PlatformError {
+            message: format!(
+                "no cached pre-TUN local IP for interface '{interface}' (ipv6={is_ipv6})"
+            ),
+        }
+        .into());
+    };
 
     let bind_addr: std::net::SocketAddr = (local_ip, 0).into();
 
-    // Temporarily wrap the raw socket in a socket2::Socket for bind().
-    // We use ManuallyDrop to avoid closing the fd when socket2 drops.
-    let sock2 = unsafe { socket2::Socket::from_raw_socket(fd) };
+    // ManuallyDrop guarantees we never close the caller-owned socket even on unwind.
+    let sock2 = std::mem::ManuallyDrop::new(unsafe { socket2::Socket::from_raw_socket(fd) });
     let result = sock2.bind(&bind_addr.into());
-    // Prevent socket2 from closing the fd — caller owns it.
-    std::mem::forget(sock2);
 
     match result {
         Ok(_) => {

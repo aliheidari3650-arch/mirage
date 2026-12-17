@@ -24,13 +24,20 @@ const FRAME_TYPE_PADDING: u8 = 0x01;
 /// Frame type: Heartbeat (keep-alive)
 const FRAME_TYPE_HEARTBEAT: u8 = 0x02;
 
+/// Maximum consecutive non-DATA frames (PADDING/HEARTBEAT) accepted before
+/// failing closed to prevent a peer from stalling `recv_packet` indefinitely.
+const MAX_CONSECUTIVE_NON_DATA_FRAMES: usize = 64;
+
 /// Encodes a compact frame header.
 /// Format: [1 byte type] [2 bytes length BE]
 /// Total: 3 bytes (down from 5 bytes in old format)
 #[inline]
-fn encode_compact_header(len: usize, frame_type: u8) -> ([u8; 3], usize) {
-    let len_bytes = (len as u16).to_be_bytes();
-    ([frame_type, len_bytes[0], len_bytes[1]], 3)
+fn encode_compact_header(len: usize, frame_type: u8) -> Result<([u8; 3], usize)> {
+    let len_u16 = u16::try_from(len).map_err(|_| NetworkError::PacketError {
+        reason: format!("Frame length exceeds u16::MAX: {} bytes", len),
+    })?;
+    let len_bytes = len_u16.to_be_bytes();
+    Ok(([frame_type, len_bytes[0], len_bytes[1]], 3))
 }
 
 /// Reads and decodes a compact frame header from an async reader.
@@ -91,31 +98,57 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
         self.cipher = Some(cipher);
     }
 
-    /// Receives a data packet from the reader, skipping padding frames.
-    /// If a cipher is set, DATA payloads are decrypted automatically.
+    /// Decrypts (when cipher is enabled) the current frame payload in `self.read_buffer`.
+    fn decrypt_current_frame(&mut self, frame_type: u8) -> Result<Option<Vec<u8>>> {
+        let Some(cipher) = &mut self.cipher else {
+            return Ok(None);
+        };
+        let encrypted_len = self.read_buffer.len();
+        let (aad, _) = encode_compact_header(encrypted_len, frame_type)?;
+        let plaintext =
+            cipher
+                .decrypt(&aad, &self.read_buffer)
+                .map_err(|e| NetworkError::PacketError {
+                    reason: format!("Decryption failed: {}", e),
+                })?;
+        Ok(Some(plaintext))
+    }
+
+    /// Receives a data packet from the reader, skipping authenticated padding/heartbeat frames.
+    /// If a cipher is set, all frames (DATA, PADDING, HEARTBEAT) are authenticated and decrypted.
     pub async fn recv_packet(&mut self) -> Result<BytesMut> {
+        let mut non_data_count = 0usize;
         loop {
             let type_byte = read_frame(&mut self.reader, &mut self.read_buffer).await?;
             match type_byte {
                 FRAME_TYPE_DATA => {
-                    if let Some(cipher) = &mut self.cipher {
-                        // Build AAD from the original frame header (type + encrypted length)
-                        let encrypted_len = self.read_buffer.len();
-                        let (aad, _) = encode_compact_header(encrypted_len, FRAME_TYPE_DATA);
-
-                        let plaintext = cipher.decrypt(&aad, &self.read_buffer).map_err(|e| {
-                            NetworkError::PacketError {
-                                reason: format!("Decryption failed: {}", e),
-                            }
-                        })?;
-
+                    if let Some(plaintext) = self.decrypt_current_frame(FRAME_TYPE_DATA)? {
                         self.read_buffer.clear();
                         self.read_buffer.extend_from_slice(&plaintext);
                     }
                     return Ok(self.read_buffer.split());
                 }
-                FRAME_TYPE_PADDING => continue,
-                _ => continue,
+                FRAME_TYPE_PADDING | FRAME_TYPE_HEARTBEAT => {
+                    // Authenticate control frames when inner encryption is enabled so an
+                    // active middlebox/CDN cannot drop, inject, or tamper with them.
+                    let _ = self.decrypt_current_frame(type_byte)?;
+                    non_data_count += 1;
+                    if non_data_count > MAX_CONSECUTIVE_NON_DATA_FRAMES {
+                        return Err(NetworkError::PacketError {
+                            reason: format!(
+                                "Exceeded maximum consecutive non-DATA frames ({})",
+                                MAX_CONSECUTIVE_NON_DATA_FRAMES
+                            ),
+                        }
+                        .into());
+                    }
+                }
+                other => {
+                    return Err(NetworkError::PacketError {
+                        reason: format!("Unknown frame type: 0x{:02x}", other),
+                    }
+                    .into());
+                }
             }
         }
     }
@@ -131,28 +164,37 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
     where
         F: FnOnce(&[u8]),
     {
+        let mut non_data_count = 0usize;
         loop {
             let type_byte = read_frame(&mut self.reader, &mut self.read_buffer).await?;
             match type_byte {
                 FRAME_TYPE_DATA => {
-                    if let Some(cipher) = &mut self.cipher {
-                        let encrypted_len = self.read_buffer.len();
-                        let (aad, _) = encode_compact_header(encrypted_len, FRAME_TYPE_DATA);
-
-                        let plaintext = cipher.decrypt(&aad, &self.read_buffer).map_err(|e| {
-                            NetworkError::PacketError {
-                                reason: format!("Decryption failed: {}", e),
-                            }
-                        })?;
-
+                    if let Some(plaintext) = self.decrypt_current_frame(FRAME_TYPE_DATA)? {
                         write_fn(&plaintext);
                     } else {
                         write_fn(&self.read_buffer);
                     }
                     return Ok(());
                 }
-                FRAME_TYPE_PADDING => continue,
-                _ => continue,
+                FRAME_TYPE_PADDING | FRAME_TYPE_HEARTBEAT => {
+                    let _ = self.decrypt_current_frame(type_byte)?;
+                    non_data_count += 1;
+                    if non_data_count > MAX_CONSECUTIVE_NON_DATA_FRAMES {
+                        return Err(NetworkError::PacketError {
+                            reason: format!(
+                                "Exceeded maximum consecutive non-DATA frames ({})",
+                                MAX_CONSECUTIVE_NON_DATA_FRAMES
+                            ),
+                        }
+                        .into());
+                    }
+                }
+                other => {
+                    return Err(NetworkError::PacketError {
+                        reason: format!("Unknown frame type: 0x{:02x}", other),
+                    }
+                    .into());
+                }
             }
         }
     }
@@ -166,7 +208,7 @@ pub struct FramedWriter<W> {
     /// Whether to pad each flush buffer up to the next `PAD_TIERS` bucket
     /// (256/512/1024/1400/4096/16384 bytes) with one PADDING frame
     tls_record_padding: bool,
-    /// Optional encryption cipher for DATA payloads
+    /// Optional encryption cipher for payloads
     cipher: Option<FrameCipher>,
 }
 
@@ -192,7 +234,13 @@ const COMPACT_HEADER_LEN: usize = 3;
 /// The returned target always satisfies `target - len >= 4`, so the padding
 /// frame payload (`gap - 3`) is at least 1 byte and never exceeds
 /// [`MAX_FRAME_SIZE`] (the top gap is `16383`, giving a 16380-byte payload).
+#[cfg(test)]
 fn pad_target_len(len: usize) -> Option<usize> {
+    pad_target_len_with_overhead(len, COMPACT_HEADER_LEN)
+}
+
+/// Generalised bucket-target helper accounting for frame header + optional AEAD tag overhead.
+fn pad_target_len_with_overhead(len: usize, overhead: usize) -> Option<usize> {
     let tier = *PAD_TIERS.iter().find(|&&t| t >= len)?;
     let gap = tier - len;
 
@@ -200,9 +248,9 @@ fn pad_target_len(len: usize) -> Option<usize> {
         // Already exactly at a tier: nothing to add.
         return None;
     }
-    if gap <= COMPACT_HEADER_LEN {
+    if gap <= overhead {
         // Too small for a padding frame: jump to the next tier instead.
-        // If there is no larger tier (within 3 bytes of 16 KB), leave as-is.
+        // If there is no larger tier, leave as-is.
         return PAD_TIERS.iter().copied().find(|&t| t > tier);
     }
     Some(tier)
@@ -232,6 +280,49 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
         self.cipher = Some(cipher);
     }
 
+    /// Maximum plaintext payload length that fits inside one wire frame.
+    #[inline]
+    fn max_payload_len(&self) -> usize {
+        if self.cipher.is_some() {
+            MAX_FRAME_SIZE - TAG_SIZE
+        } else {
+            MAX_FRAME_SIZE
+        }
+    }
+
+    /// Appends a single frame (encrypting when `cipher` is set) into `write_buffer`.
+    fn push_frame_to_buffer(&mut self, frame_type: u8, payload: &[u8]) -> Result<()> {
+        let max_plain = self.max_payload_len();
+        if payload.len() > max_plain {
+            return Err(NetworkError::PacketError {
+                reason: format!(
+                    "Frame payload too large: {} bytes (max: {})",
+                    payload.len(),
+                    max_plain
+                ),
+            }
+            .into());
+        }
+
+        if let Some(cipher) = &mut self.cipher {
+            let encrypted_len = payload.len() + TAG_SIZE;
+            let (header, header_len) = encode_compact_header(encrypted_len, frame_type)?;
+            let ciphertext = cipher
+                .encrypt(&header[..header_len], payload)
+                .map_err(|e| NetworkError::PacketError {
+                    reason: format!("Encryption failed: {}", e),
+                })?;
+            self.write_buffer.put_slice(&header[..header_len]);
+            self.write_buffer.put_slice(&ciphertext);
+        } else {
+            let (header, header_len) = encode_compact_header(payload.len(), frame_type)?;
+            self.write_buffer.put_slice(&header[..header_len]);
+            self.write_buffer.put_slice(payload);
+        }
+
+        Ok(())
+    }
+
     /// Sends a data packet immediately (buffers then flushes).
     pub async fn send_packet(&mut self, packet: &[u8]) -> Result<()> {
         self.send_packet_no_flush(packet).await?;
@@ -241,12 +332,17 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
 
     /// Buffers a data packet into memory.
     /// If a cipher is set, the payload is encrypted before buffering.
-    /// DOES NOT perform any system calls or encryption until flush() is called.
+    /// DOES NOT perform any system calls until flush() is called (or buffer exceeds 64KB).
     /// This achieves True Write Coalescing.
     pub async fn send_packet_no_flush(&mut self, packet: &[u8]) -> Result<()> {
-        if packet.len() > MAX_FRAME_SIZE {
+        let max_plain = self.max_payload_len();
+        if packet.len() > max_plain {
             return Err(NetworkError::PacketError {
-                reason: format!("Packet too large: {} bytes", packet.len()),
+                reason: format!(
+                    "Packet too large: {} bytes (max: {})",
+                    packet.len(),
+                    max_plain
+                ),
             }
             .into());
         }
@@ -257,56 +353,33 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
             self.flush_internal(false).await?;
         }
 
-        if let Some(cipher) = &mut self.cipher {
-            // Encrypted path: encrypt payload, then write header with encrypted length
-            let encrypted_len = packet.len() + TAG_SIZE;
-            let (header, header_len) = encode_compact_header(encrypted_len, FRAME_TYPE_DATA);
-
-            // Encrypt with AAD = frame header (type + length)
-            let ciphertext = cipher.encrypt(&header[..header_len], packet).map_err(|e| {
-                NetworkError::PacketError {
-                    reason: format!("Encryption failed: {}", e),
-                }
-            })?;
-
-            self.write_buffer.put_slice(&header[..header_len]);
-            self.write_buffer.put_slice(&ciphertext);
-        } else {
-            // Plaintext path: use compact header for minimal overhead
-            let (header, header_len) = encode_compact_header(packet.len(), FRAME_TYPE_DATA);
-            self.write_buffer.put_slice(&header[..header_len]);
-            self.write_buffer.put_slice(packet);
-        }
-
+        self.push_frame_to_buffer(FRAME_TYPE_DATA, packet)?;
         Ok(())
     }
 
-    /// Sends a padding packet.
+    /// Sends a padding packet through the coalescing/padding flush path.
     pub async fn send_padding(&mut self, len: usize) -> Result<()> {
-        // If we have pending data, flush it first to keep padding logic simple and synchronized
-        if !self.write_buffer.is_empty() {
-            self.flush_internal(false).await?;
-        }
-
-        if len > MAX_FRAME_SIZE {
+        let max_plain = self.max_payload_len();
+        if len > max_plain {
             return Err(NetworkError::PacketError {
-                reason: format!("Padding too large: {} bytes", len),
+                reason: format!("Padding too large: {} bytes (max: {})", len, max_plain),
             }
             .into());
         }
 
-        let (header, header_len) = encode_compact_header(len, FRAME_TYPE_PADDING);
+        if self.write_buffer.len() > 64 * 1024 {
+            self.flush_internal(false).await?;
+        }
 
-        self.writer.write_all(&header[..header_len]).await?;
+        let mut pad = std::mem::take(&mut self.padding_buffer);
+        pad.clear();
+        pad.resize(len, 0);
+        rand::thread_rng().fill_bytes(&mut pad);
+        let res = self.push_frame_to_buffer(FRAME_TYPE_PADDING, &pad);
+        self.padding_buffer = pad;
+        res?;
 
-        self.padding_buffer.clear();
-        self.padding_buffer.resize(len, 0);
-        rand::thread_rng().fill_bytes(&mut self.padding_buffer);
-
-        self.writer.write_all(&self.padding_buffer).await?;
-        self.writer.flush().await?;
-
-        Ok(())
+        self.flush_internal(true).await
     }
 
     /// Flushes the write buffer to the underlying stream and then flushes the stream.
@@ -321,20 +394,36 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
             // PAD_TIERS entry that fits the bytes written here (one PADDING
             // frame with a random payload). Small flushes (ACKs, DNS, control)
             // no longer leak their exact size; flushes already >= 16 KB or
-            // within 1..=3 bytes of a tier are written unchanged.
+            // within header overhead of the top tier are written unchanged.
             if self.tls_record_padding {
-                if let Some(target) = pad_target_len(self.write_buffer.len()) {
+                let overhead = if self.cipher.is_some() {
+                    COMPACT_HEADER_LEN + TAG_SIZE
+                } else {
+                    COMPACT_HEADER_LEN
+                };
+                if let Some(target) =
+                    pad_target_len_with_overhead(self.write_buffer.len(), overhead)
+                {
                     let gap = target - self.write_buffer.len();
-                    // `gap >= 4`, so payload = gap - 3 >= 1 and <= 16380 < MAX_FRAME_SIZE.
-                    let pad_payload_len = gap - COMPACT_HEADER_LEN;
-                    debug_assert!(pad_payload_len <= MAX_FRAME_SIZE);
-                    let (header, header_len) =
-                        encode_compact_header(pad_payload_len, FRAME_TYPE_PADDING);
-                    self.write_buffer.put_slice(&header[..header_len]);
-                    // Fill with random bytes (not secret material)
-                    let start = self.write_buffer.len();
-                    self.write_buffer.resize(start + pad_payload_len, 0);
-                    rand::thread_rng().fill_bytes(&mut self.write_buffer[start..]);
+                    let pad_payload_len = gap - overhead;
+                    debug_assert!(pad_payload_len <= self.max_payload_len());
+                    if self.cipher.is_some() {
+                        let mut pad = std::mem::take(&mut self.padding_buffer);
+                        pad.clear();
+                        pad.resize(pad_payload_len, 0);
+                        rand::thread_rng().fill_bytes(&mut pad);
+                        let res = self.push_frame_to_buffer(FRAME_TYPE_PADDING, &pad);
+                        self.padding_buffer = pad;
+                        res?;
+                    } else {
+                        let (header, header_len) =
+                            encode_compact_header(pad_payload_len, FRAME_TYPE_PADDING)?;
+                        self.write_buffer.put_slice(&header[..header_len]);
+                        // Fill with random bytes (not secret material)
+                        let start = self.write_buffer.len();
+                        self.write_buffer.resize(start + pad_payload_len, 0);
+                        rand::thread_rng().fill_bytes(&mut self.write_buffer[start..]);
+                    }
                 }
             }
 
@@ -349,13 +438,14 @@ impl<W: AsyncWrite + Unpin> FramedWriter<W> {
         Ok(())
     }
 
-    /// Sends a heartbeat (zero-payload keep-alive frame).
-    /// Used to prevent middleboxes from closing idle TCP/TLS connections.
+    /// Sends a heartbeat (zero-payload keep-alive frame) through the coalescing
+    /// buffer so `tls_record_padding` and inner AEAD encryption cover it too.
     pub async fn send_heartbeat(&mut self) -> Result<()> {
-        let (header, header_len) = encode_compact_header(0, FRAME_TYPE_HEARTBEAT);
-        self.writer.write_all(&header[..header_len]).await?;
-        self.writer.flush().await?;
-        Ok(())
+        if self.write_buffer.len() > 64 * 1024 {
+            self.flush_internal(false).await?;
+        }
+        self.push_frame_to_buffer(FRAME_TYPE_HEARTBEAT, &[])?;
+        self.flush_internal(true).await
     }
 }
 

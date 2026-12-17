@@ -122,6 +122,15 @@ pub struct WsStream<S> {
     rpos: usize,
     wbuf: BytesMut,
     closed: bool,
+    /// True while a queued automatic control reply (Pong or Close ack) still
+    /// needs `poll_flush` to complete.
+    pending_control_flush: bool,
+    /// True once a peer Close frame has been received and we should return EOF
+    /// as soon as the Close ack finishes flushing.
+    pending_close: bool,
+    /// Waker of a reader blocked waiting for a control flush so the writer
+    /// half can wake it if the writer overwrites the socket's write waker.
+    control_waiter: Option<std::task::Waker>,
 }
 
 impl<S> WsStream<S> {
@@ -132,6 +141,9 @@ impl<S> WsStream<S> {
             rpos: 0,
             wbuf: BytesMut::with_capacity(8 * 1024),
             closed: false,
+            pending_control_flush: false,
+            pending_close: false,
+            control_waiter: None,
         }
     }
 
@@ -209,7 +221,13 @@ where
     // handshake headers (Host, Connection, Upgrade, Sec-WebSocket-Version,
     // Sec-WebSocket-Key). The stream is already TLS; `wss://` only labels the
     // scheme for the handshake itself.
-    let uri = format!("wss://{host}{path}");
+    let formatted_host: std::borrow::Cow<'_, str> =
+        if !host.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::borrow::Cow::Owned(format!("[{host}]"))
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
+    let uri = format!("wss://{formatted_host}{path}");
     let (ws, _response) = tokio::time::timeout(
         handshake_timeout,
         tokio_tungstenite::client_async_with_config(uri, stream, Some(ws_config())),
@@ -550,26 +568,18 @@ fn validate_request_head(head: &[u8], expected_path: &str, expected_host: Option
 
 /// Renders the configured fallback HTTP/1.1 response.
 ///
-/// Deliberately minimal: no `Server` header, no `Date`, no version string —
-/// nothing that could identify Turbo to a prober.
+/// Delegates to [`crate::transport::web_fallback::render_fallback`] so CR/LF
+/// and control-character validation on `content_type` is shared and enforced
+/// identically across WebSocket and plain HTTP fallback paths. If a caller
+/// passes an invalid `content_type`, falls back to a safe `text/plain` header
+/// rather than ever emitting raw CR/LF bytes.
 fn render_fallback(fb: &FallbackConfig) -> Vec<u8> {
-    let reason = match fb.status {
-        200 => "OK",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        _ => "",
-    };
-    format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        fb.status,
-        reason,
-        fb.content_type,
-        fb.body.len(),
-        fb.body
-    )
-    .into_bytes()
+    crate::transport::web_fallback::render_fallback(fb).unwrap_or_else(|_| {
+        let mut safe = fb.clone();
+        safe.content_type = "text/plain; charset=utf-8".to_string();
+        crate::transport::web_fallback::render_fallback(&safe)
+            .unwrap_or_else(|_| b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_vec())
+    })
 }
 
 /// Maps a tungstenite error to the `io::Error` surfaced by the byte-stream
@@ -599,16 +609,20 @@ fn is_graceful_close(err: &WsError) -> bool {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
+    /// Wakes a reader waiting on a queued control-frame flush (if any).
+    fn wake_control_waiter(&mut self) {
+        if let Some(waker) = self.control_waiter.take() {
+            waker.wake();
+        }
+    }
+
     /// Pushes `wbuf` into the WebSocket as Binary messages of at most
     /// [`MAX_WS_FRAME_SIZE`] bytes and flushes tungstenite's write buffer.
     ///
     /// Returns `Pending` without consuming caller data when the peer stalls;
     /// once a chunk has been handed to tungstenite it is owned by
     /// tungstenite's write buffer, which [`ws_config`] caps at
-    /// [`MAX_WS_WRITE_BUFFER_SIZE`]. The `poll_ready` gate before every
-    /// `start_send` keeps that buffer far below the cap in normal operation
-    /// (roughly one `write_buffer_size` quantum plus one 64 KiB chunk plus
-    /// one control frame).
+    /// [`MAX_WS_WRITE_BUFFER_SIZE`].
     fn flush_wbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.wbuf.is_empty() {
             ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(ws_error_to_io)?;
@@ -620,8 +634,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         }
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(ws_error_to_io(err))),
+            Poll::Ready(Ok(())) => {
+                // Any queued Pong/Close ack was also flushed onto the wire;
+                // wake the reader half in case our poll_flush overwrote its waker.
+                self.pending_control_flush = false;
+                self.wake_control_waiter();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.pending_control_flush = false;
+                self.wake_control_waiter();
+                Poll::Ready(Err(ws_error_to_io(err)))
+            }
         }
     }
 
@@ -630,12 +654,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     /// this flush is what actually sends them.
     fn flush_control(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Pending => {
+                self.control_waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => {
+                self.pending_control_flush = false;
+                self.control_waiter = None;
+                Poll::Ready(Ok(()))
+            }
             // The reply bytes were written; tungstenite only reports that the
             // connection is now finished (server role after a close handshake).
-            Poll::Ready(Err(err)) if is_graceful_close(&err) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(ws_error_to_io(err))),
+            Poll::Ready(Err(err)) if is_graceful_close(&err) => {
+                self.pending_control_flush = false;
+                self.control_waiter = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.pending_control_flush = false;
+                self.control_waiter = None;
+                Poll::Ready(Err(ws_error_to_io(err)))
+            }
         }
     }
 }
@@ -663,6 +702,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 return Poll::Ready(Ok(()));
             }
             me.reset_rbuf();
+
+            // Finish any in-progress control-frame flush (Pong or Close ack)
+            // before polling for further incoming frames.
+            if me.pending_control_flush {
+                match me.flush_control(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => {
+                        if me.pending_close {
+                            me.pending_close = false;
+                            me.closed = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                    Poll::Ready(Err(err)) => {
+                        me.pending_close = false;
+                        me.closed = true;
+                        return Poll::Ready(Err(err));
+                    }
+                }
+            } else if me.pending_close {
+                // Writer half already completed the flush that carried our Close ack.
+                me.pending_close = false;
+                me.closed = true;
+                return Poll::Ready(Ok(()));
+            }
 
             if me.closed {
                 return Poll::Ready(Ok(())); // EOF
@@ -702,8 +766,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 }
                 Message::Ping(_) => {
                     // Tungstenite queued the automatic pong while reading;
-                    // flush it now so a peer that waits for the pong (and
-                    // sends nothing else) is still answered.
+                    // mark pending and flush it now so a peer waiting for the
+                    // pong is answered without waker-clobbering deadlocks.
+                    me.pending_control_flush = true;
                     match me.flush_control(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(())) => {}
@@ -724,15 +789,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     )));
                 }
                 Message::Close(_) => {
-                    // Tungstenite queued the close acknowledgement; flush
-                    // it, then report EOF to the byte-stream consumer.
+                    // Tungstenite queued the close acknowledgement; record
+                    // `pending_close` so even if `flush_control` returns Pending,
+                    // the next poll finishes flushing and reports clean EOF.
+                    me.pending_control_flush = true;
+                    me.pending_close = true;
                     match me.flush_control(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(())) => {
+                            me.pending_close = false;
                             me.closed = true;
                             return Poll::Ready(Ok(()));
                         }
                         Poll::Ready(Err(err)) => {
+                            me.pending_close = false;
                             me.closed = true;
                             return Poll::Ready(Err(err));
                         }
@@ -777,7 +847,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let n = min(buf.len(), WBUF_CAP - me.wbuf.len());
         me.wbuf.extend_from_slice(&buf[..n]);
 
-        if me.wbuf.len() >= WBUF_FLUSH_THRESHOLD {
+        if me.wbuf.len() >= WBUF_FLUSH_THRESHOLD || me.pending_control_flush {
             // Best-effort flush; on `Pending` the data is safely buffered and
             // `poll_flush` (or the next write) finishes the job.
             return match me.flush_wbuf(cx) {

@@ -170,10 +170,34 @@ impl CamouflageConfig {
     ) -> crate::error::Result<()> {
         use crate::error::TurboError;
 
-        if self.mode == "mirage" {
-            tracing::warn!(
-                "camouflage.mode = \"mirage\" is deprecated; change it to mode = \"turbo\". Support for \"mirage\" will be removed in Turbo 1.0.0."
-            );
+        match self.mode.as_str() {
+            "none" | "turbo" => {}
+            "mirage" => {
+                tracing::warn!(
+                    "camouflage.mode = \"mirage\" is deprecated; change it to mode = \"turbo\". Support for \"mirage\" will be removed in Turbo 1.0.0."
+                );
+            }
+            other => {
+                return Err(TurboError::config_error(format!(
+                    "invalid camouflage.mode {:?}; expected \"turbo\" or \"none\"",
+                    other
+                )));
+            }
+        }
+
+        if let Some(pwd) = &self.jls_password {
+            if pwd.is_empty() {
+                return Err(TurboError::config_error(
+                    "camouflage.jls_password must not be empty",
+                ));
+            }
+        }
+        if let Some(iv) = &self.jls_iv {
+            if iv.is_empty() {
+                return Err(TurboError::config_error(
+                    "camouflage.jls_iv must not be empty",
+                ));
+            }
         }
 
         if let Some(key) = &self.inner_key {

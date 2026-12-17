@@ -148,6 +148,20 @@ impl ServerConfig {
             )));
         }
 
+        if !(576..=65500).contains(&self.connection.mtu) {
+            return Err(TurboError::config_error(format!(
+                "connection.mtu ({}) must be between 576 and 65500",
+                self.connection.mtu
+            )));
+        }
+
+        if tracing_subscriber::EnvFilter::try_new(&self.log.level).is_err() {
+            return Err(TurboError::config_error(format!(
+                "invalid log.level {:?}",
+                self.log.level
+            )));
+        }
+
         // QUIC port must be > 0 when enabled
         if self.quic_enabled && self.quic_bind_port == 0 {
             return Err(TurboError::config_error(

@@ -137,6 +137,22 @@ async fn within_deadline<F: std::future::Future>(
     }
 }
 
+/// Maximum concurrent QUIC connections accepted by the server endpoint.
+const MAX_CONCURRENT_QUIC_CONNECTIONS: u32 = 4096;
+
+/// Maximum concurrent streams in the pre-auth phase per QUIC connection so a
+/// single authenticated connection cannot starve global `pre_auth_slots`.
+const MAX_CONCURRENT_AUTH_STREAMS_PER_CONN: usize = 8;
+
+/// Guard that closes the QUIC endpoint when the listener exits or is aborted.
+struct EndpointCloseGuard(Endpoint);
+
+impl Drop for EndpointCloseGuard {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"server shutting down");
+    }
+}
+
 /// Configures QUIC server crypto using rustls
 fn configure_server_crypto(
     cert_path: &std::path::Path,
@@ -176,14 +192,13 @@ fn configure_server_crypto(
 
     // JLS camouflage — forward unauthed connections to upstream, anti-active-probing
     if camouflage.is_jls() {
-        let pwd = camouflage
-            .jls_password
-            .clone()
-            .expect("JLS password required when is_jls()");
+        let pwd = camouflage.jls_password.clone().ok_or_else(|| {
+            TurboError::config_error("JLS camouflage requires jls_password to be set")
+        })?;
         let iv = camouflage
             .jls_iv
             .clone()
-            .expect("JLS IV required when is_jls()");
+            .ok_or_else(|| TurboError::config_error("JLS camouflage requires jls_iv to be set"))?;
         let upstream_addr = format!("{}:443", camouflage.target_sni);
         let upstream_sni = camouflage.target_sni.clone();
         server_config.jls_config = rustls::jls::JlsServerConfig::new(
@@ -223,33 +238,46 @@ pub async fn run_quic_listener(
         })?;
     let mut server_config = QuicServerConfig::with_crypto(Arc::new(server_crypto));
 
-    // Tuning
-    let transport = crate::transport::udp::common_transport_config(
+    // Bounded server-side receive windows & stream limits to prevent pre-auth
+    // out-of-order stream frame memory exhaustion.
+    let mut transport = crate::transport::udp::server_transport_config(
         config.connection.keep_alive_interval_s,
         config.connection.timeout_s,
         config.connection.outer_mtu,
-        false,
     );
-    // Server-side stream limits: a client multiplexes only a handful of tunnel
-    // streams per connection and never opens uni streams, so the transport's
-    // 10,000-stream default would let one connection spawn thousands of
-    // unauthenticated handler tasks.
-    let mut transport = transport;
     transport.max_concurrent_bidi_streams(MAX_BIDI_STREAMS_PER_CONNECTION.into());
     transport.max_concurrent_uni_streams(0u32.into());
     server_config.transport_config(Arc::new(transport));
 
     let endpoint = Endpoint::server(server_config, bind_addr)
         .map_err(|e| TurboError::system(format!("Failed to bind QUIC socket: {}", e)))?;
+    let _endpoint_guard = EndpointCloseGuard(endpoint.clone());
 
     info!("Starting QUIC server on: {}", bind_addr);
 
     // Pre-auth cap shared by every QUIC handshake and unauthenticated stream
     // (same bound as the TCP listener's pre-auth slots).
     let pre_auth_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH));
+    // Hard cap on total live QUIC connections (authenticated + handshaking).
+    let conn_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_CONNECTIONS as usize));
 
     while let Some(connecting) = endpoint.accept().await {
-        // Fail closed: refuse new handshakes once the cap is reached.
+        // Validate peer address via QUIC Retry token before allocating any
+        // server-side handshake state or consuming pre-auth slots.
+        if !connecting.remote_address_validated() && connecting.may_retry() {
+            let _ = connecting.retry();
+            continue;
+        }
+        let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
+            warn!(
+                "QUIC connection cap ({}) reached; refusing {}",
+                MAX_CONCURRENT_QUIC_CONNECTIONS,
+                connecting.remote_address()
+            );
+            connecting.refuse();
+            continue;
+        };
+        // Fail closed: refuse new handshakes once the pre-auth cap is reached.
         let Some(handshake_permit) = try_pre_auth_permit(&pre_auth_slots) else {
             warn!(
                 "QUIC pre-auth cap ({}) reached; refusing {}",
@@ -273,6 +301,7 @@ pub async fn run_quic_listener(
         let inner_key = config.camouflage.inner_key.clone();
 
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
             let remote = connecting.remote_address();
             let connection = match tokio::time::timeout(first_stream_timeout, connecting).await {
                 Ok(Ok(conn)) => conn,
@@ -301,24 +330,19 @@ pub async fn run_quic_listener(
             // stream; later streams take their own.
             let mut first_permit = Some(handshake_permit);
 
+            // Per-connection cap on simultaneously authenticating streams so one
+            // authenticated QUIC connection cannot exhaust global `pre_auth_slots`.
+            let conn_auth_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_STREAMS_PER_CONN));
+
             // Set during auth, once every credential and join check has
             // passed (just before the `Authenticated` reply): the
             // handler's return value says nothing about authentication (the
             // relay returns Err on a normal disconnect).
-            // Note: the flag is set before the `Authenticated` reply is
-            // written and is not undone if that write fails. This requires
-            // valid credentials, so it is accepted.
             let authenticated = Arc::new(ConnAuth::default());
             let live_streams = Arc::new(AtomicUsize::new(0));
 
             // Accept bidirectional streams in a loop (Multiplexing)
             loop {
-                // An unauthenticated connection with no live stream is bounded
-                // (covers the first stream and any gap after a failed one): a
-                // peer must not park it, keep-alive would keep it alive.
-                // Load `live_streams` before `authenticated`: a stream that
-                // authenticates and ends in between is then seen as
-                // authenticated, never as (unauthenticated, 0 live).
                 let live = live_streams.load(Ordering::Acquire);
                 let deadline = accept_deadline(authenticated.is_set(), live, first_stream_timeout);
                 let accepted = match within_deadline(deadline, connection.accept_bi()).await {
@@ -342,8 +366,6 @@ pub async fn run_quic_listener(
                             && !wait_for_admission(&authenticated, &live_streams, auth_deadline)
                                 .await
                         {
-                            // Reset the stream and drop the whole connection:
-                            // do not keep accepting rejected streams.
                             warn!(
                                 "QUIC peer {} opened a second stream before authenticating; \
                                  closing",
@@ -360,6 +382,16 @@ pub async fn run_quic_listener(
                             break;
                         }
 
+                        let Ok(conn_auth_permit) = conn_auth_slots.clone().try_acquire_owned()
+                        else {
+                            warn!(
+                                "QUIC peer {} exceeded per-connection concurrent auth stream limit ({}); dropping stream",
+                                remote_addr, MAX_CONCURRENT_AUTH_STREAMS_PER_CONN
+                            );
+                            drop(stream);
+                            continue;
+                        };
+
                         let permit = match first_permit
                             .take()
                             .or_else(|| try_pre_auth_permit(&pre_auth_slots))
@@ -370,10 +402,6 @@ pub async fn run_quic_listener(
                                     "QUIC pre-auth cap reached; dropping stream from {}",
                                     remote_addr
                                 );
-                                // Under global saturation this can also reset
-                                // a new stream on an already-authenticated
-                                // connection (accepted trade-off).
-                                // Dropping both halves resets the stream.
                                 drop(stream);
                                 continue;
                             }
@@ -411,7 +439,7 @@ pub async fn run_quic_listener(
                                 inner_key,
                                 // Held through authentication, released by the
                                 // handler on success or when it returns.
-                                Some(permit),
+                                Some(handler::PreAuthPermit::paired(permit, conn_auth_permit)),
                                 Some(authenticated.clone()),
                             )
                             .await;

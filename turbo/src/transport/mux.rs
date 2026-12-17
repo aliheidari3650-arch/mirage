@@ -243,6 +243,8 @@ type ReaderHandles = Arc<Mutex<Vec<Option<tokio::task::JoinHandle<Result<()>>>>>
 pub struct MuxController<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     mode: MuxMode,
     rotation_config: RotationConfig,
+    /// Whether inner encryption is required on every initial and replacement connection.
+    inner_encryption: bool,
     /// Writers for outbound traffic, protected by individual mutexes for concurrent access.
     writers: Vec<Arc<Mutex<FramedWriter<WriteHalf<S>>>>>,
     /// Birth timestamps for each connection (used for rotation).
@@ -303,6 +305,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         Ok(Self {
             mode,
             rotation_config,
+            inner_encryption,
             writers,
             birth_times,
             lifetimes,
@@ -310,6 +313,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             conn_request_tx,
             stats: Arc::new(MuxStats::default()),
         })
+    }
+
+    /// Atomically replaces slot `slot_idx` with `conn`, enforcing
+    /// `inner_encryption` fail-closed and serializing against concurrent
+    /// auto-heal / rotation replacements on the same slot.
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_slot(
+        slot_idx: usize,
+        conn: MuxConnection<S>,
+        inner_encryption: bool,
+        tls_record_padding: bool,
+        slot_lock: &Mutex<()>,
+        writer: &Mutex<FramedWriter<WriteHalf<S>>>,
+        conn_quality: &Arc<Vec<ConnQuality>>,
+        reader_handles: &ReaderHandles,
+        inbound_tx: &mpsc::Sender<Packet>,
+        stats: &Arc<MuxStats>,
+        label: &'static str,
+    ) -> bool {
+        if inner_encryption && conn.cipher_keys.is_none() {
+            warn!(
+                "{}: rejecting replacement for slot {} because inner_encryption is enabled \
+                 but no per-connection keys were negotiated",
+                label, slot_idx
+            );
+            return false;
+        }
+
+        let _slot_guard = slot_lock.lock().await;
+
+        let mut new_fr = FramedReader::new(conn.reader);
+        {
+            let mut w = writer.lock().await;
+            let mut new_fw = FramedWriter::new(conn.writer);
+            new_fw.set_tls_record_padding(tls_record_padding);
+            // The replacement carries the keys negotiated on ITS OWN auth
+            // exchange — never a shared pair.
+            apply_connection_ciphers(&conn.cipher_keys, &mut new_fr, &mut new_fw);
+            *w = new_fw;
+        }
+
+        // Reset quality (fresh start for new connection)
+        conn_quality[slot_idx].reset();
+
+        {
+            let mut handles = reader_handles.lock().await;
+            if let Some(old_handle) = handles[slot_idx].take() {
+                old_handle.abort();
+            }
+            let tx = inbound_tx.clone();
+            let stats_clone = stats.clone();
+            let quality_clone = conn_quality.clone();
+            handles[slot_idx] = Some(tokio::spawn(async move {
+                if let Err(e) =
+                    Self::inbound_reader_task(slot_idx, new_fr, tx, stats_clone, quality_clone)
+                        .await
+                {
+                    debug!("{} reader {} ended: {}", label, slot_idx, e);
+                }
+                Ok(())
+            }));
+        }
+
+        true
     }
 
     /// Runs the multiplexer relay loop, consuming the controller.
@@ -327,8 +394,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
     ) -> Result<()> {
         let mut tasks = FuturesUnordered::new();
 
+        let tls_record_padding = obfuscation.enabled && obfuscation.tls_record_padding;
+        if tls_record_padding {
+            for writer in &self.writers {
+                writer.lock().await.set_tls_record_padding(true);
+            }
+        }
+
         // Channel for merged inbound packets from all readers
         let (inbound_tx, inbound_rx) = mpsc::channel::<Packet>(256);
+
+        // Shared connection quality tracking between readers, distributor, heartbeat, and rotation
+        let conn_quality: Arc<Vec<ConnQuality>> = Arc::new(
+            (0..self.writers.len())
+                .map(|_| ConnQuality::new())
+                .collect(),
+        );
+
+        // Per-slot replacement locks so auto-heal and rotation never interleave
+        // writer and reader swaps on the same slot.
+        let slot_locks: Arc<Vec<Mutex<()>>> =
+            Arc::new((0..self.writers.len()).map(|_| Mutex::new(())).collect());
 
         // Spawn inbound reader tasks for all initial connections
         // Track handles in Arc<Mutex> so both rotation and heartbeat can update them
@@ -338,8 +424,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                 if let Some(reader) = reader.take() {
                     let tx = inbound_tx.clone();
                     let stats = self.stats.clone();
+                    let quality = conn_quality.clone();
                     let handle = tokio::spawn(async move {
-                        Self::inbound_reader_task(i, reader, tx, stats).await
+                        Self::inbound_reader_task(i, reader, tx, stats, quality).await
                     });
                     handles.push(Some(handle));
                 } else {
@@ -354,13 +441,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         tasks.push(tokio::spawn(async move {
             Self::tun_writer_task(iface_writer, inbound_rx).await
         }));
-
-        // Shared connection quality tracking between distributor, heartbeat, and rotation
-        let conn_quality: Arc<Vec<ConnQuality>> = Arc::new(
-            (0..self.writers.len())
-                .map(|_| ConnQuality::new())
-                .collect(),
-        );
 
         // Spawn outbound task (TUN → network writers)
         let writers = self.writers.clone();
@@ -401,6 +481,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             let quality_for_rotation = conn_quality.clone();
             let stats_for_rotation = self.stats.clone();
             let reader_handles_for_rotation = reader_handles.clone();
+            let slot_locks_for_rotation = slot_locks.clone();
+            let inner_encryption = self.inner_encryption;
 
             tasks.push(tokio::spawn(async move {
                 Self::rotation_supervisor(
@@ -412,13 +494,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                     inbound_tx_for_rotation,
                     quality_for_rotation,
                     reader_handles_for_rotation,
+                    slot_locks_for_rotation,
                     stats_for_rotation,
+                    inner_encryption,
+                    tls_record_padding,
                 )
                 .await
             }));
         }
-
-        interface.configure()?;
 
         // Spawn periodic stats reporter (every 30 seconds)
         let stats_for_reporter = self.stats.clone();
@@ -427,13 +510,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             Self::stats_reporter_task(stats_for_reporter, quality_for_reporter).await
         }));
 
-        // Spawn heartbeat + auto-heal task (every 15 seconds)
+        // Spawn heartbeat + auto-heal task (every 5 seconds)
         let writers_for_heartbeat = self.writers.clone();
         let quality_for_heartbeat = conn_quality.clone();
         let conn_request_tx_for_heal = self.conn_request_tx.clone();
         let inbound_tx_for_heal = inbound_tx.clone();
         let reader_handles_for_heal = reader_handles.clone();
+        let slot_locks_for_heal = slot_locks.clone();
         let stats_for_heal = self.stats.clone();
+        let inner_encryption = self.inner_encryption;
         tasks.push(tokio::spawn(async move {
             Self::heartbeat_and_heal_task(
                 writers_for_heartbeat,
@@ -441,7 +526,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                 conn_request_tx_for_heal,
                 inbound_tx_for_heal,
                 reader_handles_for_heal,
+                slot_locks_for_heal,
                 stats_for_heal,
+                inner_encryption,
+                tls_record_padding,
             )
             .await
         }));
@@ -474,6 +562,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         };
 
         let _ = crate::utils::tasks::abort_all(tasks).await;
+        let mut handles = reader_handles.lock().await;
+        for slot in handles.iter_mut() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
 
         result
     }
@@ -484,6 +579,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         mut reader: FramedReader<ReadHalf<S>>,
         tx: mpsc::Sender<Packet>,
         stats: Arc<MuxStats>,
+        conn_quality: Arc<Vec<ConnQuality>>,
     ) -> Result<()> {
         debug!("Mux inbound reader {} started", conn_id);
         loop {
@@ -501,6 +597,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                 }
                 Err(e) => {
                     debug!("Mux inbound reader {} ended: {}", conn_id, e);
+                    if let Some(q) = conn_quality.get(conn_id) {
+                        q.mark_dead();
+                    }
                     return Err(e);
                 }
             }
@@ -826,14 +925,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
     /// Heartbeat + auto-heal task: periodically sends keep-alive frames on all alive
     /// connections and measures write latency for quality tracking.
     /// Interval: 5s — keeps EWMA fresh so minRTT can detect recovery quickly.
+    #[allow(clippy::too_many_arguments)]
     async fn heartbeat_and_heal_task(
         writers: Vec<Arc<Mutex<FramedWriter<WriteHalf<S>>>>>,
         conn_quality: Arc<Vec<ConnQuality>>,
         conn_request_tx: mpsc::Sender<ConnectionRequest<S>>,
         inbound_tx: mpsc::Sender<Packet>,
         reader_handles: ReaderHandles,
+        slot_locks: Arc<Vec<Mutex<()>>>,
         stats: Arc<MuxStats>,
+        inner_encryption: bool,
+        tls_record_padding: bool,
     ) -> Result<()> {
+        const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.tick().await;
 
@@ -857,42 +961,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                                 "Auto-heal: replacing connection {} with fresh connection",
                                 i
                             );
-                            // Reader created outside the writer lock scope: it
-                            // is handed to the inbound task further below.
-                            let mut new_fr = FramedReader::new(conn.reader);
+                            if Self::replace_slot(
+                                i,
+                                conn,
+                                inner_encryption,
+                                tls_record_padding,
+                                &slot_locks[i],
+                                writer,
+                                &conn_quality,
+                                &reader_handles,
+                                &inbound_tx,
+                                &stats,
+                                "Auto-heal",
+                            )
+                            .await
                             {
-                                let mut w = writer.lock().await;
-                                let mut new_fw = FramedWriter::new(conn.writer);
-                                // The replacement carries the keys negotiated
-                                // on ITS OWN auth exchange — never a shared pair.
-                                apply_connection_ciphers(
-                                    &conn.cipher_keys,
-                                    &mut new_fr,
-                                    &mut new_fw,
-                                );
-                                *w = new_fw;
+                                info!("Auto-heal: connection {} restored", i);
                             }
-                            // Reset quality (fresh start for new connection)
-                            conn_quality[i].reset();
-                            {
-                                let mut handles = reader_handles.lock().await;
-                                if let Some(old) = handles[i].take() {
-                                    old.abort();
-                                }
-                                let tx = inbound_tx.clone();
-                                let conn_id = i;
-                                let stats_clone = stats.clone();
-                                handles[i] = Some(tokio::spawn(async move {
-                                    if let Err(e) =
-                                        Self::inbound_reader_task(conn_id, new_fr, tx, stats_clone)
-                                            .await
-                                    {
-                                        debug!("Auto-healed reader {} ended: {}", conn_id, e);
-                                    }
-                                    Ok(())
-                                }));
-                            }
-                            info!("Auto-heal: connection {} restored", i);
                         }
                         Ok(None) => {
                             warn!("Auto-heal: failed to get replacement for connection {}", i);
@@ -904,16 +989,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                     continue;
                 }
 
-                // Connection alive — send heartbeat and measure write latency
+                // Connection alive — send heartbeat under a strict timeout so a
+                // blackholed TCP socket cannot stall heartbeats/healing for other slots.
                 let start = Instant::now();
-                let mut w = writer.lock().await;
-                if w.send_heartbeat().await.is_err() {
-                    warn!("Heartbeat failed on connection {}, marking dead", i);
-                    conn_quality[i].mark_dead();
-                } else {
-                    // Update EWMA with heartbeat write time (latency probe)
-                    let elapsed_us = start.elapsed().as_micros() as u64;
-                    conn_quality[i].update_latency(elapsed_us);
+                let hb_result = tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, async {
+                    let mut w = writer.lock().await;
+                    w.send_heartbeat().await
+                })
+                .await;
+
+                match hb_result {
+                    Ok(Ok(())) => {
+                        let elapsed_us = start.elapsed().as_micros() as u64;
+                        conn_quality[i].update_latency(elapsed_us);
+                    }
+                    Ok(Err(_)) => {
+                        warn!("Heartbeat failed on connection {}, marking dead", i);
+                        conn_quality[i].mark_dead();
+                    }
+                    Err(_) => {
+                        warn!(
+                            "Heartbeat timed out after {:?} on connection {}, marking dead",
+                            HEARTBEAT_WRITE_TIMEOUT, i
+                        );
+                        conn_quality[i].mark_dead();
+                    }
                 }
             }
         }
@@ -930,7 +1030,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         inbound_tx: mpsc::Sender<Packet>,
         conn_quality: Arc<Vec<ConnQuality>>,
         reader_handles: ReaderHandles,
+        slot_locks: Arc<Vec<Mutex<()>>>,
         stats: Arc<MuxStats>,
+        inner_encryption: bool,
+        tls_record_padding: bool,
     ) -> Result<()> {
         let num_connections = writers.len();
         let mut current_birth_times = birth_times;
@@ -981,56 +1084,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
                         expire_idx
                     );
 
-                    // Reader created outside the writer lock scope: it is
-                    // handed to the inbound task further below.
-                    let mut new_fr = FramedReader::new(conn.reader);
+                    if Self::replace_slot(
+                        expire_idx,
+                        conn,
+                        inner_encryption,
+                        tls_record_padding,
+                        &slot_locks[expire_idx],
+                        &writers[expire_idx],
+                        &conn_quality,
+                        &reader_handles,
+                        &inbound_tx,
+                        &stats,
+                        "Rotation",
+                    )
+                    .await
                     {
-                        let mut w = writers[expire_idx].lock().await;
-                        let mut new_fw = FramedWriter::new(conn.writer);
-                        // The replacement carries the keys negotiated on ITS
-                        // OWN auth exchange — never a shared pair.
-                        apply_connection_ciphers(&conn.cipher_keys, &mut new_fr, &mut new_fw);
-                        *w = new_fw;
+                        current_birth_times[expire_idx] = Instant::now();
+                        current_lifetimes[expire_idx] = rotation_config.randomized_lifetime();
+
+                        info!(
+                            "Rotation complete for connection {}. Next lifetime: {:?}",
+                            expire_idx, current_lifetimes[expire_idx]
+                        );
+                    } else {
+                        // Replacement rejected (e.g., missing inner_encryption keys): back off safely.
+                        conn_quality[expire_idx].increment_fail();
+                        let fails = conn_quality[expire_idx].fail_count();
+                        let backoff_secs = 60u64
+                            .saturating_mul(1u64 << fails.saturating_sub(1).min(4))
+                            .min(600);
+                        current_birth_times[expire_idx] = Instant::now();
+                        current_lifetimes[expire_idx] = Duration::from_secs(backoff_secs);
                     }
-
-                    // Reset quality (fresh start, latency=0 gives it a chance to be selected)
-                    conn_quality[expire_idx].reset();
-
-                    {
-                        let mut handles = reader_handles.lock().await;
-                        if let Some(old_handle) = handles[expire_idx].take() {
-                            old_handle.abort();
-                        }
-
-                        let tx = inbound_tx.clone();
-                        let conn_id = expire_idx;
-                        let stats_for_reader = stats.clone();
-                        let new_handle = tokio::spawn(async move {
-                            if let Err(e) =
-                                Self::inbound_reader_task(conn_id, new_fr, tx, stats_for_reader)
-                                    .await
-                            {
-                                debug!("Rotated inbound reader {} ended: {}", conn_id, e);
-                            }
-                            Ok(())
-                        });
-                        handles[expire_idx] = Some(new_handle);
-                    }
-
-                    current_birth_times[expire_idx] = Instant::now();
-                    current_lifetimes[expire_idx] = rotation_config.randomized_lifetime();
-
-                    info!(
-                        "Rotation complete for connection {}. Next lifetime: {:?}",
-                        expire_idx, current_lifetimes[expire_idx]
-                    );
                 }
                 Ok(None) => {
-                    // Rotation failed — track consecutive failures with exponential backoff
+                    // Rotation failed — track consecutive failures with overflow-safe exponential backoff
                     conn_quality[expire_idx].increment_fail();
                     let fails = conn_quality[expire_idx].fail_count();
-                    let backoff_secs =
-                        std::cmp::min(60u64 * 2u64.pow(fails.saturating_sub(1)), 600);
+                    let backoff_secs = 60u64
+                        .saturating_mul(1u64 << fails.saturating_sub(1).min(4))
+                        .min(600);
                     warn!(
                         "Rotation: failed for slot {} (fail #{}, backoff {}s)",
                         expire_idx, fails, backoff_secs

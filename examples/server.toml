@@ -1,9 +1,9 @@
 # 服务器实例名称
 name = "tun0"
-# TLS 使用的证书路径
-certificate_file = "examples/cert/server_cert.pem"
-# TLS 使用的私钥路径
-certificate_key_file = "examples/cert/server_key.pem"
+# TLS 使用的证书路径 (请替换为您自己的证书；切勿在生产环境使用仓库内的测试密钥)
+certificate_file = "/etc/turbo/server_cert.pem"
+# TLS 使用的私钥路径 (建议权限 0600)
+certificate_key_file = "/etc/turbo/server_key.pem"
 # 隧道绑定的地址
 bind_address = "::0"
 # IPv4: bind_address = "0.0.0.0"

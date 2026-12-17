@@ -25,7 +25,7 @@ tokio-boring = "4"
 tun-rs = { version = "=2.7.3", features = ["async_tokio"] } # pinned audited version
 socket2 = { version = "^0.6.0", features = ["all"] }
 libc = "^0.2"
-bytes = "^1.4"
+bytes = "^1.11.1"
 ipnet = { version = "^2.7", features = ["serde"] }
 
 # WebSocket / gRPC transports (M4)
@@ -109,7 +109,7 @@ wintun-bindings = { version = "0.7.31", features = ["verify_binary_signature"] }
 strip = true
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 
 # Android release profile (M7 stage 7A decision): thin LTO keeps the build
 # inside the host RAM rule, and panic=unwind lets the JNI boundary turn a

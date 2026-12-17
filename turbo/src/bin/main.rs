@@ -58,16 +58,78 @@ enum Cli {
         #[arg(long, requires = "fetch")]
         sni: Option<String>,
     },
+    /// Run or manage the built-in browser Web Management Panel
+    Panel {
+        #[command(subcommand)]
+        command: PanelCommand,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum PanelCommand {
+    /// Start the HTTPS/HTTP browser management panel
+    Serve {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+    },
+    /// Initialize /etc/turbo/panel.json with Argon2id credentials and random stealth URL path
+    Init {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+        #[arg(long, default_value = "/etc/turbo/server.toml")]
+        server_config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        bind: String,
+        #[arg(long)]
+        public_host: String,
+        #[arg(long, default_value = "admin")]
+        username: String,
+        /// Read admin password from stdin (avoids exposing secrets in process list); if omitted, auto-generates a strong password
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        #[arg(long, default_value = "turbo-server")]
+        service_name: String,
+        /// Output JSON for installer scripts
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset admin username/password or rotate the stealth secret URL path
+    Passwd {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+        #[arg(long)]
+        username: Option<String>,
+        /// Read new password from stdin; if omitted and --rotate-path is not set, generates a random strong password
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        rotate_path: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the configured panel URL, bind address, and admin username
+    Info {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() {
-    let _logger = tracing::subscriber::set_default(log_subscriber("info"));
+    let mut default_logger = Some(tracing::subscriber::set_default(log_subscriber("info")));
     let cli = Cli::parse();
 
     let result = match cli {
-        Cli::Client { config, env_prefix } => run_client(config, env_prefix).await,
-        Cli::Server { config, env_prefix } => run_server(config, env_prefix).await,
+        Cli::Client { config, env_prefix } => {
+            run_client(config, env_prefix, &mut default_logger).await
+        }
+        Cli::Server { config, env_prefix } => {
+            run_server(config, env_prefix, &mut default_logger).await
+        }
         Cli::Users {
             add,
             delete,
@@ -79,6 +141,7 @@ async fn main() {
             config,
             sni,
         } => run_pin(cert, fetch, config, sni).await,
+        Cli::Panel { command } => run_panel(command).await,
     };
 
     if let Err(e) = result {
@@ -87,9 +150,40 @@ async fn main() {
     }
 }
 
+const BANNER_ANSI: &str = include_str!("../../resources/banner.ansi");
+const BANNER_PLAIN: &str = include_str!("../../resources/banner.txt");
+
+/// Prints the Turbo Dragon brand banner to stderr on interactive server/client launch.
+fn print_banner(mode: &str) {
+    use std::io::IsTerminal;
+    if std::env::var_os("TURBO_NO_BANNER").is_some() {
+        return;
+    }
+    let use_color = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true);
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(if use_color {
+        BANNER_ANSI.as_bytes()
+    } else {
+        BANNER_PLAIN.as_bytes()
+    });
+    let _ = writeln!(
+        stderr,
+        "  Starting Turbo VPN v{} ({} mode)\n",
+        env!("CARGO_PKG_VERSION"),
+        mode
+    );
+}
+
 // ─── Client ──────────────────────────────────────────────────────────────────
 
-async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
+async fn run_client(
+    config_path: PathBuf,
+    env_prefix: String,
+    default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
+) -> Result<()> {
+    print_banner("client");
     let config = ClientConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;
@@ -97,6 +191,8 @@ async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
     })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
+    // Release the temporary main-thread guard so `config.log.level` takes effect here too.
+    default_logger.take();
 
     let mut client = turbo::client::TurboClient::new(config);
 
@@ -133,7 +229,12 @@ async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
 
 // ─── Server ──────────────────────────────────────────────────────────────────
 
-async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
+async fn run_server(
+    config_path: PathBuf,
+    env_prefix: String,
+    default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
+) -> Result<()> {
+    print_banner("server");
     let config = ServerConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;
@@ -141,6 +242,8 @@ async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
     })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
+    // Release the temporary main-thread guard so `config.log.level` takes effect here too.
+    default_logger.take();
 
     let server = turbo::server::TurboServer::new(config)?;
     server.run::<TunRsInterface>().await
@@ -222,14 +325,11 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
         }
     }
 
-    let mut users = match load_users_file(&users_file_path) {
-        Ok(u) => u,
-        Err(_) if add => {
-            // If adding and file doesn't exist, start fresh
-            eprintln!("Users file not found, creating new one.");
-            DashMap::new()
-        }
-        Err(e) => return Err(e),
+    let mut users = if add && !users_file_path.exists() {
+        eprintln!("Users file not found, creating new one.");
+        DashMap::new()
+    } else {
+        load_users_file(&users_file_path)?
     };
 
     users = match (add, delete) {
@@ -399,6 +499,112 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = ctrl_c => { info!("Received Ctrl+C, shutting down..."); },
             _ = terminate => { info!("Received SIGTERM, shutting down..."); },
+        }
+    }
+}
+
+// ─── Web Management Panel ────────────────────────────────────────────────────
+
+async fn run_panel(command: PanelCommand) -> Result<()> {
+    use std::io::Read;
+    use turbo::panel::{
+        build_panel_url, init_panel_config, load_panel_config, serve_panel,
+        update_panel_credentials, PanelInitParams,
+    };
+
+    let read_stdin_password = || -> Result<Option<String>> {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    };
+
+    match command {
+        PanelCommand::Serve { config } => {
+            print_banner("panel");
+            serve_panel(config, shutdown_signal()).await
+        }
+        PanelCommand::Init {
+            config,
+            server_config,
+            bind,
+            public_host,
+            username,
+            password_stdin,
+            tls_cert,
+            tls_key,
+            service_name,
+            json,
+        } => {
+            let admin_password = if password_stdin {
+                read_stdin_password()?
+            } else {
+                None
+            };
+            let out = init_panel_config(PanelInitParams {
+                config_path: config,
+                server_config_path: server_config,
+                bind_address: bind,
+                public_host,
+                admin_username: username,
+                admin_password,
+                tls_cert_file: tls_cert,
+                tls_key_file: tls_key,
+                service_name,
+            })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| {
+                        turbo::TurboError::config_error(format!("JSON encode failed: {e}"))
+                    })?
+                );
+            } else {
+                println!("Panel URL : {}", out.panel_url);
+                println!("Username  : {}", out.admin_username);
+                println!("Password  : {}", out.admin_password);
+            }
+            Ok(())
+        }
+        PanelCommand::Passwd {
+            config,
+            username,
+            password_stdin,
+            rotate_path,
+            json,
+        } => {
+            let new_password = if password_stdin {
+                read_stdin_password()?
+            } else {
+                None
+            };
+            let out = update_panel_credentials(&config, username, new_password, rotate_path)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| {
+                        turbo::TurboError::config_error(format!("JSON encode failed: {e}"))
+                    })?
+                );
+            } else {
+                println!("Panel URL : {}", out.panel_url);
+                println!("Username  : {}", out.admin_username);
+                println!("Password  : {}", out.admin_password);
+            }
+            Ok(())
+        }
+        PanelCommand::Info { config } => {
+            let cfg = load_panel_config(&config)?;
+            println!("Panel URL    : {}", build_panel_url(&cfg));
+            println!("Bind Address : {}", cfg.bind_address);
+            println!("Secret Path  : {}/", cfg.secret_path);
+            println!("Username     : {}", cfg.admin_username);
+            println!("Server Config: {}", cfg.server_config_path.display());
+            Ok(())
         }
     }
 }

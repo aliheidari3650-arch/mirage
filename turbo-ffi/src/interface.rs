@@ -122,7 +122,7 @@ unsafe impl Send for AppleIOInit {}
 /// second concurrent start can never silently overwrite the packet channel
 /// and callbacks of an instance that has not consumed its init state yet.
 pub(crate) fn set_init_state(init: AppleIOInit) -> std::result::Result<(), AppleIOInit> {
-    let mut guard = APPLE_IO_INIT.lock().expect("APPLE_IO_INIT poisoned");
+    let mut guard = APPLE_IO_INIT.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
         return Err(init);
     }
@@ -275,6 +275,7 @@ impl InterfaceIO for AppleInterfaceIO {
         interface_address_v6: Option<IpNet>,
         mtu: u16,
         tunnel_gateway: Option<IpAddr>,
+        _tunnel_gateway_v6: Option<IpAddr>,
         _interface_name: Option<&str>,
         routes: Option<&[IpNet]>,
         dns_servers: Option<&[IpAddr]>,
@@ -284,7 +285,7 @@ impl InterfaceIO for AppleInterfaceIO {
     {
         let init = APPLE_IO_INIT
             .lock()
-            .expect("APPLE_IO_INIT poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| {
                 turbo::TurboError::system(

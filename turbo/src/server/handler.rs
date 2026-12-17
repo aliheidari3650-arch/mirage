@@ -57,6 +57,30 @@ impl ConnAuth {
     }
 }
 
+/// Holds the semaphore permit(s) bounding the pre-authentication phase of a
+/// stream (global pre-auth slot plus an optional per-connection slot for QUIC).
+/// Dropped as soon as authentication completes or fails.
+pub struct PreAuthPermit {
+    _primary: OwnedSemaphorePermit,
+    _secondary: Option<OwnedSemaphorePermit>,
+}
+
+impl PreAuthPermit {
+    pub fn single(primary: OwnedSemaphorePermit) -> Self {
+        Self {
+            _primary: primary,
+            _secondary: None,
+        }
+    }
+
+    pub fn paired(primary: OwnedSemaphorePermit, secondary: OwnedSemaphorePermit) -> Self {
+        Self {
+            _primary: primary,
+            _secondary: Some(secondary),
+        }
+    }
+}
+
 /// Handles a single client connection after the transport layer (TLS/QUIC) is established.
 ///
 /// This unifies the duplicated logic from TCP `handle_client` and QUIC `handle_quic_client`.
@@ -68,10 +92,9 @@ impl ConnAuth {
 /// 3. Bidirectional packet relay
 /// 4. Cleanup on disconnect
 ///
-/// `pre_auth_permit` is the TCP listener's pre-auth slot (F-01): it is held
-/// through authentication and released as soon as it succeeds. QUIC passes
-/// `None`. `on_authenticated` is set (Release) right after successful
-/// authentication, before the relay starts.
+/// `pre_auth_permit` holds the pre-auth slot(s): released as soon as
+/// authentication succeeds or fails. `on_authenticated` is set (Release) right
+/// after successful authentication, before the relay starts.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_authenticated_stream<S>(
     stream: S,
@@ -84,7 +107,7 @@ pub async fn handle_authenticated_stream<S>(
     address_pool: Arc<AddressPool>,
     obfuscation: ObfuscationConfig,
     inner_key: Option<String>,
-    pre_auth_permit: Option<OwnedSemaphorePermit>,
+    pre_auth_permit: Option<PreAuthPermit>,
     on_authenticated: Option<Arc<ConnAuth>>,
 ) -> Result<()>
 where
@@ -236,7 +259,35 @@ where
 
         (Some(conn_receiver), context.connection_count.clone())
     } else {
-        // Primary connection: Create SessionDispatcher
+        // Primary connection: enforce active session caps before installing
+        const MAX_ACTIVE_SESSIONS: usize = 4096;
+        const MAX_SESSIONS_PER_USER: usize = 8;
+
+        if session_queues.len() >= MAX_ACTIVE_SESSIONS {
+            warn!(
+                "Rejecting new {} session for '{}': global active session limit ({}) reached",
+                protocol_label, username, MAX_ACTIVE_SESSIONS
+            );
+            return Err(crate::TurboError::system(
+                "Server active session limit reached",
+            ));
+        }
+
+        let user_sessions = session_queues
+            .iter()
+            .filter(|entry| entry.value().owner == username)
+            .count();
+        if user_sessions >= MAX_SESSIONS_PER_USER {
+            warn!(
+                "Rejecting new {} session for '{}': per-user session limit ({}) reached",
+                protocol_label, username, MAX_SESSIONS_PER_USER
+            );
+            return Err(crate::TurboError::system(
+                "Per-user active session limit reached",
+            ));
+        }
+
+        // Create SessionDispatcher
 
         // 1. Channel for TUN -> Dispatcher
         let (packet_tx, packet_rx) = channel::<Bytes>(crate::constants::PACKET_CHANNEL_SIZE);
@@ -251,12 +302,15 @@ where
         // 4. Create Channel for THIS primary connection
         let (conn_sender, conn_receiver) = channel::<Bytes>(crate::constants::PACKET_CHANNEL_SIZE);
 
-        // 5. Register primary connection immediately
+        // 5. Register primary connection immediately (fail closed if dispatcher died)
         if let Err(e) = register_tx.send(conn_sender).await {
             warn!(
-                "Failed to register primary {} connection (should not happen): {}",
+                "Failed to register primary {} connection: {}",
                 protocol_label, e
             );
+            return Err(crate::TurboError::system(format!(
+                "Failed to register primary {protocol_label} connection: {e}"
+            )));
         }
 
         // 6. Update global maps
@@ -313,6 +367,7 @@ where
         remote_addr,
         username,
         client_address,
+        client_address_v6,
         connection_receiver,
         ingress_queue,
         obfuscation,
@@ -333,6 +388,9 @@ where
 
     relay_result
 }
+
+/// Maximum concurrent parallel connections allowed to share a single session.
+const MAX_CONNECTIONS_PER_SESSION: usize = 32;
 
 /// Owns one claimed connection slot of a session. Dropping it (normal end,
 /// early return, panic, or the handler future being cancelled at an await)
@@ -364,9 +422,9 @@ impl Drop for SlotGuard {
 /// Atomically claims a live connection slot on an existing session owned by
 /// `username` while holding the `session_queues` lookup guard.
 ///
-/// If the session does not exist, belongs to another user, or is already
-/// tearing down (`connection_count == 0`), the claim loop returns `None` and
-/// this returns `None` so the caller treats the session as vanished.
+/// If the session does not exist, belongs to another user, is at its per-session
+/// connection cap, or is already tearing down (`connection_count == 0`), this
+/// returns `None`.
 fn try_claim_session(
     session_queues: &SessionQueues,
     session_id: &[u8; 8],
@@ -378,7 +436,7 @@ fn try_claim_session(
     }
     let mut prev = guard.connection_count.load(Ordering::Acquire);
     loop {
-        if prev == 0 {
+        if prev == 0 || prev >= MAX_CONNECTIONS_PER_SESSION {
             return None;
         }
         match guard.connection_count.compare_exchange_weak(
@@ -652,6 +710,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -720,6 +779,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
 
@@ -791,6 +851,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
 

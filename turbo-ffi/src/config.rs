@@ -64,15 +64,24 @@ const ERR_BUFFER: i32 = 5;
 /// - `err` may be `NULL` (the error is then dropped).
 #[no_mangle]
 pub unsafe extern "C" fn turbo_validate_config(toml: *const c_char, err: *mut TurboError) -> bool {
-    let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
-        return false;
-    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
+            return false;
+        };
 
-    // parse_config_from_toml renders both its parse and its validation
-    // errors through `user_safe_config_error`.
-    match parse_config_from_toml(toml_str) {
-        Ok(_) => succeed(err),
-        Err(e) => fail(err, ERR_CONFIG, &e),
+        // parse_config_from_toml renders both its parse and its validation
+        // errors through `user_safe_config_error`.
+        match parse_config_from_toml(toml_str) {
+            Ok(_) => succeed(err),
+            Err(e) => fail(err, ERR_CONFIG, &e),
+        }
+    })) {
+        Ok(result) => result,
+        Err(_) => fail(
+            err,
+            ERR_OPERATION,
+            "internal panic in turbo_validate_config",
+        ),
     }
 }
 
@@ -124,93 +133,105 @@ pub unsafe extern "C" fn turbo_fetch_server_pin(
     summary_len: usize,
     err: *mut TurboError,
 ) -> bool {
-    let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
-        return false;
-    };
-    if out_pin.is_null() {
-        return fail(err, ERR_NULL, "out_pin is NULL");
-    }
-    if pin_len < PIN_BUFFER_MIN {
-        return fail(
-            err,
-            ERR_BUFFER,
-            &format!(
-                "out_pin buffer too small: a pin string needs {PIN_BUFFER_MIN} bytes \
-                 including the NUL terminator, got {pin_len}"
-            ),
-        );
-    }
-    if out_summary.is_null() {
-        return fail(err, ERR_NULL, "out_summary is NULL");
-    }
-
-    // Parse only (no validate): a config without pins is exactly the one
-    // that needs this feature. Mirrors the desktop GUI's fetch handler.
-    // parse_toml_only renders parse errors via `user_safe_config_error`.
-    let config = match parse_toml_only(toml_str) {
-        Ok(config) => config,
-        Err(e) => return fail(err, ERR_CONFIG, &e),
-    };
-
-    // Bare host for the fetch (turbo's fetch strips brackets itself, but
-    // SNI resolution mirrors the GUI: turbo mode authenticates the target
-    // SNI; plain mode follows the connection SNI, then the host).
-    let host = config.server.bare_host().to_string();
-    let port = config.server.port;
-    let sni = if config.camouflage.is_turbo() {
-        Some(config.camouflage.target_sni.clone())
-    } else {
-        config.transport.sni.clone()
-    };
-    // Carries mode, secret and target_sni: in turbo mode the fetch must
-    // authenticate exactly like a real client.
-    let camouflage = config.camouflage.clone();
-
-    let timeout_ms = if timeout_ms == 0 {
-        DEFAULT_FETCH_TIMEOUT_MS
-    } else {
-        timeout_ms
-    };
-
-    // Short-lived single-threaded runtime: the fetch is one TCP + TLS
-    // handshake, and this must work inside the memory-tight iOS app.
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
+            return false;
+        };
+        if out_pin.is_null() {
+            return fail(err, ERR_NULL, "out_pin is NULL");
+        }
+        if pin_len < PIN_BUFFER_MIN {
             return fail(
                 err,
-                ERR_OPERATION,
-                &format!("failed to create a runtime: {e}"),
-            )
+                ERR_BUFFER,
+                &format!(
+                    "out_pin buffer too small: a pin string needs {PIN_BUFFER_MIN} bytes \
+                     including the NUL terminator, got {pin_len}"
+                ),
+            );
         }
-    };
+        if out_summary.is_null() {
+            return fail(err, ERR_NULL, "out_summary is NULL");
+        }
+        if summary_len == 0 {
+            return fail(err, ERR_BUFFER, "out_summary buffer too small: got 0 bytes");
+        }
 
-    let result = runtime.block_on(turbo::protocol::camouflage::pin::fetch_server_pin(
-        &host,
-        port,
-        sni.as_deref(),
-        Some(&camouflage),
-        Duration::from_millis(timeout_ms as u64),
-    ));
+        // Parse only (no validate): a config without pins is exactly the one
+        // that needs this feature. Mirrors the desktop GUI's fetch handler.
+        // parse_toml_only renders parse errors via `user_safe_config_error`.
+        let config = match parse_toml_only(toml_str) {
+            Ok(config) => config,
+            Err(e) => return fail(err, ERR_CONFIG, &e),
+        };
 
-    // The library sanitises its errors itself: fetch errors name the target
-    // (host:port), never a secret value and never the fetched pin.
-    let (pin, summary) = match result {
-        Ok((pin, summary)) => (pin, summary),
-        Err(e) => return fail(err, ERR_OPERATION, &e.to_string()),
-    };
+        // Bare host for the fetch (turbo's fetch strips brackets itself, but
+        // SNI resolution mirrors the GUI: turbo mode authenticates the target
+        // SNI; plain mode follows the connection SNI, then the host).
+        let host = config.server.bare_host().to_string();
+        let port = config.server.port;
+        let sni = if config.camouflage.is_turbo() {
+            Some(config.camouflage.target_sni.clone())
+        } else {
+            config.transport.sni.clone()
+        };
+        // Carries mode, secret and target_sni: in turbo mode the fetch must
+        // authenticate exactly like a real client.
+        let camouflage = config.camouflage.clone();
 
-    if let Err(e) = copy_string_exact(&pin, out_pin, pin_len, "out_pin") {
-        return fail(err, ERR_BUFFER, &e);
+        let timeout_ms = if timeout_ms == 0 {
+            DEFAULT_FETCH_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+
+        // Short-lived single-threaded runtime: the fetch is one TCP + TLS
+        // handshake, and this must work inside the memory-tight iOS app.
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                return fail(
+                    err,
+                    ERR_OPERATION,
+                    &format!("failed to create a runtime: {e}"),
+                )
+            }
+        };
+
+        let result = runtime.block_on(turbo::protocol::camouflage::pin::fetch_server_pin(
+            &host,
+            port,
+            sni.as_deref(),
+            Some(&camouflage),
+            Duration::from_millis(timeout_ms as u64),
+        ));
+
+        // The library sanitises its errors itself: fetch errors name the target
+        // (host:port), never a secret value and never the fetched pin.
+        let (pin, summary) = match result {
+            Ok((pin, summary)) => (pin, summary),
+            Err(e) => return fail(err, ERR_OPERATION, &e.to_string()),
+        };
+
+        if let Err(e) = copy_string_exact(&pin, out_pin, pin_len, "out_pin") {
+            return fail(err, ERR_BUFFER, &e);
+        }
+        if let Err(e) = copy_string_exact(&summary, out_summary, summary_len, "out_summary") {
+            return fail(err, ERR_BUFFER, &e);
+        }
+
+        succeed(err)
+    })) {
+        Ok(result) => result,
+        Err(_) => fail(
+            err,
+            ERR_OPERATION,
+            "internal panic in turbo_fetch_server_pin",
+        ),
     }
-    if let Err(e) = copy_string_exact(&summary, out_summary, summary_len, "out_summary") {
-        return fail(err, ERR_BUFFER, &e);
-    }
-
-    succeed(err)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -243,44 +264,49 @@ pub unsafe extern "C" fn turbo_insert_pin(
     out_len: usize,
     err: *mut TurboError,
 ) -> bool {
-    let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
-        return false;
-    };
-    let Some(pin_str) = input_string(pin, err, ERR_NULL, "pin") else {
-        return false;
-    };
-    if out_toml.is_null() {
-        return fail(err, ERR_NULL, "out_toml is NULL");
-    }
-    if out_len == 0 {
-        return fail(err, ERR_BUFFER, "out_toml buffer too small: got 0 bytes");
-    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(toml_str) = input_string(toml, err, ERR_NULL, "config_toml") else {
+            return false;
+        };
+        let Some(pin_str) = input_string(pin, err, ERR_NULL, "pin") else {
+            return false;
+        };
+        if out_toml.is_null() {
+            return fail(err, ERR_NULL, "out_toml is NULL");
+        }
+        if out_len == 0 {
+            return fail(err, ERR_BUFFER, "out_toml buffer too small: got 0 bytes");
+        }
 
-    // parse_pin + comment-preserving toml_edit insertion. A duplicate pin
-    // leaves the document unchanged (the call still succeeds). Both the pin
-    // errors (turbo's parse_pin) and the TOML parse errors (rendered from
-    // toml_edit's message + span, never the echoed line) are source-free.
-    let updated = match crate::toml_pins::insert_server_pin(toml_str, pin_str) {
-        Ok(updated) => updated,
-        Err(e) => return fail(err, ERR_CONFIG, &e),
-    };
+        // parse_pin + comment-preserving toml_edit insertion. A duplicate pin
+        // leaves the document unchanged (the call still succeeds). Both the pin
+        // errors (turbo's parse_pin) and the TOML parse errors (rendered from
+        // toml_edit's message + span, never the echoed line) are source-free.
+        let updated = match crate::toml_pins::insert_server_pin(toml_str, pin_str) {
+            Ok(updated) => updated,
+            Err(e) => return fail(err, ERR_CONFIG, &e),
+        };
 
-    // Re-validate the result exactly like turbo_create() would, so an edit
-    // that leaves the config unusable is refused. parse_config_from_toml
-    // renders the error via `user_safe_config_error` (no source text).
-    if let Err(e) = parse_config_from_toml(&updated) {
-        return fail(
-            err,
-            ERR_CONFIG,
-            &format!("the edited configuration is invalid: {e}"),
-        );
+        // Re-validate the result exactly like turbo_create() would, so an edit
+        // that leaves the config unusable is refused. parse_config_from_toml
+        // renders the error via `user_safe_config_error` (no source text).
+        if let Err(e) = parse_config_from_toml(&updated) {
+            return fail(
+                err,
+                ERR_CONFIG,
+                &format!("the edited configuration is invalid: {e}"),
+            );
+        }
+
+        if let Err(e) = copy_string_exact(&updated, out_toml, out_len, "out_toml") {
+            return fail(err, ERR_BUFFER, &e);
+        }
+
+        succeed(err)
+    })) {
+        Ok(result) => result,
+        Err(_) => fail(err, ERR_OPERATION, "internal panic in turbo_insert_pin"),
     }
-
-    if let Err(e) = copy_string_exact(&updated, out_toml, out_len, "out_toml") {
-        return fail(err, ERR_BUFFER, &e);
-    }
-
-    succeed(err)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -2,7 +2,7 @@ name: Publish release / Test Build
 
 on:
   release:
-    types: [created]
+    types: [published]
   workflow_dispatch:
     inputs:
       version_tag:
@@ -21,7 +21,7 @@ permissions:
 jobs:
   publish-crate:
     name: Publish crate
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -30,6 +30,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         name: Set up toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -47,12 +51,16 @@ jobs:
   build-linux:
     name: Build Linux
     runs-on: ubuntu-latest
-    container: quay.io/pypa/manylinux_2_28_x86_64
+    # Note: Pin quay.io/pypa/manylinux_2_28_x86_64 by @sha256 digest when refreshing build images.
+    container: quay.io/pypa/manylinux_2_28_x86_64:2026.01.04-1
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
 
-      # [修复] 安装 Clang 解决 bindgen 报错
       - name: Install build dependencies
         run: |
           yum install -y clang llvm-devel perl-core openssl-devel
@@ -63,7 +71,7 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build x86_64 Linux binaries
         run: |
-          cargo build --release --workspace --features turbo-vpn/jemalloc,turbo-vpn/offload
+          cargo build --release --locked --workspace --features turbo-vpn/jemalloc,turbo-vpn/offload
           mkdir -p release
           cp target/release/turbo release/
           cp target/release/turbo-client-gui release/
@@ -81,17 +89,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-linux
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         name: Set up toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        name: Cache cargo-packager
-        with:
-          cache-targets: false
-          cache-directories: ~/.cargo/bin
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         name: Download build artifacts
         with:
@@ -110,18 +115,37 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - name: Install AppImage dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse2
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+      - name: Install Linux packaging dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse2 rpm
+      - name: Install cargo-packager (pinned)
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Inject version into packager config
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.linux.toml
-      - name: Package Linux installers
-        run: cargo packager --release -c packager.linux.toml
+      - name: Package Linux installers (Debian .deb, AppImage)
+        run: |
+          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
+          cargo packager --release -c packager.linux.toml --formats deb
+          if ! cargo packager --release -c packager.linux.toml --formats appimage; then
+            echo "==> Fixing AppRun permissions (0744 -> 0755) and building AppImage directly..."
+            APPDIR="target/release/.cargo-packager/appimage/turbo-client-gui.AppDir"
+            chmod -R a+rX "$APPDIR"
+            chmod 0755 "$APPDIR/AppRun"
+            ARCH=x86_64 OUTPUT="$(pwd)/target/release/turbo-client-gui_${VERSION}_x86_64.AppImage" \
+              "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
+              --appimage-extract-and-run \
+              --appdir "$APPDIR" \
+              --exclude-library 'libnss*' \
+              --exclude-library 'libfreetype*' \
+              --output appimage
+          fi
         env:
           SKIP_BUILD: "1"
+      - name: Build Fedora / RHEL RPM package
+        run: |
+          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
+          ./resources/scripts/build-linux-packages.sh --skip-build --version "$VERSION" --out rpm-out
       - name: Collect artifacts
         run: |
           mkdir -p artifacts
@@ -130,31 +154,29 @@ jobs:
           [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           mv turbo-*.tar.gz artifacts/
           mv target/release/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
+          mv rpm-out/*.rpm artifacts/turbo-${TAG_NAME}-linux-x86_64.rpm
           mv target/release/*.AppImage artifacts/turbo-${TAG_NAME}-linux-x86_64.AppImage
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        name: Upload Test Packages
+        name: Upload Linux Packages
         with:
           name: linux-installers
           path: artifacts/
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        if: github.event_name == 'release'
-        name: Add artifacts to release
-        with:
-          files: artifacts/*
-
   build-macos:
     name: Build macOS
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
 
-      # [修复] 补充 macOS 依赖
       - name: Install dependencies
         run: brew install nasm
 
@@ -164,7 +186,7 @@ jobs:
         name: Cache toolchain and dependencies
       - name: Build arm64 macOS binaries
         run: |
-          cargo build --release --workspace --features turbo-vpn/jemalloc
+          cargo build --release --locked --workspace --features turbo-vpn/jemalloc
           mkdir -p release
           cp target/release/turbo release/
           cp target/release/turbo-client-gui release/
@@ -182,17 +204,14 @@ jobs:
     runs-on: macos-latest
     needs: build-macos
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         name: Set up toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        name: Cache cargo-packager
-        with:
-          cache-targets: false
-          cache-directories: ~/.cargo/bin
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         name: Download build artifacts
         with:
@@ -211,8 +230,8 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+      - name: Install cargo-packager (pinned)
+        run: cargo install cargo-packager --version 0.11.7 --locked
       - name: Inject version into packager config
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
@@ -234,23 +253,21 @@ jobs:
           TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        name: Upload Test Packages
+        name: Upload macOS Packages
         with:
           name: macos-installers
           path: artifacts/
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        if: github.event_name == 'release'
-        name: Add artifacts to release
-        with:
-          files: artifacts/*
-
   build-windows:
     name: Build Windows
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         name: Set up toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -259,7 +276,7 @@ jobs:
         name: Install NASM
       - name: Build x86_64 Windows binaries
         run: |
-          cargo build --release --workspace
+          cargo build --release --locked --workspace
           mkdir ./release
           cp target/release/turbo.exe release/
           cp target/release/turbo-client-gui.exe release/
@@ -277,17 +294,14 @@ jobs:
     runs-on: windows-latest
     needs: build-windows
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         name: Checkout repository
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         name: Set up toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        name: Cache cargo-packager
-        with:
-          cache-targets: false
-          cache-directories: ~/.cargo/bin
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         name: Download build artifacts
         with:
@@ -309,8 +323,8 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+      - name: Install cargo-packager (pinned)
+        run: cargo install cargo-packager --version 0.11.7 --locked
       - name: Inject version into packager config
         run: |
           $VERSION = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object { $_.name -eq "turbo-vpn-gui" } | Select-Object -ExpandProperty version
@@ -333,45 +347,158 @@ jobs:
           TAG_REF: ${{ github.ref_name }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        name: Upload Test Packages
+        name: Upload Windows Packages
         with:
           name: windows-installers
           path: artifacts/
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        if: github.event_name == 'release'
-        name: Add artifacts to release
+  package-apple-native:
+    name: Package Apple Native (macOS SwiftUI + iPhone iOS)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        name: Checkout repository
         with:
-          files: artifacts/*
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: brew install nasm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        name: Set up Rust toolchain with Apple targets
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        name: Cache toolchain and dependencies
+      - name: Build native SwiftUI macOS (.dmg) and iPhone/iPad (.ipa)
+        run: |
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/package-apple-macos.sh
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/package-apple-ios.sh
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        name: Upload Apple Native Packages
+        with:
+          name: apple-native-installers
+          path: artifacts/
+
+  package-android:
+    name: Package Android (.apk / .aab)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        name: Checkout repository
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        name: Set up Rust toolchain with Android targets
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        name: Cache toolchain and dependencies
+      - name: Install cargo-ndk (pinned)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build Android APK / AAB
+        run: |
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/build-android.sh
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        name: Upload Android Packages
+        with:
+          name: android-installers
+          path: artifacts/
+
+  # Separated least-privilege release upload, checksum generation & SLSA provenance attestation
+  publish-release:
+    name: Publish Release Assets & Attestations
+    if: github.event_name == 'release' && !github.event.release.draft
+    needs: [package-linux, package-macos, package-windows, package-apple-native, package-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        name: Download all packaged installers
+        with:
+          pattern: '*-installers'
+          merge-multiple: true
+          path: release-assets/
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2
+        name: Attest build provenance
+        with:
+          subject-path: release-assets/*
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        name: Upload release assets and SHA256SUMS
+        with:
+          files: release-assets/*
 
   build-docker-image:
     name: Build Docker image
-    if: github.event_name == 'release' && inputs.skip_docker != true
+    if: (github.event_name == 'release' && !github.event.release.draft) || (github.event_name == 'workflow_dispatch' && inputs.skip_docker != true)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         name: Set up QEMU
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         name: Set up Docker Buildx
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.event_name == 'release'
         name: Login to GitHub Container Registry
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute Docker tags
+        id: docker_tags
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAGS="ghcr.io/aliheidari3650-arch/turbo-vpn:${{ github.ref_name }}"
+            if [ "${{ github.event.release.prerelease }}" != "true" ]; then
+              TAGS="${TAGS}"$'\n'"ghcr.io/aliheidari3650-arch/turbo-vpn:latest"
+            fi
+          else
+            TAGS="ghcr.io/aliheidari3650-arch/turbo-vpn:test"
+          fi
+          {
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         name: Build and push
         with:
-          push: true
+          push: ${{ github.event_name == 'release' }}
           provenance: mode=max
           sbom: true
           platforms: linux/amd64,linux/arm64
           build-args: |
             FEATURES=jemalloc,offload
-          tags: |
-            ghcr.io/aliheidari3650-arch/turbo-vpn:${{ github.ref_name }}
-            ghcr.io/aliheidari3650-arch/turbo-vpn:latest
+          tags: ${{ steps.docker_tags.outputs.tags }}

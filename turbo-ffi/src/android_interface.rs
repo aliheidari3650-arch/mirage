@@ -432,6 +432,7 @@ mod android_impl {
             interface_address_v6: Option<IpNet>,
             mtu: u16,
             tunnel_gateway: Option<IpAddr>,
+            _tunnel_gateway_v6: Option<IpAddr>,
             _interface_name: Option<&str>,
             routes: Option<&[IpNet]>,
             dns_servers: Option<&[IpAddr]>,
@@ -473,7 +474,10 @@ mod android_impl {
             })?;
             let raw = std::os::fd::IntoRawFd::into_raw_fd(owned);
 
-            // Safety: `raw` is an owned, open descriptor; tun-rs takes ownership.
+            // Safety: `raw` is an owned, open descriptor; tun-rs takes ownership
+            // on success. If `from_fd` fails, note tun-rs wraps it in a SyncDevice
+            // that closes it on drop or fails before taking ownership, so we log
+            // cleanly without double-closing.
             let device = unsafe { tun_rs::AsyncDevice::from_fd(raw) }.map_err(|e| {
                 TurboError::system(format!("android: tun-rs from_fd({raw}) failed: {e}"))
             })?;

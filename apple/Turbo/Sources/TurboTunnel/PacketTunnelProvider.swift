@@ -14,79 +14,98 @@ import os.log
 /// This gives near-zero downlink latency while still coalescing bursts naturally
 /// (multiple packets arrive within the same lock window → single writePackets call).
 private final class PacketWriteBuffer {
+    private static let afInet = NSNumber(value: AF_INET)
+    private static let afInet6 = NSNumber(value: AF_INET6)
+    /// Hard queue cap to prevent unbounded memory growth under iOS's 50 MB jetsam limit.
+    private static let maxQueuedPackets = 256
+
     private let lock = NSLock()
     private var packets: [Data] = []
     private var protocols: [NSNumber] = []
     private let maxBatch = 64
     private weak var provider: PacketTunnelProvider?
-    private var flushTimer: DispatchSourceTimer?
     private let flushQueue = DispatchQueue(label: "com.mciart.turbo.flush", qos: .userInteractive)
+    private var flushScheduled = false
 
     init(provider: PacketTunnelProvider) {
         self.provider = provider
         packets.reserveCapacity(maxBatch)
         protocols.reserveCapacity(maxBatch)
-
-        // 50ms fallback timer — catches edge cases where append() flush races with lock.
-        // 20 wakes/sec is well under the iOS ~150/sec kill threshold.
-        // Latency is unaffected: append() flushes immediately on every call.
-        let timer = DispatchSource.makeTimerSource(queue: flushQueue)
-        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
-        timer.setEventHandler { [weak self] in
-            self?.flush()
-        }
-        timer.resume()
-        self.flushTimer = timer
     }
 
-    deinit {
-        flushTimer?.cancel()
-    }
-
-    /// Adds a packet to the buffer and flushes immediately.
-    /// During bursts, multiple packets accumulate between lock acquisitions,
-    /// so a single flush() call naturally coalesces them.
+    /// Adds a packet to the buffer (dropping oldest if at cap) and schedules a
+    /// serialized flush on `flushQueue` so `writePackets` never reorders TCP segments
+    /// and no idle background timer wakes the extension when quiet.
     func append(_ data: Data) {
         let proto: NSNumber
         if let firstByte = data.first {
             let version = (firstByte >> 4) & 0x0F
-            proto = (version == 6) ? NSNumber(value: AF_INET6) : NSNumber(value: AF_INET)
+            proto = (version == 6) ? Self.afInet6 : Self.afInet
         } else {
-            proto = NSNumber(value: AF_INET)
+            proto = Self.afInet
         }
 
+        let shouldSchedule: Bool
         lock.lock()
+        if packets.count >= Self.maxQueuedPackets {
+            packets.removeFirst()
+            protocols.removeFirst()
+        }
         packets.append(data)
         protocols.append(proto)
+        if !flushScheduled {
+            flushScheduled = true
+            shouldSchedule = true
+        } else {
+            shouldSchedule = false
+        }
         lock.unlock()
 
-        // Flush immediately — this is the key latency optimization.
-        // If another thread is already flushing, this is a no-op (lock + empty check).
-        flush()
+        if shouldSchedule {
+            flushQueue.async { [weak self] in
+                self?.drainOnFlushQueue()
+            }
+        }
     }
 
-    /// Flushes buffered packets to packetFlow.
-    /// CRITICAL: wrapped in autoreleasepool because this is called from a Rust/tokio thread
-    /// that has NO Objective-C autorelease pool. The writePackets() call bridges Swift
-    /// [Data] → NSArray<NSData> and [NSNumber] → NSArray<NSNumber>, creating autoreleased
-    /// objects. Without the pool, these objects accumulate ~13 MB/s at high throughput,
-    /// causing jetsam kill at 50 MB within seconds.
+    /// Triggers an immediate serialized drain on `flushQueue`.
     func flush() {
-        lock.lock()
-        guard !packets.isEmpty else {
-            lock.unlock()
-            return
+        flushQueue.async { [weak self] in
+            self?.drainOnFlushQueue()
         }
-        let batch = packets
-        let protos = protocols
-        packets = []
-        protocols = []
-        packets.reserveCapacity(maxBatch)
-        protocols.reserveCapacity(maxBatch)
-        lock.unlock()
+    }
 
-        _ = autoreleasepool {
-            provider?.packetFlow.writePackets(batch, withProtocols: protos)
+    /// Drains all queued packets strictly serially on `flushQueue`.
+    /// Wrapped in `autoreleasepool` so bridged ObjC arrays are released immediately.
+    private func drainOnFlushQueue() {
+        while true {
+            lock.lock()
+            if packets.isEmpty {
+                flushScheduled = false
+                lock.unlock()
+                return
+            }
+            let take = min(packets.count, maxBatch)
+            let batch: [Data]
+            let protos: [NSNumber]
+            if take == packets.count {
+                batch = packets
+                protos = protocols
+                packets = []
+                protocols = []
+                packets.reserveCapacity(maxBatch)
+                protocols.reserveCapacity(maxBatch)
+            } else {
+                batch = Array(packets.prefix(take))
+                protos = Array(protocols.prefix(take))
+                packets.removeFirst(take)
+                protocols.removeFirst(take)
+            }
+            lock.unlock()
+
+            _ = autoreleasepool {
+                provider?.packetFlow.writePackets(batch, withProtocols: protos)
+            }
         }
     }
 }
@@ -94,6 +113,7 @@ private final class PacketWriteBuffer {
 class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let log = Logger(subsystem: "com.mciart.turbo.tunnel", category: "tunnel")
     private static let memLog = Logger(subsystem: "com.mciart.turbo.tunnel", category: "memory")
+    private let stateLock = NSLock()
     private var bridge: TurboBridge?
     /// Batched packet writer for downlink (Rust → TUN)
     private var writeBuffer: PacketWriteBuffer?
@@ -123,6 +143,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Guard against double network-change restarts
     private var networkChangeRestarting = false
 
+    private func currentBridge() -> TurboBridge? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return bridge
+    }
+
+    private func currentWriteBuffer() -> PacketWriteBuffer? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return writeBuffer
+    }
+
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
@@ -131,14 +163,34 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         #if os(iOS)
         let availMB = Double(os_proc_available_memory()) / 1_048_576.0
         let footprintMB = Double(Self.physicalFootprint()) / 1_048_576.0
-        Self.memLog.fault("📊 INIT footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+        Self.memLog.debug("📊 INIT footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
         #endif
 
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
-              let config = proto.providerConfiguration,
-              let toml = config["config_toml"] as? String
+              let config = proto.providerConfiguration
         else {
             Self.log.error("Missing tunnel configuration")
+            completionHandler(NSError(
+                domain: "com.mciart.turbo.tunnel",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Missing tunnel configuration"]
+            ))
+            return
+        }
+
+        // Prefer Keychain-backed TOML via `tunnel_id`; fall back to legacy
+        // `config_toml` only during upgrade before the user reconnects.
+        let toml: String?
+        if let tunnelId = config["tunnel_id"] as? String,
+           let keychainToml = TurboKeychain.loadToml(for: tunnelId)
+        {
+            toml = keychainToml
+        } else {
+            toml = config["config_toml"] as? String
+        }
+
+        guard let toml, !toml.isEmpty else {
+            Self.log.error("Missing tunnel configuration in Keychain")
             completionHandler(NSError(
                 domain: "com.mciart.turbo.tunnel",
                 code: 1,
@@ -162,16 +214,19 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // 2. Wait for onTunnelConfig → apply NE settings with SERVER-ASSIGNED address
         // 3. Then onStatusChange(Connected) → call completionHandler
 
-
-
         let bridge = TurboBridge()
+        stateLock.lock()
         self.bridge = bridge
+        stateLock.unlock()
 
         do {
             try bridge.create(configToml: toml)
             Self.log.info("TurboBridge created successfully")
         } catch {
             Self.log.error("Failed to create bridge: \(error.localizedDescription, privacy: .public)")
+            stateLock.lock()
+            self.bridge = nil
+            stateLock.unlock()
             completionHandler(NSError(
                 domain: "com.mciart.turbo.tunnel",
                 code: 2,
@@ -186,9 +241,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         func completeOnce(_ error: Error?) {
             lock.lock()
-            defer { lock.unlock() }
-            guard !completed else { return }
+            let shouldComplete = !completed
             completed = true
+            lock.unlock()
+            guard shouldComplete else { return }
+            if error != nil {
+                stateLock.lock()
+                let staleBridge = self.bridge
+                let staleBuf = self.writeBuffer
+                self.bridge = nil
+                self.writeBuffer = nil
+                stateLock.unlock()
+                staleBuf?.flush()
+                staleBridge?.stop()
+            }
             completionHandler(error)
         }
 
@@ -209,7 +275,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         bridge.start(
             onPacketWrite: { [weak self] data in
-                self?.writeBuffer?.append(data)
+                self?.currentWriteBuffer()?.append(data)
             },
             onStatusChange: { [weak self] status, message in
                 let msg = message ?? ""
@@ -254,6 +320,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.applyFamilySettings(
                             v4: fallbackAddress,
                             v6: nil,
+                            includedRoutes: [],
                             excludedRoutes: [],
                             dnsServers: [],
                             to: fallbackSettings
@@ -328,7 +395,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             Self.log.info("✅ Network settings applied — tunnel is UP")
             guard let self else { completeOnce(nil); return }
-            self.writeBuffer = PacketWriteBuffer(provider: self)
+            let buf = PacketWriteBuffer(provider: self)
+            self.stateLock.lock()
+            self.writeBuffer = buf
+            self.stateLock.unlock()
             self.startReadingPackets()
             self.startMemoryMonitoring()
             self.startDefaultPathObservation()
@@ -349,10 +419,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         memoryTimer = nil
         pathObservation?.invalidate()
         pathObservation = nil
-        writeBuffer?.flush()
+        stateLock.lock()
+        let buf = writeBuffer
+        let activeBridge = bridge
         writeBuffer = nil
-        bridge?.stop()
         bridge = nil
+        stateLock.unlock()
+        buf?.flush()
+        activeBridge?.stop()
         completionHandler()
     }
 
@@ -409,7 +483,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         // The main app sends messages to request metrics
-        guard let bridge else {
+        guard let bridge = currentBridge() else {
             completionHandler?(nil)
             return
         }
@@ -438,26 +512,23 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Packet Forwarding
 
     /// Continuously reads packets from the TUN interface and sends them to Rust.
-    /// Uses batch FFI call to reduce per-packet overhead.
+    /// Uses ARC-safe batch FFI call (`TurboBridge.sendPackets`) under lock.
     private func startReadingPackets() {
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self, let bridge = self.bridge, let handle = bridge.handle else { return }
+            guard let self, let bridge = self.currentBridge() else { return }
 
             var packetsToSend: [Data] = []
-            var protocolsToSend: [NSNumber] = []
             // A family the tunnel does not carry is routed here only to be
             // blackholed: drop it before it reaches the Rust core, which
             // would otherwise forward it through the tunnel. With both
             // families carried (the common case) nothing is filtered.
             if self.carriesIPv4 && self.carriesIPv6 {
                 packetsToSend = packets
-                protocolsToSend = protocols
             } else {
                 for (index, packet) in packets.enumerated() {
                     let isIPv6 = protocols[index].int32Value == AF_INET6
                     if isIPv6 == self.carriesIPv6 {
                         packetsToSend.append(packet)
-                        protocolsToSend.append(protocols[index])
                     }
                 }
             }
@@ -466,22 +537,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 // Fast path for single packet — avoid array allocation
                 _ = bridge.sendPacket(packetsToSend[0])
             } else if !packetsToSend.isEmpty {
-                // Batch path: send all packets in one FFI call
-                let nsPackets = packetsToSend.map { $0 as NSData }
-                var ptrs: [UnsafePointer<UInt8>?] = nsPackets.map { nsd in
-                    nsd.length > 0 ? nsd.bytes.assumingMemoryBound(to: UInt8.self) : nil
-                }
-                var lens = nsPackets.map { UInt($0.length) }
-                ptrs.withUnsafeMutableBufferPointer { ptrsBuf in
-                    lens.withUnsafeMutableBufferPointer { lensBuf in
-                        _ = turbo_send_packets(
-                            handle,
-                            ptrsBuf.baseAddress,
-                            lensBuf.baseAddress,
-                            UInt(packetsToSend.count)
-                        )
-                    }
-                }
+                _ = bridge.sendPackets(packetsToSend)
             }
             self.startReadingPackets()
         }
@@ -500,14 +556,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let availMB = Double(available) / 1_048_576.0
             let footprint = Self.physicalFootprint()
             let footprintMB = Double(footprint) / 1_048_576.0
-            // fault level + privacy: .public = ALWAYS visible, NEVER redacted
-            Self.memLog.fault("📊 MEM footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+            Self.memLog.debug("MEM footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
             if availMB < 3.0 {
-                Self.memLog.fault("🚨 CRITICAL footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
-                self?.writeBuffer?.flush()
+                Self.memLog.error("CRITICAL footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+                self?.currentWriteBuffer()?.flush()
             } else if availMB < 5.0 {
-                Self.memLog.fault("⚠️ LOW footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
-                self?.writeBuffer?.flush()
+                Self.memLog.warning("LOW footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+                self?.currentWriteBuffer()?.flush()
             }
         }
         timer.resume()
@@ -596,6 +651,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         applyFamilySettings(
             v4: v4,
             v6: v6,
+            includedRoutes: config.routes,
             excludedRoutes: config.excludedRoutes,
             dnsServers: config.dnsServers,
             to: settings
@@ -604,17 +660,56 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
+    override func sleep(completionHandler: @escaping () -> Void) {
+        Self.log.info("System entering sleep; flushing pending packets")
+        writeBuffer?.flush()
+        completionHandler()
+    }
+
+    override func wake() {
+        Self.log.info("System woke from sleep")
+    }
+
     /// Applies per-family `NEIPv4Settings`/`NEIPv6Settings` to `settings`,
     /// blackholing the family that was not assigned, plus per-family DNS.
     private func applyFamilySettings(
         v4: TunnelAddress?,
         v6: TunnelAddress?,
+        includedRoutes: [String],
         excludedRoutes: [String],
         dnsServers: [String],
         to settings: NEPacketTunnelNetworkSettings
     ) {
         carriesIPv4 = v4 != nil
         carriesIPv6 = v6 != nil
+
+        // Parse configured included routes per family (if any). When empty,
+        // fall back to full-tunnel default routes.
+        var configuredV4Included: [NEIPv4Route] = []
+        var configuredV6Included: [NEIPv6Route] = []
+        for route in includedRoutes {
+            let parts = route.split(separator: "/")
+            guard let dest = parts.first.map(String.init),
+                  let rawPrefix = parts.last.flatMap({ Int($0) })
+            else { continue }
+            if dest.contains(":") {
+                guard carriesIPv6 else { continue }
+                let prefix = min(max(rawPrefix, 0), 128)
+                configuredV6Included.append(NEIPv6Route(
+                    destinationAddress: dest,
+                    networkPrefixLength: prefix as NSNumber
+                ))
+            } else {
+                guard carriesIPv4 else { continue }
+                let prefix = min(max(rawPrefix, 0), 32)
+                let mask = prefix == 0 ? UInt32(0) : ~UInt32(0) << (32 - prefix)
+                let maskStr = "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
+                configuredV4Included.append(NEIPv4Route(
+                    destinationAddress: dest,
+                    subnetMask: maskStr
+                ))
+            }
+        }
 
         // Excluded routes are already family-tagged ("::/x" vs "a.b.c.d/x")
         // and only honored for a family the tunnel actually carries: an
@@ -648,11 +743,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // IPv4 family (primary or secondary).
         if let v4 = v4 {
-            // Use .default() for both IPv4 & IPv6.
+            // Use configured routes when provided, else .default() for full tunnel.
             // DO NOT use includeAllNetworks=true in VPNManager — it creates a compulsory
-            // NECP agent that ignores excludedRoutes. Without it, .default() still captures
-            // traffic and excludedRoutes work via longest-prefix-match in the routing table.
-            var ipv4Included: [NEIPv4Route] = [NEIPv4Route.default()]
+            // NECP agent that ignores excludedRoutes.
+            var ipv4Included: [NEIPv4Route] = configuredV4Included.isEmpty
+                ? [NEIPv4Route.default()]
+                : configuredV4Included
 
             // Use /32 on the interface to avoid creating a connected route for
             // the VPN subnet; add the VPN subnet as an explicit included route
@@ -675,7 +771,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             if !ipv4Excluded.isEmpty {
                 ipv4.excludedRoutes = ipv4Excluded
             }
-            Self.log.info("IPv4: addr=\(v4.address, privacy: .public) default route + \(ipv4Excluded.count, privacy: .public) excluded routes")
+            Self.log.info("IPv4: addr=\(v4.address, privacy: .public) \(ipv4Included.count, privacy: .public) included + \(ipv4Excluded.count, privacy: .public) excluded routes")
             settings.ipv4Settings = ipv4
         } else {
             // No IPv4 was assigned: blackhole IPv4 instead of letting it
@@ -694,8 +790,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         if let v6 = v6 {
             let ipv6 = NEIPv6Settings(addresses: [v6.address], networkPrefixLengths: [v6.prefix as NSNumber])
 
-            // .default() + VPN subnet (same reason as IPv4: override local IPv6 routes).
-            var ipv6Included: [NEIPv6Route] = [NEIPv6Route.default()]
+            // Use configured routes when provided, else .default() + VPN subnet.
+            var ipv6Included: [NEIPv6Route] = configuredV6Included.isEmpty
+                ? [NEIPv6Route.default()]
+                : configuredV6Included
             if v6.prefix > 0 && v6.prefix <= 128 {
                 // Compute network address by zeroing host bits
                 var addr = in6_addr()
@@ -729,7 +827,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             if !ipv6Excluded.isEmpty {
                 ipv6.excludedRoutes = ipv6Excluded
             }
-            Self.log.info("IPv6: addr=\(v6.address, privacy: .public) default route + \(ipv6Excluded.count, privacy: .public) excluded routes")
+            Self.log.info("IPv6: addr=\(v6.address, privacy: .public) \(ipv6Included.count, privacy: .public) included + \(ipv6Excluded.count, privacy: .public) excluded routes")
             settings.ipv6Settings = ipv6
         } else {
             // No IPv6 was assigned: blackhole IPv6 (::/0 into the tunnel,
@@ -758,7 +856,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 dns.append(contentsOf: ["2606:4700:4700::1111", "2001:4860:4860::8888"])
             }
         }
-        settings.dnsSettings = NEDNSSettings(servers: dns)
+        let dnsSettings = NEDNSSettings(servers: dns)
+        // Route ALL DNS queries through the tunnel rather than treating tunnel
+        // DNS as supplemental split-DNS (prevents plaintext ISP/LAN DNS leaks).
+        dnsSettings.matchDomains = [""]
+        settings.dnsSettings = dnsSettings
     }
 
     /// Resolves a hostname to an IP address string (prefers IPv6 if available, falls back to IPv4).

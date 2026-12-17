@@ -37,6 +37,7 @@ pub async fn run_connection_relay<R, W>(
     _remote_addr: SocketAddr,
     username: String,
     client_address: IpNet,
+    client_address_v6: Option<IpNet>,
     egress_queue: Option<Receiver<Bytes>>,
     ingress_queue: Sender<Packet>,
     obfuscation: ObfuscationConfig,
@@ -48,9 +49,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     debug!(
-        "Starting relay for user '{}' with client address {} (has_egress={})",
+        "Starting relay for user '{}' with client address {} (v6={:?}, has_egress={})",
         username,
         client_address.addr(),
+        client_address_v6.map(|a| a.addr()),
         egress_queue.is_some()
     );
 
@@ -150,30 +152,38 @@ where
         }
     } // end if let Some(egress_queue)
 
-    // 3. Spawn Incoming (Reader)
+    // 3. Spawn Incoming (Reader) with strict source IP validation
     tasks.push(tokio::spawn(process_incoming_data(
         framed_reader,
         ingress_queue,
         receive_activity,
+        client_address.addr(),
+        client_address_v6.map(|a| a.addr()),
     )));
 
     // Wait for either task to complete
-    let result = tasks
-        .next()
-        .await
-        .expect("tasks is not empty")
-        .expect("task is joinable");
+    let result = match tasks.next().await {
+        Some(Ok(res)) => res,
+        Some(Err(join_err)) => Err(TurboError::system(format!(
+            "Relay task panicked: {join_err}"
+        ))),
+        None => Ok(()),
+    };
 
     let _ = abort_all(tasks).await;
 
     result
 }
 
-/// Processes incoming data and sends it to the TUN interface queue.
+/// Processes incoming data, verifies the packet's source IP matches the
+/// session's assigned IP(s) (preventing spoofing and client-isolation bypass),
+/// and forwards valid packets to the TUN interface queue.
 async fn process_incoming_data<R>(
     mut reader: FramedReader<R>,
     ingress_queue: Sender<Packet>,
     receive_activity: Arc<AtomicBool>,
+    allowed_primary: std::net::IpAddr,
+    allowed_secondary: Option<std::net::IpAddr>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -181,8 +191,23 @@ where
     loop {
         // FramedReader handles length & type parsing (discards padding transparently)
         let packet_bytes = reader.recv_packet().await?;
+        let packet: Packet = Bytes::from(packet_bytes).into();
+        let src_ip = match packet.source() {
+            Ok(ip) => ip,
+            Err(e) => {
+                tracing::warn!("Dropping malformed packet from client {allowed_primary}: {e}");
+                continue;
+            }
+        };
+        let src_allowed = src_ip == allowed_primary || allowed_secondary == Some(src_ip);
+        if !src_allowed {
+            tracing::warn!(
+                "Dropping spoofed packet: source IP {src_ip} does not match assigned ({allowed_primary}, {allowed_secondary:?})"
+            );
+            continue;
+        }
         // Signal to outbound jitter sender that we're receiving data
         receive_activity.store(true, Ordering::Relaxed);
-        ingress_queue.send(Bytes::from(packet_bytes).into()).await?;
+        ingress_queue.send(packet).await?;
     }
 }

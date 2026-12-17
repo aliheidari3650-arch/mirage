@@ -152,17 +152,22 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead> {
         .next()
         .filter(|line| !line.is_empty())
         .ok_or_else(|| TurboError::system("HTTP request line is missing"))?;
-    let mut request_parts = request_line.split_whitespace();
+    let mut request_parts = request_line.split(' ');
     let method = request_parts
         .next()
-        .ok_or_else(|| TurboError::system("HTTP request method is missing"))?;
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-'))
+        .ok_or_else(|| TurboError::system("HTTP request method is missing or invalid"))?;
     let target = request_parts
         .next()
-        .filter(|target| !target.is_empty())
-        .ok_or_else(|| TurboError::system("HTTP request target is missing"))?;
+        .filter(|target| !target.is_empty() && !target.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| TurboError::system("HTTP request target is missing or invalid"))?;
     let version = request_parts
         .next()
-        .filter(|version| version.starts_with("HTTP/"))
+        .filter(|version| {
+            version.starts_with("HTTP/")
+                && version.len() >= 6
+                && !version.bytes().any(|b| b.is_ascii_control())
+        })
         .ok_or_else(|| TurboError::system("HTTP request version is missing or invalid"))?;
     if request_parts.next().is_some() {
         return Err(TurboError::system("invalid HTTP request line"));
@@ -262,7 +267,7 @@ fn fallback_content_type_is_valid(content_type: &str) -> bool {
 /// Fails closed (renders nothing) when the configured `content_type`
 /// contains CR/LF or other control characters; the offending value is never
 /// echoed into the error.
-fn render_fallback(cfg: &FallbackConfig) -> Result<Vec<u8>> {
+pub(crate) fn render_fallback(cfg: &FallbackConfig) -> Result<Vec<u8>> {
     if !fallback_content_type_is_valid(&cfg.content_type) {
         return Err(TurboError::system(
             "fallback content_type contains CR/LF or other control characters",

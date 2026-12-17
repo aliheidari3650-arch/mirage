@@ -67,6 +67,65 @@ fn load_entry_config(entry: &mut ConfigEntry, validate: bool) {
     }
 }
 
+/// Atomically writes a configuration file with private permissions (`0600` on
+/// Unix, refusing symlinks via `create_new`) so credentials are never exposed
+/// with default `0644` umask or left half-written on crash.
+fn write_config_file_secure(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+
+    // Refuse to overwrite a symlink target directly.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to write symlink config path {}", path.display()),
+            ));
+        }
+    }
+
+    let mut rand_bytes = [0u8; 12];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut rand_bytes);
+    let suffix = hex::encode(rand_bytes);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{suffix}"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
 /// Writes `updated` to `path`, runs `verify`, and restores `original` when
 /// verification fails.
 ///
@@ -78,12 +137,13 @@ fn write_and_verify(
     updated: &str,
     verify: impl FnOnce(&Path) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
-    fs::write(path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    write_config_file_secure(path, updated)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
 
     match verify(path) {
         Ok(()) => Ok(()),
         Err(e) => {
-            fs::write(path, original).map_err(|restore| {
+            write_config_file_secure(path, original).map_err(|restore| {
                 format!(
                     "{e}; additionally failed to restore {}: {restore}",
                     path.display()
@@ -176,40 +236,67 @@ impl TurboGui {
 
         // Validate the new name
         if let Err(e) = validation::validate_config_name(&new_name) {
+            entry.config.name = old_key.clone();
             entry.state = ConfigState::Error { error: e.into() };
             self.configs.insert(old_key.clone(), entry);
             self.selected_config = Some(old_key);
             return Task::none();
         }
 
-        // Perform the file rename
+        // Reject overwriting another existing config (case-insensitive check for
+        // non-case-only renames so we don't clobber another profile).
+        let is_case_only = new_name.eq_ignore_ascii_case(&old_key);
+        if !is_case_only
+            && self
+                .configs
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&new_name))
+        {
+            entry.config.name = old_key.clone();
+            entry.state = ConfigState::Error {
+                error: turbo::TurboError::config_error(format!(
+                    "Configuration '{}' already exists",
+                    new_name
+                ))
+                .into(),
+            };
+            self.configs.insert(old_key.clone(), entry);
+            self.selected_config = Some(old_key);
+            return Task::none();
+        }
+
+        // Perform atomic filesystem rename (preserves permissions and handles
+        // case-only renames on case-insensitive macOS/Windows filesystems safely).
         let old_path = entry.config.path.clone();
         let new_path = self.config_dir.join(format!("{}.toml", new_name));
 
-        // Read current content and write to new path
-        match fs::read_to_string(&old_path) {
-            Ok(content) => {
-                if let Err(e) = fs::write(&new_path, &content) {
-                    error!("Failed to save config file: {}", e);
-                    self.configs.insert(old_key.clone(), entry);
-                    self.selected_config = Some(old_key);
-                    return Task::none();
-                }
-                info!("Config file saved: {}", new_path.display());
-            }
-            Err(e) => {
-                error!("Failed to read config file: {}", e);
-                self.configs.insert(old_key.clone(), entry);
-                self.selected_config = Some(old_key);
-                return Task::none();
-            }
+        if !is_case_only && new_path.exists() {
+            entry.config.name = old_key.clone();
+            entry.state = ConfigState::Error {
+                error: turbo::TurboError::config_error(format!(
+                    "Config file already exists: {}",
+                    new_path.display()
+                ))
+                .into(),
+            };
+            self.configs.insert(old_key.clone(), entry);
+            self.selected_config = Some(old_key);
+            return Task::none();
         }
 
-        // Remove old config file
-        match fs::remove_file(&old_path) {
-            Ok(_) => info!("Old config file removed: {}", old_path.display()),
-            Err(e) => error!("Failed to remove old config file: {}", e),
+        if let Err(e) = fs::rename(&old_path, &new_path) {
+            error!("Failed to rename config file: {}", e);
+            entry.config.name = old_key.clone();
+            self.configs.insert(old_key.clone(), entry);
+            self.selected_config = Some(old_key);
+            return Task::none();
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o600));
+        }
+        info!("Config file renamed to: {}", new_path.display());
 
         // Update the entry with new path
         entry.config.path = new_path;
@@ -264,8 +351,8 @@ impl TurboGui {
         let template_content = CLIENT_CONFIG_TEMPLATE;
         let config_path = self.config_dir.join(format!("{}.toml", new_config_name));
 
-        // Save to disk
-        match fs::write(&config_path, template_content) {
+        // Save to disk atomically with 0600 permissions
+        match write_config_file_secure(&config_path, template_content) {
             Ok(_) => {
                 info!("Config file saved: {}", config_path.display());
             }
@@ -393,16 +480,8 @@ impl TurboGui {
         Task::none()
     }
 
-    /// Saves changes from the editor and closes the modal.
+    /// Saves changes from the editor and closes the modal (keeps editor open on I/O failure).
     pub fn handle_save_editor(&mut self) -> Task<Message> {
-        let editor_state = match self.editor_state.take() {
-            Some(state) => state,
-            None => {
-                error!("No editor state to save");
-                return Task::none();
-            }
-        };
-
         let Some(ref config_name) = self.selected_config else {
             error!("No configuration selected");
             return Task::none();
@@ -413,12 +492,18 @@ impl TurboGui {
             return Task::none();
         };
 
-        let config_content = editor_state.content.text();
+        let Some(editor_state) = self.editor_state.as_ref() else {
+            error!("No editor state to save");
+            return Task::none();
+        };
 
-        // Save to disk
-        match fs::write(&entry.config.path, &config_content) {
+        let config_content = zeroize::Zeroizing::new(editor_state.content.text());
+
+        // Save to disk atomically with 0600 permissions
+        match write_config_file_secure(&entry.config.path, &config_content) {
             Ok(_) => {
                 info!("Config file saved: {}", entry.config.path.display());
+                self.editor_state = None;
 
                 // Load with Turbo's real loader and validate, surfacing the
                 // exact error (secrets are never included in the message).
@@ -426,6 +511,7 @@ impl TurboGui {
             }
             Err(e) => {
                 error!("Failed to save config file: {}", e);
+                entry.parse_error = Some(format!("Failed to save config file: {e}"));
             }
         }
 

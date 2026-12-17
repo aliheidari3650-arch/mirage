@@ -10,8 +10,8 @@ use turbo::{Result, TurboError};
 
 use super::types::TurboInstance;
 use crate::ipc::{
-    get_ipc_socket_path, get_log_file_path, ConnectionMetrics, ConnectionStatus, IpcMessage,
-    IpcServer,
+    get_log_file_path, get_session_ipc_socket_path, ConnectionMetrics, ConnectionStatus,
+    IpcMessage, IpcServer,
 };
 use crate::validation;
 
@@ -46,7 +46,7 @@ impl TurboInstance {
         validation::validate_instance_name(&name)?;
         info!("Starting client daemon process for: {}", name);
 
-        let socket_path = get_ipc_socket_path(&name);
+        let socket_path = get_session_ipc_socket_path(&name);
         let log_path = get_log_file_path(&name);
         let ipc_server = IpcServer::new(&socket_path)?;
 

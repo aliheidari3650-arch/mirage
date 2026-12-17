@@ -65,18 +65,34 @@ pub(crate) enum AndroidStartOutcome {
 
 /// Internal state managed by the FFI handle.
 pub struct TurboRuntime {
-    /// Tokio runtime (owned, single instance per handle)
-    runtime: Runtime,
+    /// Tokio runtime (owned, single instance per handle; wrapped in Option so
+    /// Drop can safely call `shutdown_background()` if dropped inside a Tokio thread).
+    runtime: Option<Runtime>,
     /// Parsed client configuration
     config: ClientConfig,
     /// Current connection status
     status: Arc<std::sync::atomic::AtomicU8>,
-    /// Shutdown signal sender
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    /// Channel to send packets from Swift → Rust (into the tunnel)
-    packet_tx: Option<mpsc::Sender<bytes::Bytes>>,
+    /// Shutdown signal sender (synchronized so `stop()` can safely take `&self`)
+    shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// Channel to send packets from Swift → Rust (synchronized for lock-free
+    /// concurrent reads vs `stop()` teardown without `&mut` aliasing UB)
+    packet_tx: std::sync::RwLock<Option<mpsc::Sender<bytes::Bytes>>>,
     /// Metrics counters
     pub(crate) metrics: Arc<TurboMetricsInner>,
+}
+
+impl Drop for TurboRuntime {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(rt) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Dropping a Runtime synchronously inside a Tokio worker panics.
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 /// Atomic metrics counters (lock-free, shared between Rust tasks and FFI reads).
@@ -160,13 +176,13 @@ impl TurboRuntime {
         #[cfg(not(target_os = "ios"))]
         let runtime = Runtime::new().map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
         Ok(Self {
-            runtime,
+            runtime: Some(runtime),
             config,
             status: Arc::new(std::sync::atomic::AtomicU8::new(
                 TurboStatus::Disconnected as u8,
             )),
-            shutdown_tx: None,
-            packet_tx: None,
+            shutdown_tx: std::sync::Mutex::new(None),
+            packet_tx: std::sync::RwLock::new(None),
             metrics: Arc::new(TurboMetricsInner::default()),
         })
     }
@@ -209,7 +225,7 @@ impl TurboRuntime {
     /// C ABI entry point for the Apple platforms. Android uses the JNI layer
     /// ([`TurboRuntime::start_android`]); the C start is rejected there.
     pub fn start(
-        &mut self,
+        &self,
         write_cb: TurboPacketWriteCallback,
         status_cb: TurboStatusCallback,
         tunnel_config_cb: TurboTunnelConfigCallback,
@@ -237,7 +253,7 @@ impl TurboRuntime {
     /// Status changes are reported via the `status_cb` callback.
     #[cfg(not(target_os = "android"))]
     fn start_apple(
-        &mut self,
+        &self,
         write_cb: TurboPacketWriteCallback,
         status_cb: TurboStatusCallback,
         tunnel_config_cb: TurboTunnelConfigCallback,
@@ -269,13 +285,13 @@ impl TurboRuntime {
 
         // Create the shutdown channel
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        self.shutdown_tx = Some(shutdown_tx);
+        *self.shutdown_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(shutdown_tx);
 
         // Create the packet channel (Swift → Rust)
         // iOS: smaller buffer to stay under 50MB jetsam limit
         let channel_size = if cfg!(target_os = "ios") { 32 } else { 256 };
         let (packet_tx, packet_rx) = mpsc::channel::<bytes::Bytes>(channel_size);
-        self.packet_tx = Some(packet_tx);
+        *self.packet_tx.write().unwrap_or_else(|p| p.into_inner()) = Some(packet_tx);
 
         // Update status to Connecting
         self.status
@@ -302,6 +318,8 @@ impl TurboRuntime {
                 .collect(),
         }) {
             error!("turbo_start rejected: Apple interface init state is already set");
+            *self.shutdown_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.packet_tx.write().unwrap_or_else(|p| p.into_inner()) = None;
             self.status
                 .store(TurboStatus::Error as u8, Ordering::Relaxed);
             report_status(
@@ -320,7 +338,10 @@ impl TurboRuntime {
         // Wrap the context in SendPtr so it can cross the spawn boundary
         let ctx = SendPtr(context);
 
-        self.runtime.spawn(async move {
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
+        rt.spawn(async move {
             // Held for the whole connection; dropped (releasing the
             // process-global instance slot) when this task ends or is
             // cancelled with the runtime.
@@ -338,7 +359,7 @@ impl TurboRuntime {
             // Spawn a task to wait for the connection-ready signal
             let status_clone = status.clone();
             let ctx_clone = SendPtr(ctx.0);
-            tokio::spawn(async move {
+            let event_handle = tokio::spawn(async move {
                 if event_rx.await.is_ok() {
                     // Tunnel is up: start the uptime clock reported via
                     // turbo_get_metrics().uptime_seconds.
@@ -412,6 +433,12 @@ impl TurboRuntime {
                 .start::<AppleInterfaceIO, _>(Some(shutdown_future), Some(event_tx))
                 .await;
 
+            // Ensure the ready-event task finishes BEFORE emitting terminal
+            // status or dropping `_apple_guard`, so Connected/config_cb can
+            // never race after Disconnected/Error.
+            event_handle.abort();
+            let _ = event_handle.await;
+
             match result {
                 Ok(()) => {
                     info!("VPN connection ended normally");
@@ -447,7 +474,7 @@ impl TurboRuntime {
     /// JNI caller holds the per-handle lock and reports the outcome afterwards
     /// (Rust never upcalls while holding a handle lock).
     #[cfg(target_os = "android")]
-    pub(crate) fn start_android(&mut self, callbacks: AndroidCallbacks) -> AndroidStartOutcome {
+    pub(crate) fn start_android(&self, callbacks: AndroidCallbacks) -> AndroidStartOutcome {
         if self.status() != TurboStatus::Disconnected {
             return AndroidStartOutcome::Rejected(
                 "ERR_ANDROID: handle is not disconnected; destroy it and create a new handle",
@@ -466,7 +493,7 @@ impl TurboRuntime {
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        self.shutdown_tx = Some(shutdown_tx);
+        *self.shutdown_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(shutdown_tx);
 
         self.status
             .store(TurboStatus::Connecting as u8, Ordering::Relaxed);
@@ -479,6 +506,7 @@ impl TurboRuntime {
             excluded_routes: self.config.network.excluded_routes.clone(),
         }) {
             error!("nativeStart rejected: Android interface init state is already set");
+            *self.shutdown_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.status
                 .store(TurboStatus::Error as u8, Ordering::Relaxed);
             return AndroidStartOutcome::Rejected("ERR_ANDROID: Tunnel start already in progress");
@@ -489,7 +517,10 @@ impl TurboRuntime {
         let metrics_for_proto = self.metrics.clone();
         let metrics_for_uptime_clear = self.metrics.clone();
 
-        self.runtime.spawn(async move {
+        let Some(rt) = self.runtime.as_ref() else {
+            return AndroidStartOutcome::Rejected("Runtime already shut down");
+        };
+        rt.spawn(async move {
             // Held for the whole connection; releases the process-global slot.
             let _android_guard = android_guard;
             // First upcall of the task, so it is ordered before Connected.
@@ -505,7 +536,7 @@ impl TurboRuntime {
             // then Connected (Apple ordering).
             let status_clone = status.clone();
             let callbacks_for_event = callbacks.clone();
-            tokio::spawn(async move {
+            let event_handle = tokio::spawn(async move {
                 if event_rx.await.is_ok() {
                     if let Ok(mut start) = metrics_for_proto.start_time.lock() {
                         *start = Some(std::time::Instant::now());
@@ -527,6 +558,13 @@ impl TurboRuntime {
             let result = client
                 .start::<AndroidInterfaceIO, _>(Some(shutdown_future), Some(event_tx))
                 .await;
+
+            // Ensure the ready-event task finishes before emitting terminal
+            // status, and release the instance guard before invoking the final
+            // Kotlin callback so Kotlin can immediately start a new handle.
+            event_handle.abort();
+            let _ = event_handle.await;
+            drop(_android_guard);
 
             match result {
                 Ok(()) => {
@@ -553,11 +591,16 @@ impl TurboRuntime {
     }
 
     /// Stops the VPN connection.
-    pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
+    pub fn stop(&self) {
+        if let Some(tx) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             let _ = tx.send(());
         }
-        self.packet_tx = None;
+        *self.packet_tx.write().unwrap_or_else(|p| p.into_inner()) = None;
         self.status
             .store(TurboStatus::Disconnected as u8, Ordering::Relaxed);
 
@@ -569,7 +612,8 @@ impl TurboRuntime {
 
     /// Sends a packet from Swift into the Rust tunnel (TUN → Tunnel).
     pub fn write_packet(&self, data: &[u8]) -> bool {
-        if let Some(tx) = &self.packet_tx {
+        let guard = self.packet_tx.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = guard.as_ref() {
             tx.try_send(bytes::Bytes::copy_from_slice(data)).is_ok()
         } else {
             false
@@ -579,7 +623,8 @@ impl TurboRuntime {
     /// Sends multiple packets from Swift into the Rust tunnel in one batch.
     /// Returns the number of packets successfully queued.
     pub fn write_packets_batch(&self, packets: &[&[u8]]) -> usize {
-        if let Some(tx) = &self.packet_tx {
+        let guard = self.packet_tx.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = guard.as_ref() {
             let mut sent = 0;
             for pkt in packets {
                 if tx.try_send(bytes::Bytes::copy_from_slice(pkt)).is_ok() {

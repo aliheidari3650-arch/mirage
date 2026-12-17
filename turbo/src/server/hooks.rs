@@ -130,9 +130,14 @@ fn run_hook_with_timeout(interface_name: &str, cmd: &str, timeout: Duration, gra
     let expanded = cmd.replace("%i", interface_name);
     debug!("Executing hook: {}", expanded);
 
-    let mut command = Command::new("sh");
+    #[cfg(unix)]
+    let shell = "/bin/sh";
+    #[cfg(not(unix))]
+    let shell = "sh";
+    let mut command = Command::new(shell);
     command
         .args(["-c", &expanded])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Put the hook in its own process group so a timeout can kill the whole
@@ -225,8 +230,14 @@ fn kill_hook(child: &mut std::process::Child) {
     {
         // The child was started as a process-group leader, so a negative pid
         // signals the entire group (including grandchildren).
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        // Guard against pid <= 1 or > i32::MAX so we never pass 0 or -1 to kill().
+        let pid = child.id();
+        if pid > 1 && pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        } else {
+            let _ = child.kill();
         }
     }
     #[cfg(not(unix))]

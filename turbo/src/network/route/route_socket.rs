@@ -51,6 +51,11 @@ impl RouteSocket {
             return Err(io::Error::last_os_error());
         }
         let sock = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        // Prevent route socket inheritance across child hook execs.
+        let rc = unsafe { libc::fcntl(sock.0.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
         // A reply that never arrives must not block the caller forever.
         sock.set_recv_timeout(RECV_TIMEOUT)?;
         Ok(sock)
@@ -101,16 +106,15 @@ impl RouteSocket {
 // ─── Message Builder ──────────────────────────────────────────────────
 
 /// Copies the rt_msghdr out of the start of `buf`. Byte buffers carry no
-/// alignment guarantee, so this reads unaligned. The caller has checked
-/// `buf.len() >= size_of::<rt_msghdr>()`.
+/// alignment guarantee, so this reads unaligned.
 fn read_hdr(buf: &[u8]) -> libc::rt_msghdr {
-    debug_assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
+    assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
     unsafe { ptr::read_unaligned(buf.as_ptr() as *const libc::rt_msghdr) }
 }
 
 /// Writes `hdr` over the start of `buf` (unaligned); see `read_hdr`.
 fn write_hdr(buf: &mut [u8], hdr: libc::rt_msghdr) {
-    debug_assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
+    assert!(buf.len() >= mem::size_of::<libc::rt_msghdr>());
     unsafe { ptr::write_unaligned(buf.as_mut_ptr() as *mut libc::rt_msghdr, hdr) }
 }
 

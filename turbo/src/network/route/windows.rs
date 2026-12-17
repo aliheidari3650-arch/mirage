@@ -516,7 +516,9 @@ fn existing_routes(network: &IpNet) -> Result<Vec<ExistingRoute>> {
         if entry_net.trunc() != target_net {
             continue;
         }
-        let Some(next_hop) = sockaddr_to_ip(&entry.NextHop) else {
+        let Some(next_hop) =
+            sockaddr_to_ip_with_family(&entry.NextHop, matches!(entry_net, IpNet::V6(_)))
+        else {
             return Err(RouteError::PlatformError {
                 message: format!("route {} has an unreadable next hop", entry_net),
             }
@@ -534,8 +536,10 @@ fn existing_routes(network: &IpNet) -> Result<Vec<ExistingRoute>> {
 pub fn get_gateway_for(target: IpAddr) -> Result<RouteTarget> {
     let (best_route, _) = best_route2_for_ip(target)?;
     let next_hop =
-        sockaddr_to_ip(&best_route.NextHop).ok_or_else(|| RouteError::PlatformError {
-            message: format!("best route for {} has an unreadable next hop", target),
+        sockaddr_to_ip_with_family(&best_route.NextHop, target.is_ipv6()).ok_or_else(|| {
+            RouteError::PlatformError {
+                message: format!("best route for {} has an unreadable next hop", target),
+            }
         })?;
 
     if next_hop.is_unspecified() {
@@ -624,6 +628,21 @@ fn sockaddr_to_ip(sockaddr: &SOCKADDR_INET) -> Option<IpAddr> {
             _ => None,
         }
     }
+}
+
+/// Like [`sockaddr_to_ip`], but treats `AF_UNSPEC` (0) as an unspecified
+/// on-link next hop (`0.0.0.0` or `::`) matching `prefer_v6`.
+fn sockaddr_to_ip_with_family(sockaddr: &SOCKADDR_INET, prefer_v6: bool) -> Option<IpAddr> {
+    unsafe {
+        if sockaddr.si_family == windows::Win32::Networking::WinSock::AF_UNSPEC {
+            return Some(if prefer_v6 {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            });
+        }
+    }
+    sockaddr_to_ip(sockaddr)
 }
 
 fn sockaddr_to_ipnet(

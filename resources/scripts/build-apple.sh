@@ -31,7 +31,7 @@ TARGETS=(
 # Without export, child processes (cc crate) may use the SDK version (e.g. 26.2)
 # instead, causing hundreds of "built for newer iOS" linker warnings.
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
-export MACOSX_DEPLOYMENT_TARGET=13.0
+export MACOSX_DEPLOYMENT_TARGET=14.0
 
 echo "🔨 Building libturbo_ffi.a ($PROFILE) for ${#TARGETS[@]} Apple targets..."
 echo ""
@@ -41,6 +41,7 @@ FAILED=()
 for target in "${TARGETS[@]}"; do
     echo "━━━ Building for $target ━━━"
     if cargo rustc \
+        --locked \
         -p turbo-ffi \
         --target "$target" \
         $PROFILE_FLAG \

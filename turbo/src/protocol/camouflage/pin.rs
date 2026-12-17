@@ -478,9 +478,17 @@ pub fn parse_pin(pin: &str) -> Result<[u8; PIN_LEN]> {
     let decoded = boring::base64::decode_block(b64)
         .map_err(|_| pin_error("its base64 part contains invalid characters"))?;
 
-    decoded
+    let digest: [u8; PIN_LEN] = decoded
         .try_into()
-        .map_err(|_| pin_error("its base64 part does not encode a 32-byte SHA-256 digest"))
+        .map_err(|_| pin_error("its base64 part does not encode a 32-byte SHA-256 digest"))?;
+
+    // Reject non-canonical base64 (non-zero unused trailing padding bits in the
+    // 43rd character) so each SHA-256 digest has a unique string representation.
+    if boring::base64::encode_block(&digest) != b64 {
+        return Err(pin_error("its base64 part is not canonically encoded"));
+    }
+
+    Ok(digest)
 }
 
 /// Validates and decodes every configured pin.
@@ -490,10 +498,14 @@ pub fn parse_pins(pins: &[String]) -> Result<Vec<[u8; PIN_LEN]>> {
 
 /// Returns true iff the leaf digest equals one of the pins.
 ///
-/// Every comparison runs in constant time, so a MITM cannot learn how close
-/// its (wrong) key was to a configured pin.
+/// Every comparison runs in constant time without short-circuiting, so a MITM
+/// cannot learn which pin matched or how close its key was to a configured pin.
 pub fn matches_any_pin(digest: &[u8; PIN_LEN], pins: &[[u8; PIN_LEN]]) -> bool {
-    pins.iter().any(|pin| bool::from(pin.ct_eq(digest)))
+    let mut matched = subtle::Choice::from(0u8);
+    for pin in pins {
+        matched |= pin.ct_eq(digest);
+    }
+    bool::from(matched)
 }
 
 fn is_base64_byte(b: u8) -> bool {
@@ -970,6 +982,7 @@ mod tests {
             _interface_address_v6: Option<ipnet::IpNet>,
             _mtu: u16,
             _tunnel_gateway: Option<std::net::IpAddr>,
+            _tunnel_gateway_v6: Option<std::net::IpAddr>,
             _interface_name: Option<&str>,
             _routes: Option<&[ipnet::IpNet]>,
             _dns_servers: Option<&[std::net::IpAddr]>,

@@ -197,19 +197,32 @@ class MirageVpnController(
     private fun resolveHost(host: String): String? =
         (serviceHostResolver ?: hostResolver)(host)
 
-    private val callbacks = object : MirageCallbacks {
+    /** Builds a callback adapter bound to a single attempt sequence number. */
+    private fun callbacksForAttempt(seq: Long): MirageCallbacks = object : MirageCallbacks {
         override fun onStatus(status: Int, message: String?) {
             // Posted to the main thread in prod (design §6.3); lightweight
             // state update only — no native calls from here.
-            callbackPoster { handleStatus(status, message) }
+            callbackPoster {
+                if (seq != attemptSeq.get()) {
+                    // Always unblock stopOnExecutor's terminal wait even for a
+                    // superseded handle, without mutating newer attempt state.
+                    if (status == NativeStatus.DISCONNECTED || status == NativeStatus.ERROR) {
+                        terminalSeen = true
+                        signalTerminal()
+                    }
+                    return@callbackPoster
+                }
+                handleStatus(status, message)
+            }
         }
 
         override fun onTunnelConfig(
             primary: String, secondary: String, mtu: Int, dnsCsv: String,
             routesCsv: String, excludedCsv: String, carriesV4: Boolean, carriesV6: Boolean,
         ) {
-            // Parity/logging only; establish already happened synchronously.
+            if (seq != attemptSeq.get()) return
             callbackPoster {
+                if (seq != attemptSeq.get()) return@callbackPoster
                 appendLog(
                     "INFO",
                     "tunnel config primary=$primary secondary=${secondary.ifBlank { "-" }} mtu=$mtu " +
@@ -227,9 +240,7 @@ class MirageVpnController(
             mtu: Int, primary: String, secondary: String, dnsCsv: String,
             routesCsv: String, excludedCsv: String, carriesV4: Boolean, carriesV6: Boolean,
         ): Int {
-            // Blocking Rust-thread upcall: delegate to the service handler,
-            // which posts to the main thread and latches (< 10 s). Never
-            // call native* from here (design §5.3). NOT posted — Rust waits.
+            if (seq != attemptSeq.get() || !userIntentConnected) return -1
             val handler = establishHandler ?: return -1
             val params = TunnelParams.fromCsv(
                 mtu, primary, secondary, dnsCsv, routesCsv, excludedCsv,
@@ -251,9 +262,14 @@ class MirageVpnController(
 
     private fun handleStatus(status: Int, message: String?) {
         when (status) {
-            NativeStatus.CONNECTING -> setStateIfNotTerminal(VpnState.Connecting)
+            NativeStatus.CONNECTING -> {
+                synchronized(lock) {
+                    if (_state.value is VpnState.Preparing) {
+                        _state.value = VpnState.Connecting
+                    }
+                }
+            }
             NativeStatus.CONNECTED -> {
-                // Late callback after a user disconnect: ignore (minor note).
                 if (!userIntentConnected) return
                 synchronized(lock) {
                     reconnectAttempt = 0
@@ -273,9 +289,6 @@ class MirageVpnController(
             NativeStatus.DISCONNECTED -> {
                 terminalSeen = true
                 synchronized(lock) {
-                    // Never overwrite Reconnecting/Preparing driven by our
-                    // own stop/restart sequences (gate note N3); only a
-                    // user-intent disconnect settles to Disconnected here.
                     if (!userIntentConnected && _state.value !is VpnState.Disconnected) {
                         _state.value = VpnState.Disconnected
                     }
@@ -317,8 +330,8 @@ class MirageVpnController(
             if (seq != attemptSeq.get() || !userIntentConnected) return@execute
             val toml = buildToml(profile)
             if (toml == null) {
-                // Resolution failed: handle and PFD are untouched — the old
-                // TUN (if any) stays up blackholing for the next window.
+                val shouldFail = synchronized(lock) { seq == attemptSeq.get() && userIntentConnected }
+                if (!shouldFail) return@execute
                 val error = VpnState.Error(70, "could not resolve server host on the underlying network")
                 lastError = error
                 setState(error)
@@ -352,6 +365,8 @@ class MirageVpnController(
             // until the next establish() replaces it (round-2 item 1).
             stopOnExecutor(notifyStopped = false)
         }
+        // Re-check after stopOnExecutor in case a disconnect/newer attempt arrived.
+        if (seq != attemptSeq.get() || !userIntentConnected) return
         terminalSeen = false
         val newHandle: Long = try {
             bridge.create(toml)
@@ -362,13 +377,22 @@ class MirageVpnController(
             maybeScheduleReconnect()
             return
         }
-        synchronized(lock) { handle = newHandle }
+        synchronized(lock) {
+            if (seq != attemptSeq.get() || !userIntentConnected) {
+                // Invalidated while creating: destroy immediately without starting.
+                try {
+                    bridge.destroy(newHandle)
+                } catch (_: Exception) {
+                }
+                return
+            }
+            handle = newHandle
+        }
+        val attemptCallbacks = callbacksForAttempt(seq)
         try {
             bridge.setProtectHook(newHandle, protector)
-            bridge.start(newHandle, callbacks)
+            bridge.start(newHandle, attemptCallbacks)
         } catch (e: MirageException) {
-            // Start/setProtect failures surface asynchronously in Rust too;
-            // destroy the (possibly unstarted) handle and report the error.
             destroyHandleOnExecutor()
             val error = VpnState.Error(e.code, e.message ?: "native start failed")
             lastError = error
@@ -376,7 +400,13 @@ class MirageVpnController(
             maybeScheduleReconnect()
             return
         }
-        setStateIfNotTerminal(VpnState.Connecting)
+        // Only transition Preparing -> Connecting; never overwrite Reconnecting,
+        // Connected, Error, or Disconnecting produced by a fast native callback.
+        synchronized(lock) {
+            if (seq == attemptSeq.get() && _state.value is VpnState.Preparing) {
+                _state.value = VpnState.Connecting
+            }
+        }
     }
 
     /**

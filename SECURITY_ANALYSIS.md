@@ -20,7 +20,7 @@ Turbo 使用 `boring = "4"` (BoringSSL Rust 绑定)，服务端全链路均为 B
 ### 2. TLS 指纹原生真实 ✅
 
 BoringSSL 是 Chrome 的底层 TLS 库。Turbo 不是"模拟" Chrome 指纹 (uTLS 的做法)，**就是 Chrome 的 TLS 栈本身**。
-任何 JA3/JA4 指纹检测、ECH GREASE 检测、注入式攻击 (论文 4.5) 都无法区分 Turbo 与真实 Chrome。
+JA3/JA4 指纹特征与标准 TLS 行为（如注入式攻击 4.5）与 BoringSSL 一致；注意当前客户端尚未启用 ECH GREASE 或后量子密钥交换（`X25519Kyber768` / `MLKEM768`，见下文 P2 说明），且密码套件已收紧为仅允许 TLS 1.3 与 ECDHE AEAD（禁止静态 RSA 与 CBC/SHA-1）。
 
 ### 3. ClientHello 认证 — 常量时间比较 ✅
 
@@ -29,7 +29,9 @@ BoringSSL 是 Chrome 的底层 TLS 库。Turbo 不是"模拟" Chrome 指纹 (uTL
 ### 4. 应用层加密 (Inner Encryption) ✅
 
 `turbo/src/transport/crypto.rs` 使用 ChaCha20-Poly1305 AEAD + HKDF-SHA256 密钥派生 + 方向性密钥分离。
-即使外层 TLS 被 CDN 剥离，内层 DATA 帧仍为密文。密码学设计规范。
+开启 `inner_encryption` 时：
+- 认证阶段（`turbo/src/auth/stream.rs`）通过 `TAE1` 认证加密信封保护用户凭证与服务器响应，并结合重放缓存防止明文凭证暴露或重放；
+- 隧道阶段（`turbo/src/transport/framed.rs`）对 `DATA`、`PADDING`、`HEARTBEAT` 全量帧执行 AEAD 认证加密，且心跳与填充均经由多级记录填充管线发送。即使外层 TLS 被 CDN 终止，内层认证流量与隧道帧仍受端到端 AEAD 保护。
 
 ### 5. 双向填充对称 ✅
 
@@ -180,9 +182,9 @@ QUIC 连接的 TLS 行为是 rustls 的，不是 BoringSSL 的。如果审查者
 
 ### 🟢 P3 — inner_key 无密码拉伸 (低风险，仍开放)
 
-**问题**: `turbo/src/transport/crypto.rs` 的 `derive_key_pair` 将用户提供的 `inner_key` 字符串直接传给 HKDF。HKDF 不提供密码拉伸（与 Argon2/scrypt 不同），弱密码的熵不会被放大。
+**问题**: `turbo/src/transport/crypto.rs` 的 `derive_connection_keys` 将用户提供的 `inner_key` 字符串直接传给 HKDF。HKDF 不提供密码拉伸（与 Argon2/scrypt 不同），弱密码的熵不会被放大。
 
-**缓解因素**: `inner_key` 的用途是加密 DATA 帧而非用户认证（认证已有 Argon2）。
+**缓解因素**: `inner_key` 应为高熵随机密钥（`openssl rand -hex 32`），用户口令认证则由 Argon2 独立负责。
 
 - [x] 文档示例统一推荐高熵随机密钥（`openssl rand -hex 32`，见 `MIGRATION.md`）
 - [ ] 可选：提供自动生成 `inner_key` 的 CLI 命令（当前尚未实现）
@@ -197,7 +199,7 @@ QUIC 连接的 TLS 行为是 rustls 的，不是 BoringSSL 的。如果审查者
 | CCS 计数器阈值 | ❌ 16 vs 32 | ✅ 32 (原生) |
 | Warning Alert 计数器 | ❌ 16 vs 4-32 | ✅ 4 (原生) |
 | 握手后 CCS 注入 | ❌ 行为不一致 | ✅ 行为匹配 |
-| ECH GREASE 泄露 | ❌ uTLS 漏洞 | ✅ BoringSSL 原生 |
+| ECH GREASE | ❌ uTLS 漏洞 | ⚠️ 尚未启用 ECH GREASE（未实现） |
 | 注入式攻击 (4.5) | ❌ Go 行为不同 | ✅ BoringSSL 行为正确 |
 | 重放攻击 (4.4) | ❌ Go TLS ≠ 真实服务器 | ⚠️ 预热池 + 回落缓解，TTL 与 TLS 配置仍有差异 |
 | **ALPN 被动指纹** | ✅ 正常 ALPN | ✅ 仅 `h2`, `http/1.1` (已修复) |

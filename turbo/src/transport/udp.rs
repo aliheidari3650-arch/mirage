@@ -55,6 +55,29 @@ impl AsyncWrite for QuicStream {
 // QuicStream is Send (quinn types are Send) but NOT Sync (RecvStream is !Sync).
 // This is correct — QuicStream is only used from a single async task at a time.
 
+/// Creates a server-side QUIC transport configuration with bounded per-connection
+/// receive windows and datagram buffering disabled (datagrams are unused).
+///
+/// Bounding stream and connection receive windows prevents an unauthenticated
+/// attacker from exhausting server RAM with out-of-order STREAM frames before
+/// the pre-auth timeout fires.
+pub fn server_transport_config(
+    keep_alive_interval_s: u64,
+    idle_timeout_s: u64,
+    outer_mtu: u16,
+) -> quinn::TransportConfig {
+    let mut transport =
+        common_transport_config(keep_alive_interval_s, idle_timeout_s, outer_mtu, false);
+    let stream_rw: u32 = 2 * 1024 * 1024; // 2 MiB per stream
+    let conn_rw: u32 = 4 * 1024 * 1024; // 4 MiB per connection
+    transport.stream_receive_window(stream_rw.into());
+    transport.receive_window(conn_rw.into());
+    transport.send_window(u64::from(conn_rw));
+    // Server does not use QUIC datagrams; disable the datagram receive buffer.
+    transport.datagram_receive_buffer_size(None);
+    transport
+}
+
 /// Creates a QUIC transport configuration.
 ///
 /// When `constrained` is true (e.g. iOS Network Extension with 50 MB jetsam limit),
@@ -84,11 +107,11 @@ pub fn common_transport_config(
         transport.receive_window(u32::try_from(conn_rw).expect("conn_rw fits u32").into());
         transport.send_window(u64::try_from(conn_rw).expect("conn_rw fits u64"));
 
-        transport.datagram_receive_buffer_size(Some(64 * 1024)); // 64 KB
+        transport.datagram_receive_buffer_size(None);
         transport.max_concurrent_bidi_streams(4u32.into());
-        transport.max_concurrent_uni_streams(4u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
     } else {
-        // Desktop / server mode: large windows for maximum throughput.
+        // Desktop mode: generous windows for throughput; datagrams are unused.
         let stream_rw = 20 * 1024 * 1024;
         transport
             .stream_receive_window(u32::try_from(stream_rw).expect("stream_rw fits u32").into());
@@ -97,17 +120,21 @@ pub fn common_transport_config(
         transport.receive_window(u32::try_from(conn_rw).expect("conn_rw fits u32").into());
         transport.send_window(u64::try_from(conn_rw).expect("conn_rw fits u64"));
 
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        transport.datagram_receive_buffer_size(None);
         transport.max_concurrent_bidi_streams(10_000u32.into());
-        transport.max_concurrent_uni_streams(10_000u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
     }
 
-    // Keep-alive, timeout
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(keep_alive_interval_s)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(idle_timeout_s))
-            .expect("idle timeout within range"),
-    ));
+    // Keep-alive, timeout (0 disables keep-alive; idle timeout is clamped to quinn's VarInt max)
+    if keep_alive_interval_s > 0 {
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(keep_alive_interval_s)));
+    } else {
+        transport.keep_alive_interval(None);
+    }
+    let clamped_idle = std::time::Duration::from_secs(idle_timeout_s.clamp(1, 3600));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(clamped_idle) {
+        transport.max_idle_timeout(Some(idle));
+    }
 
     // 7. Outer MTU / UDP Payload Size
     // Strictly cap MTU to prevent WSAEMSGSIZE (error 10040) on Windows.

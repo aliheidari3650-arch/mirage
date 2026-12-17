@@ -1,5 +1,20 @@
-// Main content view — WireGuard-style split view
+// Main content view — modern Mirage Obsidian layout for macOS and iOS
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Shared Apple iOS 18 & macOS Sequoia minimal palette across macOS and iOS views.
+enum MiragePalette {
+    static let canvas = Color(red: 0.043, green: 0.043, blue: 0.051)         // #0B0B0D
+    static let surface = Color(red: 0.086, green: 0.086, blue: 0.094)        // #161618
+    static let card = Color(red: 0.110, green: 0.110, blue: 0.118)           // #1C1C1E
+    static let control = Color(red: 0.173, green: 0.173, blue: 0.180)        // #2C2C2E
+    static let border = Color.white.opacity(0.085)                           // Apple hairline
+    static let accentBlue = Color(red: 0.882, green: 0.114, blue: 0.180)     // #E11D2E Turbo Crimson
+    static let accentCyan = Color(red: 0.882, green: 0.114, blue: 0.180)     // #E11D2E Turbo Crimson
+    static let emerald = Color(red: 0.204, green: 0.780, blue: 0.349)        // #34C759 Apple Green
+    static let amber = Color(red: 1.000, green: 0.624, blue: 0.039)          // #FF9F0A Apple Amber
+    static let coral = Color(red: 1.000, green: 0.271, blue: 0.227)          // #FF453A Apple Red
+}
 
 struct ContentView: View {
     @Environment(TunnelStore.self) private var store
@@ -10,11 +25,15 @@ struct ContentView: View {
     @State private var errorMessage = ""
 
     var body: some View {
-        #if os(macOS)
-        macOSLayout
-        #else
-        iOSLayout
-        #endif
+        Group {
+            #if os(macOS)
+            macOSLayout
+            #else
+            iOSLayout
+            #endif
+        }
+        .preferredColorScheme(.dark)
+        .tint(MiragePalette.accentCyan)
     }
 
     // MARK: - macOS: Split View
@@ -26,7 +45,7 @@ struct ContentView: View {
                 selectedTunnel: $selectedTunnel,
                 onImport: { showImportDialog = true }
             )
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 255, max: 310)
         } detail: {
             if let tunnel = selectedTunnel {
                 TunnelDetailView(tunnel: tunnel)
@@ -36,7 +55,7 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showImportDialog,
-            allowedContentTypes: [.init(filenameExtension: "toml")!],
+            allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText],
             allowsMultipleSelection: false
         ) { result in
             Task { await handleImport(result) }
@@ -54,17 +73,24 @@ struct ContentView: View {
     #if os(iOS)
     private var iOSLayout: some View {
         NavigationStack {
-            TunnelListView(
-                selectedTunnel: $selectedTunnel,
-                onImport: { showImportDialog = true }
-            )
+            Group {
+                if store.tunnels.isEmpty {
+                    emptyState
+                        .navigationTitle("Mirage")
+                } else {
+                    TunnelListView(
+                        selectedTunnel: $selectedTunnel,
+                        onImport: { showImportDialog = true }
+                    )
+                }
+            }
             .navigationDestination(item: $selectedTunnel) { tunnel in
                 TunnelDetailView(tunnel: tunnel)
             }
         }
         .fileImporter(
             isPresented: $showImportDialog,
-            allowedContentTypes: [.init(filenameExtension: "toml")!],
+            allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText],
             allowsMultipleSelection: false
         ) { result in
             Task { await handleImport(result) }
@@ -80,21 +106,56 @@ struct ContentView: View {
     // MARK: - Empty State
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "shield.checkered")
-                .font(.system(size: 48))
-                .foregroundStyle(.tertiary)
-            Text("No Tunnel Selected")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("Select a tunnel from the sidebar or import a new one.")
-                .font(.body)
-                .foregroundStyle(.tertiary)
-            Button("Import Tunnel...") {
-                showImportDialog = true
+        ZStack {
+            MiragePalette.canvas.ignoresSafeArea()
+
+            VStack(spacing: 20) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color(red: 0.85, green: 0.14, blue: 0.18).opacity(0.28), .clear],
+                                center: .center,
+                                startRadius: 10,
+                                endRadius: 84
+                            )
+                        )
+                        .frame(width: 168, height: 168)
+
+                    Image("TurboLogo")
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 108, height: 108)
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+                }
+
+                VStack(spacing: 8) {
+                    Text("Turbo VPN")
+                        .font(.title.bold())
+                        .foregroundStyle(.white)
+
+                    Text("Select a tunnel profile or import a TOML configuration to get started.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                }
+
+                Button {
+                    showImportDialog = true
+                } label: {
+                    Label("Import Configuration", systemImage: "plus.circle.fill")
+                        .font(.headline)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MiragePalette.accentBlue)
+                .clipShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .padding(32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

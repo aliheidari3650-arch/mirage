@@ -91,8 +91,19 @@ impl SessionDispatcher {
 
                 // Handle new connection registration
                 Some(conn_tx) = self.register_rx.recv() => {
-                    debug!("SessionDispatcher: Registering new connection sender (total: {})",
-                        self.connections.len() + 1);
+                    let old_len = self.connections.len();
+                    self.connections.retain(|tx| !tx.is_closed());
+                    if self.connections.len() < old_len {
+                        if self.connections.is_empty() {
+                            robin_idx = 0;
+                        } else {
+                            robin_idx %= self.connections.len();
+                        }
+                    }
+                    debug!(
+                        "SessionDispatcher: Registering new connection sender (total: {})",
+                        self.connections.len() + 1
+                    );
                     self.connections.push(conn_tx);
                 }
 

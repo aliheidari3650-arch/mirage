@@ -1,6 +1,14 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/common/icon@2x.png">
+    <source media="(prefers-color-scheme: light)" srcset="resources/common/icon-light.png">
+    <img src="resources/common/icon@2x.png" alt="Turbo VPN Logo" width="168">
+  </picture>
+</p>
+
 <div dir="rtl">
 
-# Turbo (در حال توسعه و آزمایش)
+# Turbo VPN (در حال توسعه و آزمایش)
 
 [![Crates.io](https://img.shields.io/crates/v/turbo-vpn.svg)](https://crates.io/crates/turbo-vpn)
 [![Documentation](https://docs.rs/turbo-vpn/badge.svg)](https://docs.rs/turbo-vpn/)

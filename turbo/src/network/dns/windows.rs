@@ -1,9 +1,10 @@
 use crate::Result;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Windows process creation flag to suppress console window.
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -12,26 +13,72 @@ use wintun_bindings::Adapter;
 /// Hold the WFP DNS lock alive for the duration of the VPN session.
 static WFP_DNS_LOCK: Mutex<Option<WfpDnsLock>> = Mutex::new(None);
 
+/// Loads `wintun.dll` strictly from the current executable's directory (never
+/// from the caller's current working directory) to prevent DLL planting.
+fn load_wintun_safely() -> Result<wintun_bindings::Wintun> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("wintun.dll");
+        if candidate.is_file() {
+            return unsafe {
+                wintun_bindings::load_from_path(&candidate).map_err(|e| {
+                    crate::error::DnsError::PlatformError {
+                        message: format!(
+                            "failed to load WinTun library from {}: {e}",
+                            candidate.display()
+                        ),
+                    }
+                    .into()
+                })
+            };
+        }
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_candidate = sys_root.join("System32").join("wintun.dll");
+    unsafe {
+        wintun_bindings::load_from_path(&sys_candidate).map_err(|e| {
+            crate::error::DnsError::PlatformError {
+                message: format!(
+                    "failed to load WinTun library from {}: {e}",
+                    sys_candidate.display()
+                ),
+            }
+            .into()
+        })
+    }
+}
+
+/// Returns the absolute path to `%SystemRoot%\System32\ipconfig.exe`.
+fn ipconfig_path() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root.join("System32").join("ipconfig.exe")
+}
+
 /// Sets DNS servers on the TUN adapter and activates WFP DNS lock.
 ///
 /// DNS leak prevention via WFP kernel filters:
-/// - Permits DNS (port 53) to VPN DNS servers only
-/// - Blocks DNS (port 53) to all other servers
+/// - Permits DNS (port 53) ONLY over the WinTun interface (`adapter_luid`) to VPN DNS servers
+/// - Blocks DNS (port 53) to all other servers / interfaces (prevents Windows SMHNR leak)
 /// - Both IPv4 and IPv6
 /// - Dynamic session — auto-cleaned by OS on crash
+/// - Fails closed if WFP lock creation or any filter addition fails
 pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
     // Step 1: Set DNS on TUN adapter (native WinTun API)
-    let wintun = unsafe {
-        wintun_bindings::load().map_err(|e| crate::error::DnsError::PlatformError {
-            message: format!("failed to load WinTun library: {e}"),
-        })?
-    };
+    let wintun = load_wintun_safely()?;
 
     let adapter = Adapter::open(&wintun, interface_name).map_err(|e| {
         crate::error::DnsError::PlatformError {
             message: format!("failed to open adapter: {e}"),
         }
     })?;
+    // SAFETY: `NET_LUID_LH` is a C union over the 64-bit interface LUID (`Value`).
+    let adapter_luid: u64 = unsafe { adapter.get_luid().Value };
     adapter
         .set_dns_servers(dns_servers)
         .map_err(|_e| crate::error::DnsError::ConfigurationFailed)?;
@@ -43,15 +90,13 @@ pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<(
         .join(", ");
     info!("DNS servers set on TUN adapter: [{}]", dns_list);
 
-    // Step 2: WFP DNS lock — block DNS to non-VPN servers (IPv4 + IPv6)
-    match WfpDnsLock::create(dns_servers) {
-        Ok(lock) => {
-            *WFP_DNS_LOCK.lock().unwrap() = Some(lock);
+    // Step 2: WFP DNS lock — fail closed so DNS can never silently leak via SMHNR
+    let lock = WfpDnsLock::create(dns_servers, adapter_luid).map_err(|e| {
+        crate::error::DnsError::PlatformError {
+            message: format!("WFP DNS lock failed: {e}"),
         }
-        Err(e) => {
-            warn!("WFP DNS lock failed: {}", e);
-        }
-    }
+    })?;
+    *WFP_DNS_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
 
     // Step 3: Flush DNS cache
     flush_dns_cache();
@@ -61,23 +106,26 @@ pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<(
 
 /// Cleans up DNS settings and releases WFP DNS lock.
 pub fn delete_dns_servers() -> Result<()> {
-    // Release WFP DNS lock (if any)
-    if let Some(lock) = WFP_DNS_LOCK.lock().unwrap().take() {
-        lock.destroy();
-    }
+    // Release WFP DNS lock (if any); Drop closes the WFP engine handle.
+    let _ = WFP_DNS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
 
     flush_dns_cache();
     info!("DNS cleanup complete");
     Ok(())
 }
 
-/// Flushes the Windows DNS resolver cache and re-registers DNS.
+/// Flushes the Windows DNS resolver cache and re-registers DNS using the
+/// absolute System32 `ipconfig.exe` path.
 fn flush_dns_cache() {
-    let _ = Command::new("ipconfig")
+    let ipconfig = ipconfig_path();
+    let _ = Command::new(&ipconfig)
         .arg("/flushdns")
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = Command::new("ipconfig")
+    let _ = Command::new(&ipconfig)
         .arg("/registerdns")
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -86,7 +134,7 @@ fn flush_dns_cache() {
 
 // ─── WFP DNS Lock ────────────────────────────────────────────────────
 //
-// Blocks DNS (port 53) to non-VPN servers on IPv4 + IPv6.
+// Blocks DNS (port 53) to non-VPN servers and non-TUN interfaces on IPv4 + IPv6.
 // Uses dynamic WFP session — auto-cleaned by OS on process exit / crash.
 
 use windows::core::GUID;
@@ -116,14 +164,30 @@ const TURBO_DNS_SUBLAYER_GUID: GUID = GUID::from_values(
     [0x9b, 0x97, 0x03, 0x28, 0xe0, 0x0b, 0xcd, 0xaa],
 );
 
-/// Holds an active WFP DNS lock session.
+/// Holds an active WFP DNS lock session. Closes the WFP engine handle on drop.
 struct WfpDnsLock {
     engine: HANDLE,
 }
 
+// SAFETY: A WFP engine handle is thread-safe for closing from another thread.
+unsafe impl Send for WfpDnsLock {}
+
+impl Drop for WfpDnsLock {
+    fn drop(&mut self) {
+        if !self.engine.is_invalid() {
+            unsafe {
+                let _ = FwpmEngineClose0(self.engine);
+            }
+            self.engine = HANDLE::default();
+            info!("WFP DNS lock released");
+        }
+    }
+}
+
 impl WfpDnsLock {
-    /// Create a WFP DNS lock that only permits DNS to the given VPN servers.
-    fn create(dns_servers: &[IpAddr]) -> std::result::Result<Self, String> {
+    /// Create a WFP DNS lock that permits DNS only to the given VPN servers
+    /// over `adapter_luid`, and blocks all other port-53 DNS traffic.
+    fn create(dns_servers: &[IpAddr], adapter_luid: u64) -> std::result::Result<Self, String> {
         unsafe {
             // Open WFP engine with DYNAMIC flag
             let session_opts = FWPM_SESSION0 {
@@ -141,11 +205,12 @@ impl WfpDnsLock {
             if result != 0 {
                 return Err(format!("FwpmEngineOpen0 failed: 0x{:08x}", result));
             }
+            // Wrap immediately in `WfpDnsLock` so every early return closes `engine`.
+            let lock = WfpDnsLock { engine };
 
             // Begin transaction
-            let result = FwpmTransactionBegin0(engine, 0);
+            let result = FwpmTransactionBegin0(lock.engine, 0);
             if result != 0 {
-                let _ = FwpmEngineClose0(engine);
                 return Err(format!("FwpmTransactionBegin0 failed: 0x{:08x}", result));
             }
 
@@ -161,15 +226,15 @@ impl WfpDnsLock {
                 weight: 0xFFFF,
                 ..Default::default()
             };
-            let result = FwpmSubLayerAdd0(engine, &sublayer, None);
+            let result = FwpmSubLayerAdd0(lock.engine, &sublayer, None);
             if result != 0 && result != 0x80320009 {
-                let _ = FwpmTransactionAbort0(engine);
-                let _ = FwpmEngineClose0(engine);
+                let _ = FwpmTransactionAbort0(lock.engine);
                 return Err(format!("FwpmSubLayerAdd0 failed: 0x{:08x}", result));
             }
 
             let mut fid = 0u64;
             let mut cnt = 0u32;
+            let mut tun_luid = adapter_luid;
 
             let layers = [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -180,7 +245,7 @@ impl WfpDnsLock {
                 let is_v4 = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4;
                 let tag = if is_v4 { "V4" } else { "V6" };
 
-                // ─── Permit DNS to each VPN DNS server (weight=12) ───
+                // ─── Permit DNS to each VPN DNS server ONLY on the WinTun interface (weight=12) ───
                 for dns_ip in dns_servers {
                     if is_v4 {
                         if let IpAddr::V4(v4) = dns_ip {
@@ -211,6 +276,16 @@ impl WfpDnsLock {
                                         Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
                                     },
                                 },
+                                FWPM_FILTER_CONDITION0 {
+                                    fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                                    matchType: FWP_MATCH_EQUAL,
+                                    conditionValue: FWP_CONDITION_VALUE0 {
+                                        r#type: FWP_UINT64,
+                                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                                            uint64: &mut tun_luid,
+                                        },
+                                    },
+                                },
                             ];
                             let f = FWPM_FILTER0 {
                                 displayData: FWPM_DISPLAY_DATA0 {
@@ -228,13 +303,18 @@ impl WfpDnsLock {
                                     ..Default::default()
                                 },
                                 flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
-                                numFilterConditions: 2,
+                                numFilterConditions: conds.len() as u32,
                                 filterCondition: conds.as_mut_ptr(),
                                 ..Default::default()
                             };
-                            if FwpmFilterAdd0(engine, &f, None, Some(&mut fid)) == 0 {
-                                cnt += 1;
+                            let status = FwpmFilterAdd0(lock.engine, &f, None, Some(&mut fid));
+                            if status != 0 {
+                                let _ = FwpmTransactionAbort0(lock.engine);
+                                return Err(format!(
+                                    "FwpmFilterAdd0 (permit V4 {dns_ip}) failed: 0x{status:08x}"
+                                ));
                             }
+                            cnt += 1;
                         }
                     } else if let IpAddr::V6(v6) = dns_ip {
                         let mut addr = FWP_V6_ADDR_AND_MASK {
@@ -263,6 +343,16 @@ impl WfpDnsLock {
                                     Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
                                 },
                             },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_UINT64,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        uint64: &mut tun_luid,
+                                    },
+                                },
+                            },
                         ];
                         let f = FWPM_FILTER0 {
                             displayData: FWPM_DISPLAY_DATA0 {
@@ -280,13 +370,18 @@ impl WfpDnsLock {
                                 ..Default::default()
                             },
                             flags: FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
-                            numFilterConditions: 2,
+                            numFilterConditions: conds.len() as u32,
                             filterCondition: conds.as_mut_ptr(),
                             ..Default::default()
                         };
-                        if FwpmFilterAdd0(engine, &f, None, Some(&mut fid)) == 0 {
-                            cnt += 1;
+                        let status = FwpmFilterAdd0(lock.engine, &f, None, Some(&mut fid));
+                        if status != 0 {
+                            let _ = FwpmTransactionAbort0(lock.engine);
+                            return Err(format!(
+                                "FwpmFilterAdd0 (permit V6 {dns_ip}) failed: 0x{status:08x}"
+                            ));
                         }
+                        cnt += 1;
                     }
                 }
 
@@ -321,30 +416,28 @@ impl WfpDnsLock {
                     filterCondition: &mut cond,
                     ..Default::default()
                 };
-                if FwpmFilterAdd0(engine, &f, None, Some(&mut fid)) == 0 {
-                    cnt += 1;
+                let status = FwpmFilterAdd0(lock.engine, &f, None, Some(&mut fid));
+                if status != 0 {
+                    let _ = FwpmTransactionAbort0(lock.engine);
+                    return Err(format!(
+                        "FwpmFilterAdd0 (block {tag}) failed: 0x{status:08x}"
+                    ));
                 }
+                cnt += 1;
             }
 
             // Commit
-            let result = FwpmTransactionCommit0(engine);
+            let result = FwpmTransactionCommit0(lock.engine);
             if result != 0 {
-                let _ = FwpmEngineClose0(engine);
+                let _ = FwpmTransactionAbort0(lock.engine);
                 return Err(format!("FwpmTransactionCommit0 failed: 0x{:08x}", result));
             }
 
             info!(
-                "WFP DNS lock: {} filters active (permit VPN DNS, block others)",
-                cnt
+                "WFP DNS lock: {} filters active (permit VPN DNS on WinTun LUID {}, block others)",
+                cnt, adapter_luid
             );
-            Ok(WfpDnsLock { engine })
+            Ok(lock)
         }
-    }
-
-    fn destroy(self) {
-        unsafe {
-            let _ = FwpmEngineClose0(self.engine);
-        }
-        info!("WFP DNS lock released");
     }
 }

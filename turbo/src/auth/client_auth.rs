@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{
@@ -50,10 +51,12 @@ pub struct AuthenticatedSession<R, W> {
 pub struct AuthClient {
     authenticator: Box<dyn ClientAuthenticator>,
     auth_timeout: Duration,
-    /// Whether application-layer (inner) encryption is enabled. When true, a
-    /// fresh per-connection nonce is exchanged during every authentication
-    /// and a missing server nonce is a hard error (fail closed).
+    /// Whether application-layer (inner) encryption is enabled. When true, the
+    /// entire auth exchange is encrypted and authenticated under `inner_key`
+    /// with fresh per-connection nonces so credentials and tunnel config are
+    /// never exposed to a TLS-terminating CDN.
     inner_encryption: bool,
+    inner_key: Option<Zeroizing<String>>,
 }
 
 impl AuthClient {
@@ -63,17 +66,29 @@ impl AuthClient {
     /// * `authenticator` - The payload generator holding the user credentials
     /// * `auth_timeout` - Timeout for each auth message exchange
     /// * `inner_encryption` - Whether inner (application-layer) encryption is
-    ///   enabled; controls the per-connection nonce exchange
+    ///   enabled; controls encrypted auth envelope & per-connection nonce exchange
+    /// * `inner_key` - Shared inner encryption key (required when `inner_encryption` is true)
     pub fn new(
         authenticator: Box<dyn ClientAuthenticator>,
         auth_timeout: Duration,
         inner_encryption: bool,
+        inner_key: Option<String>,
     ) -> Self {
         Self {
             authenticator,
             auth_timeout,
             inner_encryption,
+            inner_key: inner_key.map(Zeroizing::new),
         }
+    }
+
+    fn require_inner_key(&self) -> Result<&str> {
+        self.inner_key
+            .as_deref()
+            .map(String::as_str)
+            .ok_or_else(|| {
+                TurboError::config_error("inner_encryption is enabled but inner_key is not set")
+            })
     }
 
     /// Establishes a session with the server over a TLS stream.
@@ -102,23 +117,43 @@ impl AuthClient {
         let mut auth_stream = AuthStream::new(reader, writer);
 
         let authentication_payload = self.authenticator.generate_payload().await?;
-        // Fresh per-connection nonce for inner-encryption key derivation.
-        let client_nonce = self.inner_encryption.then(generate_inner_nonce);
-        auth_stream
-            .send_message_timeout(
-                AuthMessage::Authenticate {
-                    payload: authentication_payload,
-                    session_id: None, // Primary connection, no existing session
-                    inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
-                    // Clients built from this tree always advertise that they
-                    // can use an IPv6-primary tunnel network.
-                    capabilities: CAPABILITY_IPV6_PRIMARY,
-                },
-                self.auth_timeout,
-            )
-            .await?;
-
-        let auth_response = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+        let (auth_response, client_nonce, wire_server_nonce) = if self.inner_encryption {
+            let key = self.require_inner_key()?;
+            let client_nonce = generate_inner_nonce();
+            auth_stream
+                .send_encrypted_client_message_timeout(
+                    AuthMessage::Authenticate {
+                        payload: authentication_payload,
+                        session_id: None, // Primary connection, no existing session
+                        inner_nonce: Some(encode_inner_nonce(&client_nonce)),
+                        capabilities: CAPABILITY_IPV6_PRIMARY,
+                    },
+                    key,
+                    &client_nonce,
+                    self.auth_timeout,
+                )
+                .await?;
+            let (resp, server_nonce) = auth_stream
+                .recv_encrypted_server_message_timeout(key, &client_nonce, self.auth_timeout)
+                .await?;
+            (resp, Some(client_nonce), Some(server_nonce))
+        } else {
+            auth_stream
+                .send_message_timeout(
+                    AuthMessage::Authenticate {
+                        payload: authentication_payload,
+                        session_id: None, // Primary connection, no existing session
+                        inner_nonce: None,
+                        // Clients built from this tree always advertise that they
+                        // can use an IPv6-primary tunnel network.
+                        capabilities: CAPABILITY_IPV6_PRIMARY,
+                    },
+                    self.auth_timeout,
+                )
+                .await?;
+            let resp = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+            (resp, None, None)
+        };
 
         // Retrieve the stream parts back to be reused
         let (reader, writer) = auth_stream.into_inner();
@@ -132,7 +167,8 @@ impl AuthClient {
                 session_id,
                 inner_nonce,
             } => {
-                let inner_nonces = self.negotiated_nonces(client_nonce, inner_nonce)?;
+                let inner_nonces =
+                    self.negotiated_nonces(client_nonce, inner_nonce, wire_server_nonce)?;
                 Ok(AuthenticatedSession {
                     client_address,
                     client_address_v6,
@@ -170,28 +206,49 @@ impl AuthClient {
         // The payload is still needed for signature verification
         let authentication_payload = self.authenticator.generate_payload().await?;
 
-        // Fresh per-connection nonce for inner-encryption key derivation.
-        let client_nonce = self.inner_encryption.then(generate_inner_nonce);
-        auth_stream
-            .send_message_timeout(
-                AuthMessage::Authenticate {
-                    payload: authentication_payload,
-                    session_id: Some(session_id),
-                    inner_nonce: client_nonce.map(|n| encode_inner_nonce(&n)),
-                    capabilities: CAPABILITY_IPV6_PRIMARY,
-                },
-                self.auth_timeout,
-            )
-            .await?;
-
-        let auth_response = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+        let (auth_response, client_nonce, wire_server_nonce) = if self.inner_encryption {
+            let key = self.require_inner_key()?;
+            let client_nonce = generate_inner_nonce();
+            auth_stream
+                .send_encrypted_client_message_timeout(
+                    AuthMessage::Authenticate {
+                        payload: authentication_payload,
+                        session_id: Some(session_id),
+                        inner_nonce: Some(encode_inner_nonce(&client_nonce)),
+                        capabilities: CAPABILITY_IPV6_PRIMARY,
+                    },
+                    key,
+                    &client_nonce,
+                    self.auth_timeout,
+                )
+                .await?;
+            let (resp, server_nonce) = auth_stream
+                .recv_encrypted_server_message_timeout(key, &client_nonce, self.auth_timeout)
+                .await?;
+            (resp, Some(client_nonce), Some(server_nonce))
+        } else {
+            auth_stream
+                .send_message_timeout(
+                    AuthMessage::Authenticate {
+                        payload: authentication_payload,
+                        session_id: Some(session_id),
+                        inner_nonce: None,
+                        capabilities: CAPABILITY_IPV6_PRIMARY,
+                    },
+                    self.auth_timeout,
+                )
+                .await?;
+            let resp = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+            (resp, None, None)
+        };
 
         // Retrieve the stream parts back
         let (reader, writer) = auth_stream.into_inner();
 
         match auth_response {
             AuthMessage::Authenticated { inner_nonce, .. } => {
-                let inner_nonces = self.negotiated_nonces(client_nonce, inner_nonce)?;
+                let inner_nonces =
+                    self.negotiated_nonces(client_nonce, inner_nonce, wire_server_nonce)?;
                 Ok((reader, writer, inner_nonces))
             }
             AuthMessage::Failed => Err(AuthError::InvalidCredentials)?,
@@ -202,13 +259,12 @@ impl AuthClient {
     /// Validates the server's nonce reply and assembles the negotiated pair.
     ///
     /// Fail closed: when inner encryption is enabled the server MUST reply
-    /// with a fresh 16-byte nonce. A missing or malformed nonce (an old
-    /// server that never negotiated per-connection keys) is a hard error —
-    /// never a silent fallback to plaintext or connection-independent keys.
+    /// with a fresh 16-byte nonce matching the encrypted envelope header.
     fn negotiated_nonces(
         &self,
         client_nonce: Option<InnerNonce>,
         server_nonce: Option<String>,
+        wire_server_nonce: Option<InnerNonce>,
     ) -> Result<Option<ConnectionNonces>> {
         if !self.inner_encryption {
             return Ok(None);
@@ -216,9 +272,15 @@ impl AuthClient {
         let client = client_nonce.ok_or_else(|| {
             TurboError::system("inner encryption is enabled but no client nonce was generated")
         })?;
+        let wire_server = wire_server_nonce.ok_or_else(|| {
+            TurboError::system(
+                "inner encryption is enabled but no encrypted server nonce was received",
+            )
+        })?;
         let server = server_nonce
             .as_deref()
             .and_then(decode_inner_nonce)
+            .filter(|n| *n == wire_server)
             .ok_or_else(|| {
                 TurboError::system(
                     "inner encryption is enabled but the server did not return a valid \

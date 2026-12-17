@@ -65,9 +65,15 @@ class UnderlyingNetworkTracker {
             }
             current == key -> false
             else -> {
-                val wasValidated = validatedByKey[current] == true
-                underlyingKey = key
-                initialised && wasValidated
+                val currentValidated = validatedByKey[current] == true
+                // Only switch away from an already-validated network if the new
+                // network is itself validated (or if the current one isn't).
+                if (!validated && currentValidated) {
+                    false
+                } else {
+                    underlyingKey = key
+                    initialised && currentValidated
+                }
             }
         }
     }
@@ -96,6 +102,7 @@ class UnderlyingNetworkTracker {
     @Synchronized
     fun onCapabilities(key: String, isVpn: Boolean, validated: Boolean): Boolean {
         if (isVpn) return false
+        val wasValidated = validatedByKey[key] == true
         validatedByKey[key] = validated
         val current = underlyingKey
         return when {
@@ -109,7 +116,10 @@ class UnderlyingNetworkTracker {
                 underlyingKey = key
                 restart
             }
-            !validated && key == current -> initialised
+            // Only trigger a restart on a TRUE -> FALSE validation transition
+            // so RSSI / link-speed callbacks on an unvalidated/captive network
+            // do not cause an endless restart storm.
+            wasValidated && !validated && key == current -> initialised
             else -> false
         }
     }
@@ -120,5 +130,6 @@ class UnderlyingNetworkTracker {
     fun isVpnActive(): Boolean = vpnActive
 
     /** Whether [key] is currently reported VALIDATED. */
+    @Synchronized
     fun isValidated(key: String): Boolean = validatedByKey[key] == true
 }

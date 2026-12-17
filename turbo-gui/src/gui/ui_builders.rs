@@ -2,15 +2,16 @@ use iced::alignment::Horizontal;
 use iced::highlighter::Theme as HighlighterTheme;
 use iced::widget::container::Style as ContainerStyle;
 use iced::widget::{
-    button as button_widget, container as container_widget, text_input as text_input_widget,
+    button as button_widget, container as container_widget, image as image_widget,
+    text_input as text_input_widget,
 };
-use iced::widget::{column, opaque, row, scrollable, stack, text, text_editor};
-use iced::{border, Alignment, Background, Border, Element, Font, Length};
+use iced::widget::{column, opaque, row, scrollable, space, stack, text, text_editor};
+use iced::{Alignment, Background, Color, Element, Font, Length};
 
-use super::app::TurboGui;
+use super::app::{TurboGui, APP_ICON_PNG};
 use super::styles::{
-    BorderRadius, ColorPalette, CustomButtonStyles, CustomContainerStyles, CustomTextInputStyle,
-    Layout, Spacing, Typography,
+    ColorPalette, CustomButtonStyles, CustomContainerStyles, CustomTextInputStyle, Layout, Spacing,
+    Typography,
 };
 use super::types::Message;
 use super::types::{
@@ -26,14 +27,6 @@ impl TurboGui {
     }
 
     /// Helper function to build a styled button with consistent styling and optional message handling.
-    ///
-    /// # Parameters
-    /// - `label`: The text label for the button
-    /// - `message`: Optional message to attach (if None, button will be disabled)
-    /// - `style_fn`: The style function to apply to the button
-    ///
-    /// # Returns
-    /// A properly styled button Element
     fn styled_button<'a>(
         label: &'a str,
         message: Option<Message>,
@@ -55,9 +48,22 @@ impl TurboGui {
         btn.style(style_fn).into()
     }
 
+    /// Helper to render a sleek status pill badge.
+    fn status_badge<'a>(label: &'a str, dot_color: Color, bg: Color) -> Element<'a, Message> {
+        container_widget(
+            row![
+                text("●").size(10.0).color(dot_color),
+                text(label).size(Typography::CAPTION).color(dot_color),
+            ]
+            .spacing(6.0)
+            .align_y(Alignment::Center),
+        )
+        .padding([4.0, 10.0])
+        .style(move |_theme| CustomContainerStyles::badge(bg, dot_color))
+        .into()
+    }
+
     /// Builds the confirmation modal overlay.
-    ///
-    /// This creates a centered modal dialog with a title, message, and Confirm/Cancel buttons.
     pub fn build_confirmation_modal(&self) -> Element<'_, Message> {
         let confirmation_state = match self.confirmation_state.as_ref() {
             Some(state) => state,
@@ -69,20 +75,15 @@ impl TurboGui {
             }
         };
 
-        // Title
         let title = text(&confirmation_state.title)
             .size(Typography::TITLE)
             .color(ColorPalette::TEXT_PRIMARY);
 
-        // Message (fixed width so long validation/pin texts wrap instead of
-        // stretching the modal beyond the window)
         let message = text(&confirmation_state.message)
             .size(Typography::BODY)
             .color(ColorPalette::TEXT_SECONDARY)
             .width(Length::Fixed(Layout::PIN_MODAL_WIDTH));
 
-        // Action buttons: a Dismiss dialog is informational, so it gets a
-        // neutral "OK" instead of the destructive "Confirm".
         let confirm_button = if matches!(&confirmation_state.confirm_action, ConfirmAction::Dismiss)
         {
             Self::styled_button(
@@ -108,29 +109,18 @@ impl TurboGui {
             .spacing(Spacing::MD)
             .align_y(Alignment::Center);
 
-        // Modal content
         let modal_content = column![title, message, button_row]
             .spacing(Spacing::XL)
             .width(Length::Shrink)
             .height(Length::Shrink)
-            .align_x(Alignment::Center);
+            .align_x(Alignment::End);
 
-        // Modal container with styling - smaller than editor modal
         let modal_box = container_widget(modal_content)
-            .padding(Spacing::XL)
+            .padding(Spacing::XXL)
             .width(Length::Shrink)
             .height(Length::Shrink)
-            .style(|_theme| ContainerStyle {
-                background: Some(Background::Color(ColorPalette::BACKGROUND_PRIMARY)),
-                border: Border {
-                    color: ColorPalette::BORDER_LIGHT,
-                    width: 1.0,
-                    radius: border::Radius::from(BorderRadius::LARGE),
-                },
-                ..ContainerStyle::default()
-            });
+            .style(|_theme| CustomContainerStyles::modal());
 
-        // Backdrop to block interaction with content behind
         let backdrop = opaque(
             container_widget(text(""))
                 .width(Length::Fill)
@@ -141,7 +131,6 @@ impl TurboGui {
                 }),
         );
 
-        // Center the modal
         let centered_modal = container_widget(modal_box)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -154,9 +143,7 @@ impl TurboGui {
             .into()
     }
 
-    /// Builds the editor modal overlay.
-    ///
-    /// This creates a centered modal dialog with the text editor and action buttons.
+    /// Builds the TOML editor modal overlay.
     pub fn build_editor_modal(&self) -> Element<'_, Message> {
         let editor_state = match self.editor_state.as_ref() {
             Some(state) => state,
@@ -168,21 +155,24 @@ impl TurboGui {
             }
         };
 
-        // Text editor with TOML syntax highlighting
         let editor = text_editor(&editor_state.content)
             .height(Length::Fill)
             .on_action(|action| Message::Editor(EditorMsg::Action(action)))
             .highlight("toml", HighlighterTheme::SolarizedDark)
             .font(Font::MONOSPACE);
 
-        // Header with title
-        let header = text(format!("Editing: {}", editor_state.config_name))
-            .size(Typography::HEADING)
-            .color(ColorPalette::TEXT_PRIMARY);
+        let header = column![
+            text(format!("Edit Profile — {}", editor_state.config_name))
+                .size(Typography::TITLE)
+                .color(ColorPalette::TEXT_PRIMARY),
+            text("Changes are validated with Turbo's strict schema before saving securely (0600).")
+                .size(Typography::CAPTION)
+                .color(ColorPalette::TEXT_SECONDARY),
+        ]
+        .spacing(Spacing::XS);
 
-        // Action buttons - matching main window style
         let save_button = Self::styled_button(
-            "Save",
+            "Save Changes",
             Some(Message::Editor(EditorMsg::Save)),
             |theme, status| CustomButtonStyles::primary_fn()(theme, status),
         );
@@ -193,37 +183,22 @@ impl TurboGui {
             |theme, status| CustomButtonStyles::secondary_fn()(theme, status),
         );
 
-        let button_row = row![cancel_button, save_button]
-            .spacing(Spacing::MD)
-            .align_y(Alignment::Center);
-
-        let header_row = row![header, button_row]
+        let header_row = row![header, space::horizontal(), cancel_button, save_button]
             .spacing(Spacing::MD)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-        // Modal content
         let modal_content = column![header_row, editor]
-            .spacing(Spacing::MD)
+            .spacing(Spacing::LG)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // Modal container with styling
         let modal_box = container_widget(modal_content)
             .padding(Spacing::XXL)
             .width(Length::Fixed(Layout::EDITOR_WIDTH))
             .height(Length::Fixed(Layout::EDITOR_HEIGHT))
-            .style(|_theme| ContainerStyle {
-                background: Some(Background::Color(ColorPalette::BACKGROUND_PRIMARY)),
-                border: Border {
-                    color: ColorPalette::BORDER_LIGHT,
-                    width: 1.0,
-                    radius: border::Radius::from(BorderRadius::LARGE),
-                },
-                ..ContainerStyle::default()
-            });
+            .style(|_theme| CustomContainerStyles::modal());
 
-        // Center the modal
         container_widget(modal_box)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -232,25 +207,102 @@ impl TurboGui {
             .into()
     }
 
-    /// Builds the left panel containing configuration selection and new config button.
+    /// Builds the left sidebar containing brand header, tunnel list, and "+ New Tunnel" button.
     pub fn build_config_selection_panel(&self) -> Element<'_, Message> {
+        let connected_count = self
+            .configs
+            .values()
+            .filter(|e| e.state.is_connected())
+            .count();
+
+        let brand_badge = if connected_count > 0 {
+            Self::status_badge(
+                "Protected",
+                ColorPalette::SUCCESS,
+                ColorPalette::SUCCESS_TINT,
+            )
+        } else {
+            Self::status_badge(
+                "Ready",
+                ColorPalette::TEXT_SECONDARY,
+                ColorPalette::BACKGROUND_TERTIARY,
+            )
+        };
+
+        let brand_logo = image_widget(image_widget::Handle::from_bytes(APP_ICON_PNG))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0));
+
+        let brand_header = column![row![
+            brand_logo,
+            column![
+                text("Turbo")
+                    .size(Typography::HEADING)
+                    .color(ColorPalette::TEXT_PRIMARY)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    }),
+                text("Stealth VPN")
+                    .size(11.0)
+                    .color(ColorPalette::TEXT_SECONDARY),
+            ]
+            .spacing(1.0),
+            space::horizontal(),
+            brand_badge,
+        ]
+        .spacing(Spacing::SM)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),]
+        .spacing(Spacing::XS);
+
+        let section_label = text(format!("LOCATIONS ({})", self.configs.len()))
+            .size(11.0)
+            .color(ColorPalette::TEXT_MUTED);
+
         let config_buttons = self.build_config_button_list();
         let new_config_button = self.build_new_config_button();
 
-        container_widget(
-            column![config_buttons, new_config_button]
-                .spacing(Spacing::BUTTON_V)
-                .height(Length::Fill)
-                .clip(false),
+        let engine_card = container_widget(
+            row![
+                text("●").size(10.0).color(ColorPalette::SUCCESS),
+                text("BoringSSL")
+                    .size(Typography::CAPTION)
+                    .color(ColorPalette::TEXT_SECONDARY),
+                space::horizontal(),
+                text("Daemon Ready")
+                    .size(11.0)
+                    .color(ColorPalette::TEXT_MUTED),
+            ]
+            .spacing(6.0)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
-        .width(Length::FillPortion(1))
+        .padding([Spacing::MD, Spacing::MD])
+        .width(Length::Fill)
+        .style(|_theme| CustomContainerStyles::card());
+
+        container_widget(
+            column![
+                brand_header,
+                container_widget(text("")).height(Length::Fixed(Spacing::XS)),
+                section_label,
+                config_buttons,
+                new_config_button,
+                engine_card,
+            ]
+            .spacing(Spacing::MD)
+            .height(Length::Fill)
+            .clip(false),
+        )
+        .width(Length::Fixed(245.0))
         .height(Length::Fill)
-        .padding(Spacing::MD)
+        .padding(Spacing::LG)
         .style(|_theme| CustomContainerStyles::panel())
         .into()
     }
 
-    /// Builds the scrollable list of configuration buttons.
+    /// Builds the scrollable list of tunnel buttons.
     pub fn build_config_button_list(&self) -> Element<'_, Message> {
         let configs = self.configs.keys().collect::<Vec<_>>();
 
@@ -266,44 +318,70 @@ impl TurboGui {
         .into()
     }
 
-    /// Builds a single configuration selection button.
+    /// Builds a single modern sidebar tunnel row with status dot and host subtitle.
     pub fn build_config_button<'a>(&self, name: &'a str) -> Element<'a, Message> {
         let is_editor_open = self.is_editor_open();
-
-        // Check if any config has an active instance
         let has_active_instance = self
             .configs
             .values()
             .any(|entry| entry.state.has_active_instance());
 
-        let mut btn = button_widget(
-            text(name)
-                .color(ColorPalette::TEXT_PRIMARY)
-                .size(Typography::BODY),
-        )
-        .width(Length::Fill)
-        .padding([Spacing::BUTTON_V, Spacing::MD]);
+        let entry = self.configs.get(name);
+        let (dot_color, subtitle) = match entry {
+            Some(e) => {
+                let color = match &e.state {
+                    ConfigState::Connected { .. } => ColorPalette::SUCCESS,
+                    ConfigState::Connecting { .. } | ConfigState::Disconnecting => {
+                        ColorPalette::WARNING
+                    }
+                    ConfigState::Error { .. } => ColorPalette::ERROR,
+                    ConfigState::Idle => ColorPalette::TEXT_MUTED,
+                };
+                let sub = match &e.parsed {
+                    Some(cfg) => format_host_port(&cfg.server.host, cfg.server.port),
+                    None => "Invalid config".to_string(),
+                };
+                (color, sub)
+            }
+            None => (ColorPalette::TEXT_MUTED, String::new()),
+        };
 
-        // Only allow selection if editor is closed AND no config is active
+        let row_content = row![
+            text("●").size(10.0).color(dot_color),
+            column![
+                text(name)
+                    .color(ColorPalette::TEXT_PRIMARY)
+                    .size(Typography::BODY),
+                text(subtitle).color(ColorPalette::TEXT_MUTED).size(11.0),
+            ]
+            .spacing(1.0)
+            .width(Length::Fill),
+        ]
+        .spacing(Spacing::MD)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let mut btn = button_widget(row_content)
+            .width(Length::Fill)
+            .padding([Spacing::MD, Spacing::MD]);
+
         if !is_editor_open && !has_active_instance {
             btn = btn.on_press(Message::Config(ConfigMsg::Selected(name.to_string())));
         }
 
-        let is_selected = self.selected_config.as_ref() == Some(&name.to_string());
+        let is_selected = self.selected_config.as_deref() == Some(name);
 
-        // Style based on selection state, but show disabled for non-selected when locked
         if is_selected {
             btn.style(CustomButtonStyles::selected_fn())
         } else if is_editor_open || has_active_instance {
-            // Disable non-selected buttons when editor is open or any config is active
             btn.style(|_theme, _status| CustomButtonStyles::disabled())
         } else {
-            btn.style(CustomButtonStyles::secondary_fn())
+            btn.style(CustomButtonStyles::sidebar_item_fn())
         }
         .into()
     }
 
-    /// Builds the "New Configuration" button.
+    /// Builds the "+ New Tunnel" button at the bottom of the sidebar.
     pub fn build_new_config_button(&self) -> Element<'_, Message> {
         let is_editor_open = self.is_editor_open();
         let has_active_instance = self
@@ -311,15 +389,19 @@ impl TurboGui {
             .values()
             .any(|entry| entry.state.has_active_instance());
 
-        let mut btn = button_widget(
-            text("+")
-                .color(ColorPalette::TEXT_PRIMARY)
-                .size(Typography::ICON_LARGE)
-                .center()
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding([Spacing::BUTTON_V, Spacing::MD]);
+        let label = text("+ New Tunnel")
+            .color(if is_editor_open || has_active_instance {
+                ColorPalette::TEXT_MUTED
+            } else {
+                ColorPalette::ACCENT_CYAN
+            })
+            .size(Typography::BODY)
+            .center()
+            .width(Length::Fill);
+
+        let mut btn = button_widget(label)
+            .width(Length::Fill)
+            .padding([Spacing::MD, Spacing::MD]);
 
         if !is_editor_open && !has_active_instance {
             btn = btn.on_press(Message::Config(ConfigMsg::New));
@@ -333,7 +415,7 @@ impl TurboGui {
         .into()
     }
 
-    /// Builds the right panel containing configuration details and controls.
+    /// Builds the right workspace panel containing hero connection card, telemetry, and details.
     pub fn build_config_details_panel(&self) -> Element<'_, Message> {
         let content = match self.selected_config.as_ref() {
             Some(config_name) => {
@@ -347,35 +429,110 @@ impl TurboGui {
         };
 
         container_widget(content)
-            .width(Length::FillPortion(3))
+            .width(Length::Fill)
             .height(Length::Fill)
-            .padding(Spacing::MD)
+            .padding(Spacing::XL)
             .style(|_theme| CustomContainerStyles::panel())
             .into()
     }
 
-    /// Builds the content for when a configuration is selected.
+    /// Builds the selected tunnel workspace: Hero Connection Card, Live Telemetry, Config Grid, Pin Card.
     pub fn build_selected_config_content<'a>(
         &'a self,
         entry: &'a ConfigEntry,
     ) -> Element<'a, Message> {
-        let name_input = self.build_config_name_input(entry);
+        let hero_card = self.build_hero_connection_card(entry);
         let config_view = self.build_config_view_section(entry);
         let pin_section = self.build_pin_section(entry);
-        let monitoring_section = self.build_monitoring_section_from_state(&entry.state);
+
+        let mut sections: Vec<Element<'a, Message>> = vec![hero_card];
+
+        if let Some(metrics) = entry.state.metrics() {
+            sections.push(self.build_telemetry_section(metrics));
+        }
+
+        sections.push(config_view);
+        sections.push(pin_section);
+
+        scrollable(column(sections).spacing(Spacing::LG).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Builds the Hero Connection Card combining profile name, live status pill, primary Connect/Disconnect CTA, and Edit/Delete actions.
+    fn build_hero_connection_card<'a>(&'a self, entry: &'a ConfigEntry) -> Element<'a, Message> {
+        let (status_label, status_color, badge_bg, card_style) = match &entry.state {
+            ConfigState::Idle => (
+                "Disconnected".to_string(),
+                ColorPalette::TEXT_SECONDARY,
+                ColorPalette::BACKGROUND_TERTIARY,
+                CustomContainerStyles::status_section(),
+            ),
+            ConfigState::Connecting { .. } => (
+                "Connecting...".to_string(),
+                ColorPalette::WARNING,
+                ColorPalette::WARNING_TINT,
+                CustomContainerStyles::status_connecting(),
+            ),
+            ConfigState::Connected { .. } => (
+                "Connected & Protected".to_string(),
+                ColorPalette::SUCCESS,
+                ColorPalette::SUCCESS_TINT,
+                CustomContainerStyles::status_connected(),
+            ),
+            ConfigState::Disconnecting => (
+                "Disconnecting...".to_string(),
+                ColorPalette::WARNING,
+                ColorPalette::WARNING_TINT,
+                CustomContainerStyles::status_connecting(),
+            ),
+            ConfigState::Error { error } => (
+                format!("Error: {error}"),
+                ColorPalette::ERROR,
+                ColorPalette::ERROR_TINT,
+                CustomContainerStyles::status_error(),
+            ),
+        };
+
+        let name_input = self.build_config_name_input(entry);
         let action_buttons = self.build_action_buttons_from_state(&entry.state);
 
-        scrollable(
-            column![
-                container_widget(name_input).height(Length::Shrink),
-                container_widget(config_view).height(Length::Shrink),
-                container_widget(pin_section).height(Length::Shrink),
-                container_widget(monitoring_section).height(Length::Shrink),
-                container_widget(action_buttons).height(Length::Shrink)
+        let badge = container_widget(
+            row![
+                text("●").size(10.0).color(status_color),
+                text(status_label)
+                    .size(Typography::CAPTION)
+                    .color(status_color),
             ]
-            .spacing(Spacing::MD),
+            .spacing(6.0)
+            .align_y(Alignment::Center),
         )
-        .height(Length::Fill)
+        .padding([4.0, 12.0])
+        .style(move |_theme| CustomContainerStyles::badge(badge_bg, status_color));
+
+        let top_row = row![
+            column![
+                text("ACTIVE PROFILE")
+                    .size(10.5)
+                    .color(ColorPalette::TEXT_MUTED),
+                name_input,
+            ]
+            .spacing(Spacing::XS)
+            .width(Length::FillPortion(2)),
+            space::horizontal().width(Length::Fixed(Spacing::LG)),
+            badge,
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        container_widget(
+            column![top_row, action_buttons]
+                .spacing(Spacing::LG)
+                .width(Length::Fill),
+        )
+        .style(move |_theme| card_style)
+        .padding(Spacing::XL)
+        .width(Length::Fill)
         .into()
     }
 
@@ -387,9 +544,9 @@ impl TurboGui {
             .values()
             .any(|entry| entry.state.has_active_instance());
 
-        let mut input = text_input_widget("Configuration name", &entry.config.name)
+        let mut input = text_input_widget("Profile name", &entry.config.name)
             .padding([Spacing::BUTTON_V, Spacing::MD])
-            .size(Typography::BODY);
+            .size(Typography::HEADING);
 
         if !is_editor_open && !has_active_instance {
             input = input
@@ -400,13 +557,96 @@ impl TurboGui {
         input.style(CustomTextInputStyle::default_fn()).into()
     }
 
-    /// Builds the configuration view section with read-only fields.
-    ///
-    /// Shows protocols (tcp/udp/websocket/grpc), the per-protocol CDN opt-in,
-    /// the camouflage mode, how many server pins are configured (never their
-    /// values) and any exact load/validation error.
+    /// Builds the 4-tile live telemetry card shown when connected.
+    fn build_telemetry_section(&self, metrics: &ConnectionMetrics) -> Element<'_, Message> {
+        let transport_val = metrics
+            .active_protocol
+            .clone()
+            .unwrap_or_else(|| "TLS".to_string());
+
+        let stats_row = row![
+            self.build_metric_tile(
+                "DOWNLOAD",
+                format_bytes(metrics.bytes_received),
+                ColorPalette::ACCENT_CYAN
+            ),
+            self.build_metric_tile(
+                "UPLOAD",
+                format_bytes(metrics.bytes_sent),
+                ColorPalette::SUCCESS
+            ),
+            self.build_metric_tile(
+                "DURATION",
+                format_duration(metrics.connection_duration),
+                ColorPalette::TEXT_PRIMARY
+            ),
+            self.build_metric_tile("TRANSPORT", transport_val, ColorPalette::ACCENT_CYAN),
+        ]
+        .spacing(Spacing::MD)
+        .width(Length::Fill);
+
+        let mut ip_tiles: Vec<Element<'_, Message>> = Vec::new();
+        for (label, value) in
+            tunnel_address_fields(metrics.client_address, metrics.client_address_v6)
+        {
+            ip_tiles.push(
+                self.build_owned_config_field(label.replacen("Tunnel IP", "Client IP", 1), value),
+            );
+        }
+        for (label, value) in
+            tunnel_address_fields(metrics.server_address, metrics.server_address_v6)
+        {
+            ip_tiles.push(
+                self.build_owned_config_field(label.replacen("Tunnel IP", "Server IP", 1), value),
+            );
+        }
+
+        let mut body = column![
+            text("LIVE TELEMETRY")
+                .size(11.0)
+                .color(ColorPalette::TEXT_MUTED),
+            stats_row,
+        ]
+        .spacing(Spacing::MD)
+        .width(Length::Fill);
+
+        if !ip_tiles.is_empty() {
+            body = body.push(row(ip_tiles).spacing(Spacing::XL).width(Length::Fill));
+        }
+
+        container_widget(body)
+            .padding(Spacing::LG)
+            .width(Length::Fill)
+            .style(|_theme| CustomContainerStyles::card())
+            .into()
+    }
+
+    fn build_metric_tile(
+        &self,
+        label: &'static str,
+        value: String,
+        accent: Color,
+    ) -> Element<'_, Message> {
+        container_widget(
+            column![
+                text(label).size(10.5).color(ColorPalette::TEXT_MUTED),
+                text(value).size(Typography::HEADING).color(accent),
+            ]
+            .spacing(Spacing::XS),
+        )
+        .padding([Spacing::MD, Spacing::LG])
+        .width(Length::Fill)
+        .style(|_theme| CustomContainerStyles::metric_tile())
+        .into()
+    }
+
+    /// Builds the configuration overview card in a clean 2-column grid.
     pub fn build_config_view_section(&self, entry: &ConfigEntry) -> Element<'_, Message> {
-        let mut fields: Vec<Element<'_, Message>> = Vec::new();
+        let mut body = column![text("CONFIGURATION")
+            .size(11.0)
+            .color(ColorPalette::TEXT_MUTED),]
+        .spacing(Spacing::MD)
+        .width(Length::Fill);
 
         if let Some(ref config) = entry.parsed {
             let protocols_display = config
@@ -418,7 +658,7 @@ impl TurboGui {
                 .join(", ");
 
             let cdn_display = format!(
-                "websocket: {}, grpc: {}",
+                "WS: {} · gRPC: {}",
                 on_off(config.transport.websocket.cdn),
                 on_off(config.transport.grpc.cdn)
             );
@@ -430,7 +670,7 @@ impl TurboGui {
             };
 
             let routes_display = if config.network.routes.is_empty() {
-                "None".to_string()
+                "Full Tunnel (default)".to_string()
             } else {
                 config
                     .network
@@ -442,7 +682,7 @@ impl TurboGui {
             };
 
             let dns_servers_display = if config.network.dns_servers.is_empty() {
-                "None".to_string()
+                "System / Auto".to_string()
             } else {
                 config
                     .network
@@ -453,81 +693,70 @@ impl TurboGui {
                     .join(", ")
             };
 
-            fields.extend([
-                self.build_owned_config_field(
-                    "Server".to_string(),
+            let pairs = vec![
+                (
+                    "Server Endpoint",
                     format_host_port(&config.server.host, config.server.port),
                 ),
-                self.build_owned_config_field(
-                    "Username".to_string(),
-                    config.authentication.username.clone(),
-                ),
-                self.build_owned_config_field("Protocols".to_string(), protocols_display),
-                self.build_owned_config_field("CDN".to_string(), cdn_display),
-                self.build_owned_config_field(
-                    "Camouflage mode".to_string(),
-                    config.camouflage.mode.clone(),
-                ),
-                self.build_owned_config_field(
-                    "Camouflage SNI".to_string(),
-                    config.camouflage.target_sni.clone(),
-                ),
-                // Never show the secret itself, only whether it is set.
-                self.build_owned_config_field(
-                    "Camouflage secret".to_string(),
+                ("Username", config.authentication.username.clone()),
+                ("Protocols", protocols_display),
+                ("Camouflage Mode", config.camouflage.mode.clone()),
+                ("Camouflage SNI", config.camouflage.target_sni.clone()),
+                (
+                    "Camouflage Secret",
                     if config.camouflage.secret.is_some() {
-                        "Configured".to_string()
+                        "Configured (hidden)".to_string()
                     } else {
                         "Not configured".to_string()
                     },
                 ),
-                self.build_owned_config_field("Server pins".to_string(), pins_display),
-                self.build_owned_config_field("Routes".to_string(), routes_display),
-                self.build_owned_config_field("DNS Servers".to_string(), dns_servers_display),
-            ]);
+                ("Server Pins", pins_display),
+                ("CDN Mode", cdn_display),
+                ("Routes", routes_display),
+                ("DNS Servers", dns_servers_display),
+            ];
+
+            for chunk in pairs.chunks(2) {
+                let mut r = row![].spacing(Spacing::LG).width(Length::Fill);
+                for (label, value) in chunk {
+                    r = r.push(
+                        container_widget(
+                            self.build_owned_config_field((*label).to_string(), value.clone()),
+                        )
+                        .padding([Spacing::SM, Spacing::MD])
+                        .width(Length::Fill)
+                        .style(|_theme| CustomContainerStyles::metric_tile()),
+                    );
+                }
+                body = body.push(r);
+            }
         } else {
-            fields.push(
+            body = body.push(
                 text("Configuration could not be loaded")
                     .size(Typography::BODY)
-                    .color(ColorPalette::ERROR)
-                    .into(),
+                    .color(ColorPalette::ERROR),
             );
         }
 
-        // The exact error from Turbo's loader/validate (validation errors
-        // are shown next to the parsed fields, which stay visible).
         if let Some(error) = &entry.parse_error {
-            fields.push(
-                text(error.clone())
-                    .size(Typography::CAPTION)
-                    .color(ColorPalette::ERROR)
-                    .into(),
+            body = body.push(
+                container_widget(
+                    text(error.clone())
+                        .size(Typography::SMALL)
+                        .color(ColorPalette::ERROR),
+                )
+                .padding(Spacing::MD)
+                .width(Length::Fill)
+                .style(|_theme| CustomContainerStyles::status_error()),
             );
         }
 
-        container_widget(
-            column![
-                text("Configuration")
-                    .size(Typography::HEADING)
-                    .color(ColorPalette::TEXT_PRIMARY),
-                column(fields).spacing(Spacing::MD)
-            ]
-            .spacing(Spacing::LG)
-            .height(Length::Shrink),
-        )
-        .padding(Spacing::MD)
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(|_theme| ContainerStyle {
-            background: Some(Background::Color(ColorPalette::BACKGROUND_TERTIARY)),
-            border: Border {
-                color: ColorPalette::BORDER_LIGHT,
-                width: 1.0,
-                radius: border::Radius::from(BorderRadius::STANDARD),
-            },
-            ..ContainerStyle::default()
-        })
-        .into()
+        container_widget(body)
+            .padding(Spacing::LG)
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            .style(|_theme| CustomContainerStyles::card())
+            .into()
     }
 
     /// Builds a single configuration field display with owned strings.
@@ -535,7 +764,7 @@ impl TurboGui {
         column![
             text(label)
                 .size(Typography::CAPTION)
-                .color(ColorPalette::TEXT_SECONDARY),
+                .color(ColorPalette::TEXT_MUTED),
             text(value)
                 .size(Typography::BODY)
                 .color(ColorPalette::TEXT_PRIMARY)
@@ -545,34 +774,37 @@ impl TurboGui {
     }
 
     /// Builds the server pin management section (fetch / paste).
-    ///
-    /// Pin values are never displayed here: the config view only shows how
-    /// many are configured.
     pub fn build_pin_section(&self, entry: &ConfigEntry) -> Element<'_, Message> {
         let busy = self.is_editor_open()
             || self.pin_paste_state.is_some()
             || self.pin_fetch_in_flight
             || entry.state.has_active_instance();
 
+        let fetch_label = if self.pin_fetch_in_flight {
+            "Fetching Pin..."
+        } else {
+            "Fetch Server Pin"
+        };
+
         let fetch_button = if busy || entry.parsed.is_none() {
-            Self::styled_button("Fetch server pin", None, |_theme, _status| {
+            Self::styled_button(fetch_label, None, |_theme, _status| {
                 CustomButtonStyles::disabled()
             })
         } else {
             Self::styled_button(
-                "Fetch server pin",
+                fetch_label,
                 Some(Message::Pin(PinMsg::Fetch)),
                 |theme, status| CustomButtonStyles::secondary_fn()(theme, status),
             )
         };
 
         let paste_button = if busy {
-            Self::styled_button("Paste pin", None, |_theme, _status| {
+            Self::styled_button("Paste Pin", None, |_theme, _status| {
                 CustomButtonStyles::disabled()
             })
         } else {
             Self::styled_button(
-                "Paste pin",
+                "Paste Pin",
                 Some(Message::Pin(PinMsg::PasteOpen)),
                 |theme, status| CustomButtonStyles::secondary_fn()(theme, status),
             )
@@ -580,12 +812,12 @@ impl TurboGui {
 
         container_widget(
             column![
-                text("Server pin")
-                    .size(Typography::HEADING)
-                    .color(ColorPalette::TEXT_PRIMARY),
+                text("SERVER IDENTITY PINNING")
+                    .size(11.0)
+                    .color(ColorPalette::TEXT_MUTED),
                 text(
-                    "Pins are public key hashes, not secrets. Fetch one from the server or \
-                     paste one printed by `turbo pin --cert`."
+                    "SPKI SHA-256 pins verify the server public key in camouflage mode. \
+                     Fetch over TLS (TOFU) or paste output from `turbo pin --cert`."
                 )
                 .size(Typography::CAPTION)
                 .color(ColorPalette::TEXT_SECONDARY),
@@ -594,18 +826,10 @@ impl TurboGui {
             .spacing(Spacing::SM)
             .height(Length::Shrink),
         )
-        .padding(Spacing::MD)
+        .padding(Spacing::LG)
         .width(Length::Fill)
         .height(Length::Shrink)
-        .style(|_theme| ContainerStyle {
-            background: Some(Background::Color(ColorPalette::BACKGROUND_TERTIARY)),
-            border: Border {
-                color: ColorPalette::BORDER_LIGHT,
-                width: 1.0,
-                radius: border::Radius::from(BorderRadius::STANDARD),
-            },
-            ..ContainerStyle::default()
-        })
+        .style(|_theme| CustomContainerStyles::card())
         .into()
     }
 
@@ -631,16 +855,16 @@ impl TurboGui {
             |theme, status| CustomButtonStyles::secondary_fn()(theme, status),
         );
         let insert_button = Self::styled_button(
-            "Insert",
+            "Insert Pin",
             Some(Message::Pin(PinMsg::PasteConfirm)),
             |theme, status| CustomButtonStyles::primary_fn()(theme, status),
         );
 
         let mut content = column![
-            text(format!("Paste pin into {}", state.config_name))
+            text(format!("Paste Server Pin — {}", state.config_name))
                 .size(Typography::TITLE)
                 .color(ColorPalette::TEXT_PRIMARY),
-            text("The pin is validated before it is inserted into camouflage.server_pins.")
+            text("Validated before insertion into camouflage.server_pins.")
                 .size(Typography::BODY)
                 .color(ColorPalette::TEXT_SECONDARY),
             input,
@@ -657,24 +881,16 @@ impl TurboGui {
         }
 
         content = content.push(
-            row![cancel_button, insert_button]
+            row![space::horizontal(), cancel_button, insert_button]
                 .spacing(Spacing::MD)
                 .align_y(Alignment::Center),
         );
 
         let modal_box = container_widget(content)
-            .padding(Spacing::XL)
+            .padding(Spacing::XXL)
             .width(Length::Fixed(Layout::PIN_MODAL_WIDTH))
             .height(Length::Shrink)
-            .style(|_theme| ContainerStyle {
-                background: Some(Background::Color(ColorPalette::BACKGROUND_PRIMARY)),
-                border: Border {
-                    color: ColorPalette::BORDER_LIGHT,
-                    width: 1.0,
-                    radius: border::Radius::from(BorderRadius::LARGE),
-                },
-                ..ContainerStyle::default()
-            });
+            .style(|_theme| CustomContainerStyles::modal());
 
         container_widget(modal_box)
             .width(Length::Fill)
@@ -684,174 +900,16 @@ impl TurboGui {
             .into()
     }
 
-    /// Builds the monitoring section from the ConfigState.
+    /// Kept for compatibility with any direct callers; renders connection telemetry block.
     pub fn build_monitoring_section_from_state(&self, state: &ConfigState) -> Element<'_, Message> {
-        let (status_text, status_color, container_style, metrics) = match state {
-            ConfigState::Idle => (
-                "Disconnected".to_string(),
-                ColorPalette::TEXT_SECONDARY,
-                CustomContainerStyles::status_section(),
-                None,
-            ),
-            ConfigState::Connecting { .. } => (
-                "Connecting...".to_string(),
-                ColorPalette::WARNING,
-                CustomContainerStyles::status_section(),
-                None,
-            ),
-            ConfigState::Connected { metrics, .. } => (
-                "Connected".to_string(),
-                ColorPalette::SUCCESS,
-                CustomContainerStyles::status_connected(),
-                metrics.as_ref(),
-            ),
-            ConfigState::Disconnecting => (
-                "Disconnecting...".to_string(),
-                ColorPalette::WARNING,
-                CustomContainerStyles::status_section(),
-                None,
-            ),
-            ConfigState::Error { error } => (
-                error.to_string(),
-                ColorPalette::ERROR,
-                CustomContainerStyles::status_error(),
-                None,
-            ),
-        };
-
-        let mut content = vec![
-            text("Connection Status")
-                .size(Typography::HEADING)
-                .color(ColorPalette::TEXT_PRIMARY)
-                .into(),
-            text(status_text)
-                .size(Typography::BODY)
-                .color(status_color)
-                .into(),
-        ];
-
-        if let Some(metrics) = metrics {
-            content.extend([
-                container_widget(text(""))
-                    .height(Length::Fixed(Spacing::MD))
-                    .into(),
-                text("Connection Details")
-                    .size(Typography::BODY)
-                    .color(ColorPalette::TEXT_SECONDARY)
-                    .into(),
-                self.build_connection_info(metrics),
-            ]);
+        if let Some(metrics) = state.metrics() {
+            self.build_telemetry_section(metrics)
+        } else {
+            container_widget(text("")).height(Length::Shrink).into()
         }
-
-        container_widget(column(content).spacing(Spacing::SM).height(Length::Shrink))
-            .style(move |_theme| container_style)
-            .padding(Spacing::MD)
-            .width(Length::Fill)
-            .height(Length::Shrink)
-            .into()
     }
 
-    /// Builds the connection information display.
-    ///
-    /// Tunnel addresses are shown for either IP family: the primary address
-    /// (IPv6 on an IPv6-primary server) plus the optional opposite-family
-    /// secondary.
-    pub fn build_connection_info(&self, metrics: &ConnectionMetrics) -> Element<'_, Message> {
-        let mut ip_info = Vec::new();
-
-        for (label, value) in
-            tunnel_address_fields(metrics.client_address, metrics.client_address_v6)
-        {
-            ip_info.push(
-                column![
-                    text(label.replacen("Tunnel IP", "Client tunnel IP", 1))
-                        .size(Typography::CAPTION)
-                        .color(ColorPalette::TEXT_SECONDARY),
-                    text(value)
-                        .size(Typography::BODY)
-                        .color(ColorPalette::TEXT_PRIMARY),
-                ]
-                .spacing(Spacing::XS)
-                .into(),
-            );
-        }
-
-        for (label, value) in
-            tunnel_address_fields(metrics.server_address, metrics.server_address_v6)
-        {
-            ip_info.push(
-                column![
-                    text(label.replacen("Tunnel IP", "Server tunnel IP", 1))
-                        .size(Typography::CAPTION)
-                        .color(ColorPalette::TEXT_SECONDARY),
-                    text(value)
-                        .size(Typography::BODY)
-                        .color(ColorPalette::TEXT_PRIMARY),
-                ]
-                .spacing(Spacing::XS)
-                .into(),
-            );
-        }
-
-        if let Some(protocol) = &metrics.active_protocol {
-            ip_info.push(
-                column![
-                    text("Transport")
-                        .size(Typography::CAPTION)
-                        .color(ColorPalette::TEXT_SECONDARY),
-                    text(protocol.clone())
-                        .size(Typography::BODY)
-                        .color(ColorPalette::TEXT_PRIMARY),
-                ]
-                .spacing(Spacing::XS)
-                .into(),
-            );
-        }
-
-        ip_info.push(
-            column![
-                text("Connected for")
-                    .size(Typography::CAPTION)
-                    .color(ColorPalette::TEXT_SECONDARY),
-                text(format_duration(metrics.connection_duration))
-                    .size(Typography::BODY)
-                    .color(ColorPalette::TEXT_PRIMARY),
-            ]
-            .spacing(Spacing::XS)
-            .into(),
-        );
-
-        let left_column = column(ip_info).spacing(Spacing::XS);
-
-        let right_column = column![
-            column![
-                text("Upload")
-                    .size(Typography::CAPTION)
-                    .color(ColorPalette::TEXT_SECONDARY),
-                text(format_bytes(metrics.bytes_sent))
-                    .size(Typography::BODY)
-                    .color(ColorPalette::ACCENT_PRIMARY),
-            ]
-            .spacing(Spacing::XS),
-            column![
-                text("Download")
-                    .size(Typography::CAPTION)
-                    .color(ColorPalette::TEXT_SECONDARY),
-                text(format_bytes(metrics.bytes_received))
-                    .size(Typography::BODY)
-                    .color(ColorPalette::ACCENT_PRIMARY),
-            ]
-            .spacing(Spacing::XS)
-        ]
-        .spacing(Spacing::XS);
-
-        row![left_column, right_column]
-            .spacing(Spacing::XXXL)
-            .width(Length::Fill)
-            .into()
-    }
-
-    /// Builds the action buttons row based on ConfigState.
+    /// Builds the action buttons row: Hero Connect/Disconnect pill on left, Edit + Delete on right.
     pub fn build_action_buttons_from_state(&self, state: &ConfigState) -> Element<'_, Message> {
         let is_editor_open = self.is_editor_open();
         let is_active = state.has_active_instance();
@@ -859,65 +917,75 @@ impl TurboGui {
         let is_connecting = matches!(state, ConfigState::Connecting { .. });
 
         let connection_button = if is_connected {
-            // Connected -> show Disconnect button
             let message = if !is_editor_open {
                 Some(Message::Instance(InstanceMsg::Disconnect))
             } else {
                 None
             };
+            let mut btn = button_widget(
+                text("Disconnect")
+                    .color(ColorPalette::TEXT_PRIMARY)
+                    .size(Typography::HEADING),
+            )
+            .padding([Spacing::MD, Spacing::XXL]);
+            if let Some(msg) = message {
+                btn = btn.on_press(msg);
+            }
             if is_editor_open {
-                Self::styled_button("Disconnect", message, |_theme, _status| {
-                    CustomButtonStyles::disabled()
-                })
+                btn.style(|_theme, _status| CustomButtonStyles::disabled())
+                    .into()
             } else {
-                Self::styled_button("Disconnect", message, |theme, status| {
-                    CustomButtonStyles::primary_fn()(theme, status)
-                })
+                btn.style(CustomButtonStyles::hero_disconnect_fn()).into()
             }
         } else if is_connecting {
-            // Connecting -> show Cancel button
             Self::styled_button(
-                "Cancel",
+                "Cancel Connection",
                 Some(Message::Instance(InstanceMsg::CancelConnect)),
                 |theme, status| CustomButtonStyles::danger_fn()(theme, status),
             )
         } else if matches!(state, ConfigState::Disconnecting) {
-            // Disconnecting -> show disabled button
             Self::styled_button("Disconnecting...", None, |_theme, _status| {
                 CustomButtonStyles::disabled()
             })
         } else {
-            // Idle or Error -> show Connect button
             let message = if !is_editor_open {
                 Some(Message::Instance(InstanceMsg::Connect))
             } else {
                 None
             };
+            let mut btn = button_widget(
+                text("Connect")
+                    .color(if message.is_some() {
+                        ColorPalette::TEXT_PRIMARY
+                    } else {
+                        ColorPalette::TEXT_MUTED
+                    })
+                    .size(Typography::HEADING),
+            )
+            .padding([Spacing::MD, Spacing::XXL]);
+            if let Some(msg) = message {
+                btn = btn.on_press(msg);
+            }
             if is_editor_open {
-                Self::styled_button("Connect", message, |_theme, _status| {
-                    CustomButtonStyles::disabled()
-                })
+                btn.style(|_theme, _status| CustomButtonStyles::disabled())
+                    .into()
             } else {
-                Self::styled_button("Connect", message, |theme, status| {
-                    CustomButtonStyles::primary_fn()(theme, status)
-                })
+                btn.style(CustomButtonStyles::hero_connect_fn()).into()
             }
         };
 
-        // Edit button - disabled when editor is open OR when instance is active
         let edit_button = if is_editor_open || is_active {
-            Self::styled_button("Edit", None, |_theme, _status| {
+            Self::styled_button("Edit TOML", None, |_theme, _status| {
                 CustomButtonStyles::disabled()
             })
         } else {
             Self::styled_button(
-                "Edit",
+                "Edit TOML",
                 Some(Message::Editor(EditorMsg::Open)),
                 |theme, status| CustomButtonStyles::secondary_fn()(theme, status),
             )
         };
 
-        // Delete button - disabled when active or editor open
         let delete_button = if is_active || is_editor_open {
             Self::styled_button("Delete", None, |_theme, _status| {
                 CustomButtonStyles::disabled()
@@ -930,24 +998,38 @@ impl TurboGui {
             )
         };
 
-        row![connection_button, edit_button, delete_button]
-            .spacing(Spacing::MD)
-            .width(Length::Fill)
-            .into()
+        row![
+            connection_button,
+            space::horizontal(),
+            edit_button,
+            delete_button
+        ]
+        .spacing(Spacing::MD)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
     }
 
-    /// Builds the content shown when no configuration is selected.
+    /// Builds the modern welcome empty state when no configuration is selected.
     pub fn build_no_selection_content(&self) -> Element<'_, Message> {
         let mut contents: Vec<Element<'_, Message>> = vec![
-            text("No configuration selected")
+            image_widget(image_widget::Handle::from_bytes(APP_ICON_PNG))
+                .width(Length::Fixed(104.0))
+                .height(Length::Fixed(104.0))
+                .into(),
+            text("Turbo VPN")
                 .size(Typography::TITLE_LARGE)
-                .color(ColorPalette::TEXT_SECONDARY)
+                .color(ColorPalette::TEXT_PRIMARY)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
                 .align_x(Horizontal::Center)
                 .width(Length::Fill)
                 .into(),
-            text("Select a configuration from the left panel or create a new one")
+            text("Choose a profile from the sidebar or create a new stealth VPN configuration.")
                 .size(Typography::BODY)
-                .color(ColorPalette::TEXT_MUTED)
+                .color(ColorPalette::TEXT_SECONDARY)
                 .align_x(Horizontal::Center)
                 .width(Length::Fill)
                 .into(),
@@ -977,7 +1059,7 @@ impl TurboGui {
 
         container_widget(
             column(contents)
-                .spacing(Spacing::MD)
+                .spacing(Spacing::LG)
                 .width(Length::Fill)
                 .align_x(Horizontal::Center),
         )

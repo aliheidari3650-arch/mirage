@@ -141,14 +141,27 @@ fn classify_target_tun(
     resolve_gateway_iface: impl FnOnce(IpAddr) -> Option<String>,
 ) -> TunCheck {
     use crate::network::route::RouteTarget;
-    let Some(tun) = tun_name else {
-        return TunCheck::Safe;
-    };
     let iface = match target {
         RouteTarget::Interface(iface) | RouteTarget::GatewayOnInterface(_, iface) => {
             Some(iface.clone())
         }
         RouteTarget::Gateway(gw) => resolve_gateway_iface(*gw),
+    };
+    let Some(tun) = tun_name else {
+        // Even without an explicit configured interface_name, catch routes
+        // pointing through a leftover `turbo*` interface or a gateway inside
+        // the tunnel's own address range.
+        if let Some(ref name) = iface {
+            if name.starts_with("turbo") {
+                return TunCheck::UsesTun;
+            }
+        }
+        if let RouteTarget::Gateway(gw) | RouteTarget::GatewayOnInterface(gw, _) = target {
+            if tunnel_nets.iter().any(|net| net.contains(gw)) {
+                return TunCheck::UsesTun;
+            }
+        }
+        return TunCheck::Safe;
     };
     match iface {
         Some(iface) if iface == tun => TunCheck::UsesTun,
@@ -632,7 +645,7 @@ impl TurboClient {
         let target_parallel_connections = self.config.transport.parallel_connections;
         let use_mux = target_parallel_connections > 1;
 
-        let relayer = if use_mux {
+        let mut relayer = if use_mux {
             self.setup_mux_relay(
                 interface,
                 primary_reader,
@@ -655,17 +668,22 @@ impl TurboClient {
             )?
         };
 
-        // 7. Signal successful connection
+        // 7. Signal successful connection (routes and DNS are already installed)
         if let Some(tx) = connection_event_tx {
             let _ = tx.send(());
         }
 
-        // 8. Wait for shutdown
+        // 8. Wait for shutdown — explicitly await relayer teardown before
+        // returning so Interface::drop cleans up /1 routes and DNS before
+        // `_route_guards` is dropped.
         if let Some(signal) = shutdown_signal {
             tokio::select! {
                 res = relayer.wait_for_shutdown() => res?,
                 _ = signal => {
                     info!("Shutdown signal received, closing connection...");
+                    if let Err(e) = relayer.shutdown().await {
+                        warn!("Relayer shutdown returned error: {e}");
+                    }
                 }
             }
         } else {
@@ -909,15 +927,16 @@ impl TurboClient {
         let auth_client = AuthClient::new(
             authenticator,
             Duration::from_secs(self.config.connection.timeout_s),
-            // Exchange a fresh per-connection nonce when inner encryption is
-            // enabled; the relay derives this connection's keys from it.
+            // Encrypt & authenticate auth handshake + exchange a fresh
+            // per-connection nonce when inner encryption is enabled.
             self.config.obfuscation.inner_encryption,
+            self.config.camouflage.inner_key.clone(),
         );
 
         let session = auth_client.authenticate(read_half, write_half).await?;
 
         info!("Successfully authenticated");
-        info!("Session ID: {:02x?}", session.session_id);
+        tracing::debug!("Session ID: {:02x?}", session.session_id);
         info!(
             "Parallel connections configured: {}",
             self.config.transport.parallel_connections

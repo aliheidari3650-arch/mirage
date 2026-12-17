@@ -4,7 +4,6 @@
 //! establishment, DNS resolution, and endpoint caching.
 
 use crate::config::{ClientConfig, TransportProtocol};
-#[cfg(not(target_os = "ios"))]
 use crate::network::socket_protect;
 use crate::transport::udp::QuicStream;
 use crate::{Result, TurboError};
@@ -497,7 +496,7 @@ impl TurboClient {
                             debug!("TCP connection established to {}", winner_addr);
 
                             // TLS handshake (shared with WebSocket / gRPC).
-                            let tls_stream = connect_tls_stream(
+                            match connect_tls_stream(
                                 &self.config,
                                 tcp_stream,
                                 &connection_string,
@@ -505,14 +504,25 @@ impl TurboClient {
                                 None,
                                 Duration::from_secs(self.config.connection.timeout_s),
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(tls_stream) => {
+                                    info!(
+                                        "TLS connection established: {} (Protocol: TCP, Winner: {})",
+                                        connection_string, winner_addr
+                                    );
 
-                            info!(
-                                "TLS connection established: {} (Protocol: TCP, Winner: {})",
-                                connection_string, winner_addr
-                            );
-
-                            return Ok((Box::new(tls_stream), winner_addr, protocol.to_string()));
+                                    return Ok((
+                                        Box::new(tls_stream),
+                                        winner_addr,
+                                        protocol.to_string(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    warn!("TCP TLS handshake failed to {}: {}", winner_addr, e);
+                                    last_error = Some(e);
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!("TCP Happy Eyeballs failed: {}", e);
@@ -715,9 +725,9 @@ impl TurboClient {
             }
         }
 
-        // QUIC Connection - Attempt Reuse
+        // QUIC Connection - Attempt Reuse (only when target address still matches)
         if let Some(conn) = &self.quic_connection {
-            if conn.close_reason().is_none() {
+            if conn.close_reason().is_none() && conn.remote_address() == server_addr {
                 match conn.open_bi().await {
                     Ok((send, recv)) => {
                         debug!("Reusing existing QUIC connection to {}", server_addr);

@@ -35,7 +35,7 @@ clap = { workspace = true }
 toml_edit = "0.22"
 
 # GUI
-iced = { workspace = true }
+iced = { workspace = true, features = ["image"] }
 
 # Networking
 ipnet = { workspace = true }
@@ -61,6 +61,9 @@ privesc = { workspace = true }
 # Utils
 regex = { workspace = true }
 thiserror = { workspace = true }
+hex = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

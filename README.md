@@ -1,8 +1,18 @@
-# Turbo (in development / testing)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/common/icon@2x.png">
+    <source media="(prefers-color-scheme: light)" srcset="resources/common/icon-light.png">
+    <img src="resources/common/icon@2x.png" alt="Turbo VPN Logo" width="168">
+  </picture>
+</p>
 
-[![Crates.io](https://img.shields.io/crates/v/turbo-vpn.svg)](https://crates.io/crates/turbo-vpn)
-[![Documentation](https://docs.rs/turbo-vpn/badge.svg)](https://docs.rs/turbo-vpn/)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENCE)
+<h1 align="center">Turbo VPN</h1>
+
+<p align="center">
+  <a href="https://crates.io/crates/turbo-vpn"><img src="https://img.shields.io/crates/v/turbo-vpn.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/turbo-vpn/"><img src="https://docs.rs/turbo-vpn/badge.svg" alt="Documentation"></a>
+  <a href="LICENCE"><img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License: AGPL-3.0"></a>
+</p>
 
 > **A stealth L3 VPN written in Rust, built to blend in with ordinary HTTPS traffic.** 🕶️
 

@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::Result;
 
@@ -103,14 +103,75 @@ pub trait TargetResolver: Send + Sync {
 /// Resolver backed by the system resolver via tokio's blocking DNS lookup.
 pub struct SystemResolver;
 
+/// Returns `true` only for globally routable unicast IP addresses that are safe
+/// to dial as an upstream camouflage proxy target (blocks SSRF against loopback,
+/// cloud metadata `169.254.0.0/16`, RFC1918/ULA private ranges, multicast,
+/// broadcast, CGNAT, and IPv4-mapped internal addresses).
+pub fn is_safe_proxy_target_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+            {
+                return false;
+            }
+            // Shared Address Space (RFC 6598): 100.64.0.0/10
+            if a == 100 && (64..=127).contains(&b) {
+                return false;
+            }
+            // "This network" (0.0.0.0/8) and Reserved / Future use (240.0.0.0/4)
+            if a == 0 || a >= 240 {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_safe_proxy_target_ip(IpAddr::V4(mapped));
+            }
+            if v6.is_loopback() || v6.is_multicast() || v6.is_unspecified() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // Unique Local Addresses (fc00::/7)
+            if (seg0 & 0xfe00) == 0xfc00 {
+                return false;
+            }
+            // Unicast Link-Local (fe80::/10) and deprecated Site-Local (fec0::/10)
+            if (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0 {
+                return false;
+            }
+            // Documentation prefix (2001:db8::/32)
+            if seg0 == 0x2001 && v6.segments()[1] == 0x0db8 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
 #[async_trait]
 impl TargetResolver for SystemResolver {
     async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
         // Dedup while preserving the order returned by getaddrinfo (A and
-        // AAAA both arrive here).
+        // AAAA both arrive here), filtering out non-global/internal IPs to
+        // prevent SSRF and self-proxy loops.
         let mut seen: Vec<IpAddr> = Vec::new();
         for addr in tokio::net::lookup_host((host, 0)).await? {
             let ip = addr.ip();
+            if !is_safe_proxy_target_ip(ip) {
+                warn!(
+                    "Ignoring non-public proxy target IP {} resolved for '{}'",
+                    ip, host
+                );
+                continue;
+            }
             if !seen.contains(&ip) {
                 seen.push(ip);
             }
@@ -715,136 +776,190 @@ where
     let (mut source_read, mut source_write) = tokio::io::split(source);
     let (mut target_read, mut target_write) = tokio::io::split(target);
 
-    let mut client_buf = vec![0u8; RELAY_BUFFER_SIZE];
-    let mut target_buf = vec![0u8; RELAY_BUFFER_SIZE];
-    let mut budget = limits.max_bytes;
-    let mut client_open = true;
-    let mut target_open = true;
-    // Deadline for the next read, write or shutdown: any forwarded byte in
-    // either direction pushes it forward, so a firing timer really means no
-    // bytes flowed either way.
-    let mut idle_deadline = tokio::time::Instant::now() + limits.idle;
+    let budget = Arc::new(AtomicU64::new(limits.max_bytes));
+    let started = tokio::time::Instant::now();
+    // Milliseconds since `started` of the most recent forwarded bytes in either direction.
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let abort_notify = Arc::new(Notify::new());
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let idle = limits.idle;
+    let max_bytes = limits.max_bytes;
 
-    let copy = async {
+    let reserve_budget = |budget: &AtomicU64, n: usize| -> usize {
+        let mut cur = budget.load(Ordering::SeqCst);
         loop {
-            if !client_open && !target_open {
-                debug!("Relay finished: both directions closed");
-                return;
+            let take = (n as u64).min(cur);
+            match budget.compare_exchange_weak(cur, cur - take, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return take as usize,
+                Err(next) => cur = next,
             }
-            let now = tokio::time::Instant::now();
-            if now >= idle_deadline {
-                debug!(
-                    "Relay idle for {} s with no bytes in either direction; closing connection",
-                    limits.idle.as_secs()
-                );
-                return;
-            }
+        }
+    };
 
-            tokio::select! {
-                read = source_read.read(&mut client_buf), if client_open => match read {
+    let trigger_abort = |aborted: &std::sync::atomic::AtomicBool, notify: &Notify| {
+        aborted.store(true, Ordering::Release);
+        notify.notify_waiters();
+    };
+
+    let c2t = {
+        let budget = budget.clone();
+        let last_activity_ms = last_activity_ms.clone();
+        let abort_notify = abort_notify.clone();
+        let aborted = aborted.clone();
+        async move {
+            let mut buf = vec![0u8; RELAY_BUFFER_SIZE];
+            loop {
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
+                let read = tokio::select! {
+                    biased;
+                    _ = abort_notify.notified() => return,
+                    r = source_read.read(&mut buf) => r,
+                };
+                match read {
                     Ok(0) => {
-                        // Half-close: the client stopped sending. Forward
-                        // the FIN to the target, keep target -> client
-                        // running.
                         debug!("Relay: client EOF; shutting down target write side");
-                        if tokio::time::timeout_at(idle_deadline, target_write.shutdown())
-                            .await
-                            .is_err()
-                        {
-                            debug!("Relay: target write side stalled; closing connection");
-                            return;
+                        let shutdown = tokio::select! {
+                            biased;
+                            _ = abort_notify.notified() => return,
+                            r = target_write.shutdown() => r,
+                        };
+                        if let Err(e) = shutdown {
+                            debug!("Relay: target shutdown failed ({e}); closing connection");
+                            trigger_abort(&aborted, &abort_notify);
                         }
-                        client_open = false;
+                        return;
                     }
                     Ok(n) => {
-                        // Enforce the byte budget BEFORE forwarding: a chunk
-                        // crossing the cap is truncated to the remaining
-                        // budget, forwarded, and the connection then closed.
-                        let to_write = (n as u64).min(budget) as usize;
-                        if to_write > 0
-                            && tokio::time::timeout_at(
-                                idle_deadline,
-                                target_write.write_all(&client_buf[..to_write]),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            debug!("Relay: target write stalled or failed; closing connection");
-                            return;
+                        let to_write = reserve_budget(&budget, n);
+                        if to_write > 0 {
+                            let written = tokio::select! {
+                                biased;
+                                _ = abort_notify.notified() => return,
+                                r = target_write.write_all(&buf[..to_write]) => r,
+                            };
+                            if let Err(e) = written {
+                                debug!("Relay: target write failed ({e}); closing connection");
+                                trigger_abort(&aborted, &abort_notify);
+                                return;
+                            }
+                            let elapsed_ms =
+                                started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
                         }
-                        budget -= to_write as u64;
-                        idle_deadline = tokio::time::Instant::now() + limits.idle;
                         if to_write < n {
                             debug!(
                                 "Relay hit the {} MiB per-connection byte cap; closing connection",
-                                limits.max_bytes / (1024 * 1024)
+                                max_bytes / (1024 * 1024)
                             );
+                            trigger_abort(&aborted, &abort_notify);
                             return;
                         }
                     }
                     Err(e) => {
                         debug!("Relay: client read error: {e}; closing connection");
+                        trigger_abort(&aborted, &abort_notify);
                         return;
                     }
-                },
-                read = target_read.read(&mut target_buf), if target_open => match read {
-                    Ok(0) => {
-                        // Half-close: the target stopped sending. Forward
-                        // the FIN to the client, keep client -> target
-                        // running.
-                        debug!("Relay: target EOF; shutting down client write side");
-                        if tokio::time::timeout_at(idle_deadline, source_write.shutdown())
-                            .await
-                            .is_err()
-                        {
-                            debug!("Relay: client write side stalled; closing connection");
-                            return;
-                        }
-                        target_open = false;
-                    }
-                    Ok(n) => {
-                        let to_write = (n as u64).min(budget) as usize;
-                        if to_write > 0
-                            && tokio::time::timeout_at(
-                                idle_deadline,
-                                source_write.write_all(&target_buf[..to_write]),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            debug!("Relay: client write stalled or failed; closing connection");
-                            return;
-                        }
-                        budget -= to_write as u64;
-                        idle_deadline = tokio::time::Instant::now() + limits.idle;
-                        if to_write < n {
-                            debug!(
-                                "Relay hit the {} MiB per-connection byte cap; closing connection",
-                                limits.max_bytes / (1024 * 1024)
-                            );
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        debug!("Relay: target read error: {e}; closing connection");
-                        return;
-                    }
-                },
-                // Recreated every iteration with the current idle deadline,
-                // so any copied byte pushes it forward.
-                _ = tokio::time::sleep_until(idle_deadline) => {
-                    debug!(
-                        "Relay idle for {} s with no bytes in either direction; closing connection",
-                        limits.idle.as_secs()
-                    );
-                    return;
                 }
             }
         }
     };
 
-    // The absolute timeout bounds everything, including reads and writes
-    // that outlive the idle deadline within a single iteration.
+    let t2c = {
+        let budget = budget.clone();
+        let last_activity_ms = last_activity_ms.clone();
+        let abort_notify = abort_notify.clone();
+        let aborted = aborted.clone();
+        async move {
+            let mut buf = vec![0u8; RELAY_BUFFER_SIZE];
+            loop {
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
+                let read = tokio::select! {
+                    biased;
+                    _ = abort_notify.notified() => return,
+                    r = target_read.read(&mut buf) => r,
+                };
+                match read {
+                    Ok(0) => {
+                        debug!("Relay: target EOF; shutting down client write side");
+                        let shutdown = tokio::select! {
+                            biased;
+                            _ = abort_notify.notified() => return,
+                            r = source_write.shutdown() => r,
+                        };
+                        if let Err(e) = shutdown {
+                            debug!("Relay: client shutdown failed ({e}); closing connection");
+                            trigger_abort(&aborted, &abort_notify);
+                        }
+                        return;
+                    }
+                    Ok(n) => {
+                        let to_write = reserve_budget(&budget, n);
+                        if to_write > 0 {
+                            let written = tokio::select! {
+                                biased;
+                                _ = abort_notify.notified() => return,
+                                r = source_write.write_all(&buf[..to_write]) => r,
+                            };
+                            if let Err(e) = written {
+                                debug!("Relay: client write failed ({e}); closing connection");
+                                trigger_abort(&aborted, &abort_notify);
+                                return;
+                            }
+                            let elapsed_ms =
+                                started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+                        }
+                        if to_write < n {
+                            debug!(
+                                "Relay hit the {} MiB per-connection byte cap; closing connection",
+                                max_bytes / (1024 * 1024)
+                            );
+                            trigger_abort(&aborted, &abort_notify);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Relay: target read error: {e}; closing connection");
+                        trigger_abort(&aborted, &abort_notify);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    let idle_watchdog = async {
+        loop {
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            let deadline = started + Duration::from_millis(last_ms) + idle;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                debug!(
+                    "Relay idle for {} s with no bytes in either direction; closing connection",
+                    idle.as_secs()
+                );
+                trigger_abort(&aborted, &abort_notify);
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+
+    let copy = async {
+        tokio::select! {
+            _ = async { tokio::join!(c2t, t2c); } => {
+                debug!("Relay finished: both directions closed");
+            }
+            _ = idle_watchdog => {}
+        }
+    };
+
     match tokio::time::timeout(limits.absolute, copy).await {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -1076,12 +1191,38 @@ mod tests {
     // ─── ProxyTargetCache ────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn cache_resolves_localhost_at_startup() {
+    async fn system_resolver_rejects_loopback_and_internal_targets() {
         let cache =
             ProxyTargetCache::create("localhost", UPSTREAM_PORT, Arc::new(SystemResolver)).await;
-        let addr = cache.next_addr().expect("localhost must resolve");
-        assert_eq!(addr.port(), UPSTREAM_PORT);
-        assert!(addr.ip().is_loopback(), "got {addr}");
+        assert!(
+            cache.next_addr().is_none(),
+            "SystemResolver must reject loopback SSRF targets"
+        );
+
+        // Verify SSRF IP classification directly across IPv4 and IPv6 ranges.
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_safe_proxy_target_ip(ip), "{blocked} must be rejected");
+        }
+        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_safe_proxy_target_ip(ip), "{allowed} must be allowed");
+        }
     }
 
     #[tokio::test]
