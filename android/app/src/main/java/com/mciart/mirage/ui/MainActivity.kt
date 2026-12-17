@@ -11,35 +11,76 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.mciart.mirage.MirageApp
 import com.mciart.mirage.MirageVpnService
@@ -52,24 +93,62 @@ import com.mciart.mirage.model.toToml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.ln
+import kotlin.math.pow
+
+private object MirageColors {
+    val Canvas = Color(0xFF0B0F19)
+    val Surface = Color(0xFF111827)
+    val Card = Color(0xFF162033)
+    val Control = Color(0xFF1E293B)
+    val Border = Color(0xFF26344D)
+    val AccentBlue = Color(0xFF2563EB)
+    val AccentCyan = Color(0xFF38BDF8)
+    val Emerald = Color(0xFF10B981)
+    val Amber = Color(0xFFF59E0B)
+    val Coral = Color(0xFFEF4444)
+    val TextPrimary = Color(0xFFF8FAFC)
+    val TextSecondary = Color(0xFF94A3B8)
+    val TextMuted = Color(0xFF64748B)
+}
+
+private val MirageDarkColorScheme = darkColorScheme(
+    primary = MirageColors.AccentCyan,
+    onPrimary = Color(0xFF04121F),
+    secondary = MirageColors.AccentBlue,
+    background = MirageColors.Canvas,
+    onBackground = MirageColors.TextPrimary,
+    surface = MirageColors.Surface,
+    onSurface = MirageColors.TextPrimary,
+    surfaceVariant = MirageColors.Card,
+    onSurfaceVariant = MirageColors.TextSecondary,
+    error = MirageColors.Coral,
+    outline = MirageColors.Border,
+)
 
 /**
- * Minimal 7B screen (design §11 stage 7B): profile name/host/port/username/
- * password/secret/pins → TOML → validated, encrypted at rest, connect.
- * The full editor is 7C (§8.2). Secrets are never logged; the TOML is only
- * handed to Rust / the encrypted store.
+ * Modern Mirage Obsidian Compose client for Android.
+ *
+ * Security invariants preserved:
+ * - `FLAG_SECURE` prevents credential leakage into recent-apps screenshots.
+ * - Rust `validateConfig` runs off the main thread before persisting or connecting.
+ * - Profile secrets are stored AES-256-GCM encrypted in Android Keystore (`ProfileStore`).
+ * - Secrets are never logged.
  */
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Keep the credential/profile screen out of recent-apps snapshots
-        // and screenshots (gate note N9).
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        window.statusBarColor = android.graphics.Color.parseColor("#0B0F19")
+        window.navigationBarColor = android.graphics.Color.parseColor("#111827")
         handleDeepLink(intent)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme(colorScheme = MirageDarkColorScheme) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MirageColors.Canvas
+                ) {
                     MirageScreen()
                 }
             }
@@ -83,9 +162,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
-        // Cold start (onCreate intent) and warm start (onNewIntent) alike
-        // (gate note M7). Deep-link import (design §8.4) lands in 7C.
-        // Never log the URI: the full form may carry secrets in its fragment.
         if (intent?.data?.scheme == "mirage") {
             Toast.makeText(
                 this,
@@ -103,24 +179,25 @@ private fun MirageScreen() {
     val state by MirageApp.controller.state.collectAsState()
     val logs by MirageApp.controller.logs.collectAsState()
 
+    var selectedTab by remember { mutableIntStateOf(0) }
     var fields by remember { mutableStateOf(ProfileFields()) }
+    var portText by remember { mutableStateOf("443") }
     var loaded by remember { mutableStateOf(false) }
+    var validating by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var statusNotice by remember { mutableStateOf<String?>(null) }
     var pinsText by remember { mutableStateOf("") }
 
-    // Load the stored (encrypted) profile once, off the main thread.
     LaunchedEffect(Unit) {
         val stored = withContext(Dispatchers.IO) { ProfileStore(context.filesDir).load() }
         if (stored != null) {
             fields = stored
+            portText = stored.port.toString()
             pinsText = stored.serverPins.joinToString("\n")
         }
         loaded = true
     }
 
-    // POST_NOTIFICATIONS after first successful connect (design §9.5),
-    // asked at most once per activity lifetime (gate note M4: the state
-    // changes every metrics tick while Connected).
     var notifPermissionAsked by remember { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -142,10 +219,10 @@ private fun MirageScreen() {
     }
 
     fun currentFields(): ProfileFields = fields.copy(
+        port = portText.trim().toIntOrNull() ?: 0,
         serverPins = pinsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
     )
 
-    // VpnService.prepare() consent (design §9.4): non-null intent = ask first.
     var pendingStart by remember { mutableStateOf<(() -> Unit)?>(null) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -169,126 +246,698 @@ private fun MirageScreen() {
         }
     }
 
-    fun saveAndConnect() {
+    fun requestDisconnect() {
+        val stopIntent = Intent(context, MirageVpnService::class.java).apply {
+            action = MirageVpnService.ACTION_DISCONNECT
+        }
+        try {
+            context.startService(stopIntent)
+        } catch (_: Exception) {
+            MirageApp.controller.disconnect()
+        }
+    }
+
+    fun saveAndMaybeConnect(connectAfterSave: Boolean) {
+        if (validating) return
         val profile = currentFields()
         val fastFail = profile.fastFailError()
         if (fastFail != null) {
             errorText = fastFail
+            statusNotice = null
+            if (connectAfterSave && selectedTab == 0) selectedTab = 1
             return
         }
         errorText = null
+        statusNotice = null
+        validating = true
         scope.launch {
-            // Rust is the source of truth: validate before saving/connecting.
-            val validationError = withContext(Dispatchers.IO) {
-                try {
-                    RealNativeBridge().validateConfig(profile.toToml())
-                } catch (e: LinkageError) {
-                    e.message ?: "native library failed to load"
-                } catch (e: Exception) {
-                    e.message ?: "validation failed"
+            try {
+                val validationError = withContext(Dispatchers.IO) {
+                    try {
+                        RealNativeBridge().validateConfig(profile.toToml())
+                    } catch (e: LinkageError) {
+                        e.message ?: "native library failed to load"
+                    } catch (e: Exception) {
+                        e.message ?: "validation failed"
+                    }
                 }
-            }
-            if (validationError != null) {
-                errorText = validationError
-                return@launch
-            }
-            val saveError = withContext(Dispatchers.IO) {
-                try {
-                    ProfileStore(context.filesDir).save(profile)
-                    null
-                } catch (e: Exception) {
-                    e.message ?: "failed to save profile"
+                if (validationError != null) {
+                    errorText = validationError
+                    return@launch
                 }
-            }
-            if (saveError != null) {
-                errorText = saveError
-                return@launch
-            }
-            startVpnWithConsent {
-                // minSdk is 26, so startForegroundService always exists.
-                val intent = MirageVpnService.startIntent(
-                    context, MirageVpnService.PRIMARY_PROFILE_ID
-                )
-                context.startForegroundService(intent)
+                val saveError = withContext(Dispatchers.IO) {
+                    try {
+                        ProfileStore(context.filesDir).save(profile)
+                        null
+                    } catch (e: Exception) {
+                        e.message ?: "failed to save profile"
+                    }
+                }
+                if (saveError != null) {
+                    errorText = saveError
+                    return@launch
+                }
+                fields = profile
+                if (connectAfterSave) {
+                    selectedTab = 0
+                    startVpnWithConsent {
+                        val intent = MirageVpnService.startIntent(
+                            context, MirageVpnService.PRIMARY_PROFILE_ID
+                        )
+                        context.startForegroundService(intent)
+                    }
+                } else {
+                    statusNotice = "Configuration validated and saved securely."
+                }
+            } finally {
+                validating = false
             }
         }
+    }
+
+    Scaffold(
+        containerColor = MirageColors.Canvas,
+        bottomBar = {
+            NavigationBar(
+                containerColor = MirageColors.Surface,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Home, contentDescription = "Connect") },
+                    label = { Text("Connect") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MirageColors.AccentCyan,
+                        selectedTextColor = MirageColors.AccentCyan,
+                        unselectedIconColor = MirageColors.TextMuted,
+                        unselectedTextColor = MirageColors.TextMuted,
+                        indicatorColor = MirageColors.AccentCyan.copy(alpha = 0.14f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Profile") },
+                    label = { Text("Profile") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MirageColors.AccentCyan,
+                        selectedTextColor = MirageColors.AccentCyan,
+                        unselectedIconColor = MirageColors.TextMuted,
+                        unselectedTextColor = MirageColors.TextMuted,
+                        indicatorColor = MirageColors.AccentCyan.copy(alpha = 0.14f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Info, contentDescription = "Logs") },
+                    label = { Text("Logs") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MirageColors.AccentCyan,
+                        selectedTextColor = MirageColors.AccentCyan,
+                        unselectedIconColor = MirageColors.TextMuted,
+                        unselectedTextColor = MirageColors.TextMuted,
+                        indicatorColor = MirageColors.AccentCyan.copy(alpha = 0.14f)
+                    )
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (selectedTab) {
+                0 -> ConnectTab(
+                    state = state,
+                    profile = currentFields(),
+                    loaded = loaded,
+                    validating = validating,
+                    errorText = errorText,
+                    onConnect = { saveAndMaybeConnect(connectAfterSave = true) },
+                    onDisconnect = { requestDisconnect() },
+                    onEditProfile = { selectedTab = 1 }
+                )
+                1 -> ProfileTab(
+                    fields = fields,
+                    portText = portText,
+                    pinsText = pinsText,
+                    errorText = errorText,
+                    statusNotice = statusNotice,
+                    validating = validating,
+                    connected = state !is VpnState.Disconnected,
+                    onFieldsChange = { fields = it },
+                    onPortChange = { portText = it },
+                    onPinsChange = { pinsText = it },
+                    onSaveOnly = { saveAndMaybeConnect(connectAfterSave = false) },
+                    onSaveAndConnect = { saveAndMaybeConnect(connectAfterSave = true) }
+                )
+                2 -> LogsTab(logs = logs)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectTab(
+    state: VpnState,
+    profile: ProfileFields,
+    loaded: Boolean,
+    validating: Boolean,
+    errorText: String?,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onEditProfile: () -> Unit,
+) {
+    val isConnected = state is VpnState.Connected
+    val isBusy = validating || state is VpnState.Connecting ||
+        state is VpnState.Preparing || state is VpnState.Disconnecting ||
+        state is VpnState.Reconnecting
+
+    val accent = when (state) {
+        is VpnState.Connected -> MirageColors.Emerald
+        is VpnState.Connecting, is VpnState.Preparing,
+        is VpnState.Disconnecting, is VpnState.Reconnecting -> MirageColors.Amber
+        is VpnState.Error -> MirageColors.Coral
+        VpnState.Disconnected -> MirageColors.AccentCyan
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        Text("Mirage", style = MaterialTheme.typography.headlineMedium)
-        Text(statusLine(state), style = MaterialTheme.typography.bodyMedium)
-        if (state is VpnState.Error) {
-            Text(
-                "Error: ${(state as VpnState.Error).message}",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall
+        // Top Brand Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "MIRAGE",
+                    color = MirageColors.TextPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 2.sp
+                )
+                Text(
+                    text = "Stealth Multi-Transport VPN",
+                    color = MirageColors.TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+            StatusPill(text = shortStatus(state), accent = accent)
+        }
+
+        // Hero Glowing Power Ring Card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = MirageColors.Card,
+            border = BorderStroke(
+                width = if (isConnected) 1.5.dp else 1.dp,
+                color = if (isConnected) MirageColors.Emerald.copy(alpha = 0.6f) else MirageColors.Border
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 28.dp, horizontal = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(168.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = loaded && !validating) {
+                            if (isConnected || isBusy) onDisconnect() else onConnect()
+                        }
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(accent.copy(alpha = 0.30f), Color.Transparent),
+                                center = center,
+                                radius = size.minDimension / 2f
+                            )
+                        )
+                        drawCircle(
+                            color = MirageColors.Surface,
+                            radius = size.minDimension * 0.36f
+                        )
+                        drawCircle(
+                            color = accent,
+                            radius = size.minDimension * 0.36f,
+                            style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(32.dp),
+                                color = accent,
+                                strokeWidth = 3.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = if (isConnected) "Disconnect" else "Connect",
+                                tint = accent,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                        Text(
+                            text = when {
+                                isConnected -> "DISCONNECT"
+                                isBusy -> "CANCEL"
+                                else -> "CONNECT"
+                            },
+                            color = MirageColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                    }
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = profile.displayName().ifBlank { "No Profile Configured" },
+                        color = MirageColors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (profile.host.isNotBlank()) {
+                            "${profile.host}:${profile.port} · ${profile.mode.uppercase()}"
+                        } else {
+                            "Tap Profile below to configure your server"
+                        },
+                        color = MirageColors.TextSecondary,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                if (profile.host.isBlank()) {
+                    OutlinedButton(
+                        onClick = onEditProfile,
+                        border = BorderStroke(1.dp, MirageColors.AccentCyan),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Configure Server", color = MirageColors.AccentCyan)
+                    }
+                }
+            }
+        }
+
+        // Error banner
+        val displayError = errorText ?: (state as? VpnState.Error)?.let {
+            "Error (${it.code}): ${it.message}"
+        }
+        if (displayError != null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = MirageColors.Coral.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MirageColors.Coral.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = displayError,
+                    color = MirageColors.Coral,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+
+        // Live Telemetry 2x2 Grid
+        if (state is VpnState.Connected) {
+            val m = state.metrics
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "LIVE TELEMETRY",
+                    color = MirageColors.TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MetricTile(
+                        label = "DOWNLOAD",
+                        value = formatBytes(m.bytesReceived),
+                        accent = MirageColors.AccentCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        label = "UPLOAD",
+                        value = formatBytes(m.bytesSent),
+                        accent = MirageColors.Emerald,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MetricTile(
+                        label = "UPTIME",
+                        value = formatUptime(m.uptimeSeconds),
+                        accent = MirageColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        label = "TRANSPORT",
+                        value = m.activeProtocol.ifBlank { profile.protocols.joinToString(",") },
+                        accent = MirageColors.Amber,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileTab(
+    fields: ProfileFields,
+    portText: String,
+    pinsText: String,
+    errorText: String?,
+    statusNotice: String?,
+    validating: Boolean,
+    connected: Boolean,
+    onFieldsChange: (ProfileFields) -> Unit,
+    onPortChange: (String) -> Unit,
+    onPinsChange: (String) -> Unit,
+    onSaveOnly: () -> Unit,
+    onSaveAndConnect: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(
+            text = "Tunnel Profile",
+            color = MirageColors.TextPrimary,
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        // Server Section Card
+        SectionCard(title = "SERVER") {
+            ModernField("Profile name", fields.name) { onFieldsChange(fields.copy(name = it)) }
+            ModernField("Server host", fields.host) { onFieldsChange(fields.copy(host = it)) }
+            ModernField("Port", portText, KeyboardType.Number) { onPortChange(it) }
+            ModernField("Target SNI", fields.targetSni) { onFieldsChange(fields.copy(targetSni = it)) }
+
+            Text("Camouflage Mode", color = MirageColors.TextSecondary, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("turbo", "none").forEach { modeOpt ->
+                    val selected = fields.mode.equals(modeOpt, ignoreCase = true) ||
+                        (modeOpt == "turbo" && fields.mode.equals("mirage", ignoreCase = true))
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onFieldsChange(fields.copy(mode = modeOpt)) },
+                        label = { Text(modeOpt.uppercase()) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MirageColors.AccentCyan.copy(alpha = 0.2f),
+                            selectedLabelColor = MirageColors.AccentCyan
+                        )
+                    )
+                }
+            }
+
+            Text("Transports", color = MirageColors.TextSecondary, fontSize = 12.sp)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("tcp", "udp", "websocket", "grpc").forEach { proto ->
+                    val selected = fields.protocols.any { it.equals(proto, ignoreCase = true) }
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            val next = if (selected) {
+                                fields.protocols.filterNot { it.equals(proto, ignoreCase = true) }
+                            } else {
+                                fields.protocols + proto
+                            }
+                            if (next.isNotEmpty()) {
+                                onFieldsChange(fields.copy(protocols = next))
+                            }
+                        },
+                        label = { Text(proto.uppercase()) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MirageColors.AccentCyan.copy(alpha = 0.2f),
+                            selectedLabelColor = MirageColors.AccentCyan
+                        )
+                    )
+                }
+            }
+        }
+
+        // Credentials Section Card
+        SectionCard(title = "CREDENTIALS") {
+            ModernField("Username", fields.username) { onFieldsChange(fields.copy(username = it)) }
+            ModernSecretField("Password", fields.password) { onFieldsChange(fields.copy(password = it)) }
+        }
+
+        // Camouflage & Identity Card
+        SectionCard(title = "CAMOUFLAGE & SERVER PINS") {
+            ModernSecretField("Camouflage secret (≥ 32 bytes)", fields.secret) {
+                onFieldsChange(fields.copy(secret = it))
+            }
+            OutlinedTextField(
+                value = pinsText,
+                onValueChange = onPinsChange,
+                label = { Text("Server pins (one sha256/… per line)") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                shape = RoundedCornerShape(12.dp),
+                colors = mirageTextFieldColors()
             )
         }
 
-        Field("Profile name", fields.name) { fields = fields.copy(name = it) }
-        Field("Server host", fields.host) { fields = fields.copy(host = it) }
-        Field("Port", fields.port.toString(), KeyboardType.Number) { text ->
-            fields = fields.copy(port = text.toIntOrNull() ?: 0)
+        if (errorText != null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MirageColors.Coral.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MirageColors.Coral.copy(alpha = 0.45f))
+            ) {
+                Text(errorText, color = MirageColors.Coral, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+            }
         }
-        Field("Username", fields.username) { fields = fields.copy(username = it) }
-        SecretField("Password", fields.password) { fields = fields.copy(password = it) }
-        SecretField("Camouflage secret", fields.secret) { fields = fields.copy(secret = it) }
-        OutlinedTextField(
-            value = pinsText,
-            onValueChange = { pinsText = it },
-            label = { Text("Server pins (one sha256/… per line)") },
+
+        if (statusNotice != null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MirageColors.Emerald.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MirageColors.Emerald.copy(alpha = 0.45f))
+            ) {
+                Text(statusNotice, color = MirageColors.Emerald, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+            }
+        }
+
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            minLines = 2
-        )
-
-        errorText?.let {
-            Text(it, color = MaterialTheme.colorScheme.error)
-        }
-
-        val busy = state is VpnState.Connecting || state is VpnState.Preparing ||
-            state is VpnState.Disconnecting
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = { saveAndConnect() },
-                enabled = loaded && !busy && state !is VpnState.Connected
-            ) {
-                Text("Connect")
-            }
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             OutlinedButton(
-                onClick = {
-                    val stopIntent = Intent(context, MirageVpnService::class.java).apply {
-                        action = MirageVpnService.ACTION_DISCONNECT
-                    }
-                    try {
-                        context.startService(stopIntent)
-                    } catch (_: Exception) {
-                        MirageApp.controller.disconnect()
-                    }
-                },
-                enabled = state !is VpnState.Disconnected
+                onClick = onSaveOnly,
+                enabled = !validating && !connected,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MirageColors.Border)
             ) {
-                Text("Disconnect")
+                Text("Save", color = MirageColors.TextPrimary)
+            }
+            Button(
+                onClick = onSaveAndConnect,
+                enabled = !validating && !connected,
+                modifier = Modifier.weight(1.4f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MirageColors.AccentBlue,
+                    contentColor = MirageColors.TextPrimary
+                )
+            ) {
+                Text(if (validating) "Validating…" else "Save & Connect", fontWeight = FontWeight.SemiBold)
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-        Text("Logs", style = MaterialTheme.typography.titleMedium)
-        // Ring-buffer preview (full Logs screen is 7C). Newest last.
+        if (connected) {
+            Text(
+                text = "Disconnect before saving profile edits.",
+                color = MirageColors.TextMuted,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun LogsTab(logs: List<String>) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Tunnel Logs",
+                color = MirageColors.TextPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+            StatusPill(text = "${logs.size} lines", accent = MirageColors.AccentCyan)
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            shape = RoundedCornerShape(16.dp),
+            color = MirageColors.Surface,
+            border = BorderStroke(1.dp, MirageColors.Border)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp)
+            ) {
+                Text(
+                    text = logs.takeLast(80).joinToString("\n")
+                        .ifBlank { "No tunnel log lines recorded yet." },
+                    color = MirageColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 18.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(text: String, accent: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 12.dp, vertical = 5.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Spacer(Modifier.width(7.dp))
         Text(
-            logs.takeLast(40).joinToString("\n").ifBlank { "(no log lines yet)" },
-            style = MaterialTheme.typography.bodySmall
+            text = text,
+            color = accent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
         )
     }
 }
 
 @Composable
-private fun Field(
+private fun MetricTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MirageColors.Card,
+        border = BorderStroke(1.dp, MirageColors.Border)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(label, color = MirageColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = value,
+                color = accent,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MirageColors.Card,
+        border = BorderStroke(1.dp, MirageColors.Border)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = title,
+                color = MirageColors.TextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.sp
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun mirageTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = MirageColors.AccentCyan,
+    unfocusedBorderColor = MirageColors.Border,
+    focusedLabelColor = MirageColors.AccentCyan,
+    unfocusedLabelColor = MirageColors.TextSecondary,
+    focusedContainerColor = MirageColors.Control,
+    unfocusedContainerColor = MirageColors.Surface,
+    cursorColor = MirageColors.AccentCyan,
+)
+
+@Composable
+private fun ModernField(
     label: String,
     value: String,
     keyboardType: KeyboardType = KeyboardType.Text,
@@ -300,33 +949,63 @@ private fun Field(
         label = { Text(label) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        shape = RoundedCornerShape(12.dp),
+        colors = mirageTextFieldColors(),
         modifier = Modifier.fillMaxWidth()
     )
 }
 
 @Composable
-private fun SecretField(label: String, value: String, onChange: (String) -> Unit) {
+private fun ModernSecretField(label: String, value: String, onChange: (String) -> Unit) {
+    var visible by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
+        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            TextButton(onClick = { visible = !visible }) {
+                Text(
+                    text = if (visible) "Hide" else "Show",
+                    color = MirageColors.AccentCyan,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        shape = RoundedCornerShape(12.dp),
+        colors = mirageTextFieldColors(),
         modifier = Modifier.fillMaxWidth()
     )
 }
 
-private fun statusLine(state: VpnState): String = when (state) {
-    VpnState.Disconnected -> "Disconnected"
+private fun shortStatus(state: VpnState): String = when (state) {
+    VpnState.Disconnected -> "Standby"
     VpnState.Preparing -> "Preparing…"
     VpnState.Connecting -> "Connecting…"
-    is VpnState.Connected -> {
-        val m = state.metrics
-        "Connected · proto=${m.activeProtocol.ifBlank { "-" }} · " +
-            "↓${m.bytesReceived}B ↑${m.bytesSent}B · up ${m.uptimeSeconds}s"
+    is VpnState.Connected -> "Protected"
+    VpnState.Disconnecting -> "Stopping…"
+    is VpnState.Error -> "Error"
+    is VpnState.Reconnecting -> "Retry #${state.attempt}"
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    val exp = (ln(bytes.toDouble()) / ln(1024.0)).toInt().coerceIn(0, units.lastIndex)
+    val value = bytes.toDouble() / 1024.0.pow(exp)
+    return if (exp == 0) "$bytes B" else String.format("%.1f %s", value, units[exp])
+}
+
+private fun formatUptime(seconds: Long): String {
+    if (seconds <= 0L) return "0s"
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val s = seconds % 60
+    return when {
+        h > 0 -> "${h}h %02dm".format(m)
+        m > 0 -> "${m}m %02ds".format(s)
+        else -> "${s}s"
     }
-    VpnState.Disconnecting -> "Disconnecting…"
-    is VpnState.Error -> "Error (${state.code}): ${state.message}"
-    is VpnState.Reconnecting -> "Reconnecting in ${state.nextDelayMs} ms (attempt ${state.attempt})"
 }

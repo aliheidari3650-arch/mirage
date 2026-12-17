@@ -1,5 +1,20 @@
-// Main content view — WireGuard-style split view
+// Main content view — modern Mirage Obsidian layout for macOS and iOS
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Shared Mirage Obsidian design tokens across macOS and iOS views.
+enum MiragePalette {
+    static let canvas = Color(red: 0.043, green: 0.059, blue: 0.098)         // #0B0F19
+    static let surface = Color(red: 0.067, green: 0.094, blue: 0.153)        // #111827
+    static let card = Color(red: 0.086, green: 0.125, blue: 0.200)           // #162033
+    static let control = Color(red: 0.118, green: 0.161, blue: 0.231)        // #1E293B
+    static let border = Color(red: 0.149, green: 0.204, blue: 0.302)         // #26344D
+    static let accentBlue = Color(red: 0.145, green: 0.388, blue: 0.922)     // #2563EB
+    static let accentCyan = Color(red: 0.220, green: 0.741, blue: 0.973)     // #38BDF8
+    static let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)        // #10B981
+    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
+    static let coral = Color(red: 0.937, green: 0.267, blue: 0.267)          // #EF4444
+}
 
 struct ContentView: View {
     @Environment(TunnelStore.self) private var store
@@ -10,11 +25,15 @@ struct ContentView: View {
     @State private var errorMessage = ""
 
     var body: some View {
-        #if os(macOS)
-        macOSLayout
-        #else
-        iOSLayout
-        #endif
+        Group {
+            #if os(macOS)
+            macOSLayout
+            #else
+            iOSLayout
+            #endif
+        }
+        .preferredColorScheme(.dark)
+        .tint(MiragePalette.accentCyan)
     }
 
     // MARK: - macOS: Split View
@@ -26,7 +45,7 @@ struct ContentView: View {
                 selectedTunnel: $selectedTunnel,
                 onImport: { showImportDialog = true }
             )
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 255, max: 310)
         } detail: {
             if let tunnel = selectedTunnel {
                 TunnelDetailView(tunnel: tunnel)
@@ -54,10 +73,17 @@ struct ContentView: View {
     #if os(iOS)
     private var iOSLayout: some View {
         NavigationStack {
-            TunnelListView(
-                selectedTunnel: $selectedTunnel,
-                onImport: { showImportDialog = true }
-            )
+            Group {
+                if store.tunnels.isEmpty {
+                    emptyState
+                        .navigationTitle("Mirage")
+                } else {
+                    TunnelListView(
+                        selectedTunnel: $selectedTunnel,
+                        onImport: { showImportDialog = true }
+                    )
+                }
+            }
             .navigationDestination(item: $selectedTunnel) { tunnel in
                 TunnelDetailView(tunnel: tunnel)
             }
@@ -80,21 +106,65 @@ struct ContentView: View {
     // MARK: - Empty State
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "shield.checkered")
-                .font(.system(size: 48))
-                .foregroundStyle(.tertiary)
-            Text("No Tunnel Selected")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("Select a tunnel from the sidebar or import a new one.")
-                .font(.body)
-                .foregroundStyle(.tertiary)
-            Button("Import Tunnel...") {
-                showImportDialog = true
+        ZStack {
+            MiragePalette.canvas.ignoresSafeArea()
+
+            VStack(spacing: 20) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [MiragePalette.accentCyan.opacity(0.25), .clear],
+                                center: .center,
+                                startRadius: 8,
+                                endRadius: 68
+                            )
+                        )
+                        .frame(width: 136, height: 136)
+
+                    Circle()
+                        .fill(MiragePalette.card)
+                        .frame(width: 84, height: 84)
+                        .overlay(
+                            Circle().stroke(MiragePalette.accentCyan.opacity(0.45), lineWidth: 1.5)
+                        )
+
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [MiragePalette.accentCyan, MiragePalette.accentBlue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+
+                VStack(spacing: 8) {
+                    Text("Mirage VPN")
+                        .font(.title.bold())
+                        .foregroundStyle(.white)
+
+                    Text("Select a tunnel profile or import a TOML configuration to get started.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                }
+
+                Button {
+                    showImportDialog = true
+                } label: {
+                    Label("Import Configuration", systemImage: "plus.circle.fill")
+                        .font(.headline)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MiragePalette.accentBlue)
+                .clipShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .padding(32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

@@ -96,7 +96,8 @@ impl TurboGui {
     /// # Returns
     /// Window settings with fixed size constraints and application icon (Windows only)
     pub fn window_settings() -> window::Settings {
-        let window_size = Size::new(Layout::WINDOW_WIDTH, Layout::WINDOW_HEIGHT);
+        let default_size = Size::new(Layout::WINDOW_WIDTH, Layout::WINDOW_HEIGHT);
+        let min_size = Size::new(Layout::MIN_WINDOW_WIDTH, Layout::MIN_WINDOW_HEIGHT);
 
         #[cfg(target_os = "windows")]
         let icon = match window::icon::from_file_data(APP_ICON, None) {
@@ -110,21 +111,16 @@ impl TurboGui {
         let icon = None;
 
         window::Settings {
-            min_size: Some(window_size),
-            max_size: Some(window_size),
-            size: window_size,
+            min_size: Some(min_size),
+            size: default_size,
             icon,
             ..window::Settings::default()
         }
     }
 
-    /// Returns the theme to use for the application.
-    ///
-    /// # Returns
-    /// Currently always returns Dark theme
+    /// Returns the custom Mirage Obsidian dark theme.
     pub fn theme(&self) -> Theme {
-        // TODO: theme selector
-        Theme::Dark
+        super::styles::mirage_theme()
     }
 
     /// Processes GUI messages and updates application state.
@@ -196,25 +192,21 @@ impl TurboGui {
 
     /// Builds the main user interface view.
     ///
-    /// This method creates the complete GUI layout with a left panel for
-    /// configuration selection and a right panel for editing and monitoring.
-    /// When the editor is open, it overlays the main content as a modal.
-    ///
-    /// # Returns
-    /// Complete UI element tree for the application
+    /// This method creates the complete GUI layout with a left sidebar for
+    /// tunnel profiles and a right workspace for connection hero, live metrics,
+    /// and configuration management.
     pub fn view(&self) -> Element<'_, Message> {
         let left_panel = self.build_config_selection_panel();
         let right_panel = self.build_config_details_panel();
 
         let main_content = container_widget(
             row![left_panel, right_panel]
-                .spacing(Spacing::MD + 2.0)
-                .padding(Spacing::XXL),
+                .spacing(Spacing::LG)
+                .padding(Spacing::XL),
         )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .style(|_theme| super::styles::CustomContainerStyles::canvas());
 
         // Build stack layers based on which modals are open
         let has_editor = self.editor_state.is_some();
@@ -225,13 +217,15 @@ impl TurboGui {
             return main_content.into();
         }
 
-        let backdrop = container_widget(text(""))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_theme| ContainerStyle {
-                background: Some(Background::Color(ColorPalette::BACKDROP_OVERLAY)),
-                ..ContainerStyle::default()
-            });
+        let backdrop = iced::widget::opaque(
+            container_widget(text(""))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| ContainerStyle {
+                    background: Some(Background::Color(ColorPalette::BACKDROP_OVERLAY)),
+                    ..ContainerStyle::default()
+                }),
+        );
 
         // Editor modal with optional confirmation on top
         if has_editor && has_confirmation {

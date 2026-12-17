@@ -1,10 +1,6 @@
-// Right detail view — tunnel info + connect toggle + config management
+// Detail view — modern Hero Power Ring, live telemetry cards, and config/pin management
 //
-// Mirrors the desktop GUI's config experience: whole-TOML editing with
-// save-time validation, per-protocol CDN display, camouflage secret/pin
-// presence (values never shown), and TOFU-aware server pin management.
-// The same view serves the macOS split-view detail pane and the iOS
-// navigation stack.
+// Serves both the macOS split-view detail pane and the iPhone/iPad navigation stack.
 import SwiftUI
 import NetworkExtension
 
@@ -35,9 +31,6 @@ struct TunnelDetailView: View {
     @State private var showPastePin = false
     @State private var pasteError: String?
 
-    /// The latest stored version of this tunnel. The value passed into the
-    /// view can go stale after an in-place TOML edit (the parent selection
-    /// keeps its own copy), so the store is the source of truth.
     private var liveTunnel: TunnelConfig {
         store.tunnels.first { $0.id == tunnel.id } ?? tunnel
     }
@@ -46,44 +39,43 @@ struct TunnelDetailView: View {
         vpn.connectedTunnelID == tunnel.id
     }
 
-    /// Pin and TOML edits are refused while this tunnel is connecting or
-    /// connected (mirroring the GUI): the running extension keeps the TOML
-    /// snapshot it was started with.
+    private var isThisConnected: Bool {
+        isThisTunnelActive && vpn.isConnected
+    }
+
+    private var isThisConnecting: Bool {
+        isThisTunnelActive && (vpn.isConnecting || vpn.isDisconnecting)
+    }
+
     private var pinActionsDisabled: Bool {
         pinFetchInFlight || pinInsertInFlight || (isThisTunnelActive && vpn.isActive)
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                headerSection
+        ZStack {
+            MiragePalette.canvas.ignoresSafeArea()
 
-                Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    heroConnectionCard
 
-                connectionSection
+                    if isThisConnected {
+                        metricsSection
+                    }
 
-                if isThisTunnelActive && vpn.isConnected {
-                    Divider()
-                    metricsSection
+                    configSection
+
+                    pinSection
                 }
-
-                Divider()
-
-                configSection
-
-                Divider()
-
-                pinSection
+                .padding(20)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        #if os(macOS)
-        .background(Color(.windowBackgroundColor))
-        #else
-        .background(Color(.systemBackground))
+        #if os(iOS)
+        .navigationTitle(liveTunnel.name)
+        .navigationBarTitleDisplayMode(.inline)
         #endif
-        // (Re-)validate whenever the stored TOML changes.
         .task(id: liveTunnel.tomlContent) {
             await refreshValidation()
         }
@@ -92,10 +84,6 @@ struct TunnelDetailView: View {
         } message: {
             Text(errorMessage ?? "Unknown error")
         }
-        // Fetched pin: TOFU warning first (the certificate summary below it
-        // is attacker-controlled text and must never push it out of view).
-        // Cancel is the default action: Return must never accept a
-        // trust-on-first-use pin by accident.
         .alert("Fetched Server Pin", isPresented: $showPinConfirm) {
             Button("Cancel", role: .cancel) {
                 fetchedPin = nil
@@ -124,7 +112,6 @@ struct TunnelDetailView: View {
         } message: {
             Text(pinFetchMessage ?? "Unknown error")
         }
-        // Whole-TOML editor.
         .sheet(isPresented: $showEditor) {
             ConfigEditorSheet(
                 tunnelName: liveTunnel.name,
@@ -133,7 +120,6 @@ struct TunnelDetailView: View {
                 Task { await saveEditedConfig(edited) }
             }
         }
-        // Paste pin.
         .sheet(isPresented: $showPastePin) {
             PastePinSheet(
                 tunnelName: liveTunnel.name,
@@ -147,83 +133,152 @@ struct TunnelDetailView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Hero Connection Power Card
 
-    private var headerSection: some View {
-        HStack(spacing: 12) {
-            Image(systemName: isThisTunnelActive && vpn.isConnected ? "lock.shield.fill" : "shield")
-                .font(.system(size: 32))
-                .foregroundStyle(isThisTunnelActive && vpn.isConnected ? .green : .secondary)
-                .animation(.easeInOut, value: vpn.status)
+    private var heroConnectionCard: some View {
+        VStack(spacing: 20) {
+            // Top bar: profile title + status badge
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(liveTunnel.name)
+                        .font(.title2.bold())
+                        .foregroundStyle(.white)
+                    Text(liveTunnel.serverHostPort)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(liveTunnel.name)
-                    .font(.title2)
-                    .fontWeight(.semibold)
+                Spacer()
 
-                Text(statusText)
-                    .font(.subheadline)
-                    .foregroundStyle(statusColor)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 8, height: 8)
+                    Text(statusText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(statusColor.opacity(0.15), in: Capsule())
+                .overlay(Capsule().stroke(statusColor.opacity(0.4), lineWidth: 1))
             }
 
-            Spacer()
-        }
-    }
+            // Glowing Power Button Ring
+            Button {
+                toggleConnection()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [ringAccent.opacity(0.32), .clear],
+                                center: .center,
+                                startRadius: 24,
+                                endRadius: 76
+                            )
+                        )
+                        .frame(width: 152, height: 152)
 
-    // MARK: - Connection Toggle
+                    Circle()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [ringAccent, ringAccent.opacity(0.35)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 3.5
+                        )
+                        .background(Circle().fill(MiragePalette.surface))
+                        .frame(width: 112, height: 112)
+                        .shadow(color: ringAccent.opacity(0.4), radius: 18, y: 4)
 
-    private var connectionSection: some View {
-        HStack {
-            Text("Status")
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            Toggle(
-                isOn: Binding(
-                    get: { isThisTunnelActive && vpn.isActive },
-                    set: { newValue in
-                        // Only act when user's intent differs from current state.
-                        // SwiftUI also calls set() to reconcile after external state changes
-                        // (e.g., extension crash → get flips to false → set(false) fires).
-                        // This guard prevents that phantom re-trigger.
-                        let current = isThisTunnelActive && vpn.isActive
-                        guard newValue != current else { return }
-                        toggleConnection()
+                    VStack(spacing: 6) {
+                        if isThisConnecting {
+                            ProgressView()
+                                .tint(ringAccent)
+                                .scaleEffect(1.2)
+                        } else {
+                            Image(systemName: isThisConnected ? "lock.shield.fill" : "power")
+                                .font(.system(size: 32, weight: .semibold))
+                                .foregroundStyle(ringAccent)
+                        }
+                        Text(powerActionLabel)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
                     }
-                )
-            ) {
-                EmptyView()
+                }
             }
-            .toggleStyle(.switch)
-            .tint(.green)
+            .buttonStyle(.plain)
             .disabled(vpn.isConnecting || vpn.isDisconnecting)
+            .animation(.easeInOut(duration: 0.25), value: vpn.status)
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(MiragePalette.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(
+                            isThisConnected
+                                ? MiragePalette.emerald.opacity(0.55)
+                                : MiragePalette.border,
+                            lineWidth: isThisConnected ? 1.5 : 1
+                        )
+                )
+        )
     }
 
-    // MARK: - Metrics
+    private var ringAccent: Color {
+        if isThisConnected { MiragePalette.emerald }
+        else if isThisConnecting { MiragePalette.amber }
+        else { MiragePalette.accentCyan }
+    }
+
+    private var powerActionLabel: String {
+        if isThisConnected { "DISCONNECT" }
+        else if isThisConnecting { "WORKING" }
+        else { "CONNECT" }
+    }
+
+    // MARK: - Live Telemetry
 
     private var metricsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Statistics")
-                .font(.headline)
+            Text("LIVE TELEMETRY")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             LazyVGrid(columns: [
-                GridItem(.flexible()),
-                GridItem(.flexible()),
-            ], spacing: 8) {
-                MetricCard(icon: "arrow.down", label: "Received",
-                           value: Self.formatBytes(vpn.metrics.bytesReceived))
-                MetricCard(icon: "arrow.up", label: "Sent",
-                           value: Self.formatBytes(vpn.metrics.bytesSent))
-                MetricCard(icon: "clock", label: "Uptime",
-                           value: Self.formatUptime(vpn.metrics.uptime))
-                MetricCard(icon: "bolt.horizontal", label: "Protocol",
-                           value: vpn.metrics.activeProtocol.isEmpty
-                                ? liveTunnel.protocols : vpn.metrics.activeProtocol)
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12),
+            ], spacing: 12) {
+                MetricCard(
+                    icon: "arrow.down.circle.fill",
+                    accent: MiragePalette.accentCyan,
+                    label: "Download",
+                    value: Self.formatBytes(vpn.metrics.bytesReceived)
+                )
+                MetricCard(
+                    icon: "arrow.up.circle.fill",
+                    accent: MiragePalette.emerald,
+                    label: "Upload",
+                    value: Self.formatBytes(vpn.metrics.bytesSent)
+                )
+                MetricCard(
+                    icon: "clock.fill",
+                    accent: .white,
+                    label: "Uptime",
+                    value: Self.formatUptime(vpn.metrics.uptime)
+                )
+                MetricCard(
+                    icon: "bolt.horizontal.circle.fill",
+                    accent: MiragePalette.amber,
+                    label: "Transport",
+                    value: vpn.metrics.activeProtocol.isEmpty
+                        ? liveTunnel.protocols : vpn.metrics.activeProtocol
+                )
             }
         }
     }
@@ -252,25 +307,53 @@ struct TunnelDetailView: View {
 
     private var configSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Configuration")
-                .font(.headline)
+            Text("CONFIGURATION")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            DetailRow(label: "Server", value: liveTunnel.serverHostPort)
-            DetailRow(label: "Protocols", value: liveTunnel.protocols)
-            DetailRow(label: "CDN", value: liveTunnel.cdnDisplay)
-            DetailRow(label: "MTU", value: "\(liveTunnel.mtu)")
-            DetailRow(label: "Camouflage", value: liveTunnel.camouflageMode)
-            // Never show the secret itself, only whether it is set.
-            DetailRow(label: "Camouflage Secret", value: liveTunnel.secretDisplay)
-            DetailRow(label: "Server Pins", value: liveTunnel.pinsDisplay)
+            VStack(spacing: 0) {
+                DetailRow(label: "Server", value: liveTunnel.serverHostPort)
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "Protocols", value: liveTunnel.protocols)
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "CDN", value: liveTunnel.cdnDisplay)
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "MTU", value: "\(liveTunnel.mtu)")
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "Camouflage", value: liveTunnel.camouflageMode)
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "Secret", value: liveTunnel.secretDisplay)
+                Divider().overlay(MiragePalette.border)
+                DetailRow(label: "Server Pins", value: liveTunnel.pinsDisplay)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(MiragePalette.card)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(MiragePalette.border, lineWidth: 1)
+                    )
+            )
 
             if let validationError {
-                Text(validationError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .padding(.top, 4)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MiragePalette.coral)
+                    Text(validationError)
+                        .font(.caption)
+                        .foregroundStyle(MiragePalette.coral)
+                        .textSelection(.enabled)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(MiragePalette.coral.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(MiragePalette.coral.opacity(0.4), lineWidth: 1)
+                        )
+                )
             }
         }
     }
@@ -279,57 +362,78 @@ struct TunnelDetailView: View {
 
     private var pinSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Server Pin")
-                .font(.headline)
+            Text("IDENTITY & CONFIGURATION")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Text(
-                "Pins are public key hashes, not secrets. Fetch one from the server "
-                + "(trust-on-first-use) or paste one printed by `turbo pin --cert`."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 14) {
+                Text(
+                    "SPKI SHA-256 pins verify the server public key in camouflage mode. "
+                    + "Fetch over TLS (TOFU) or paste output from `turbo pin --cert`."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
-                Button {
-                    Task { await fetchServerPin() }
-                } label: {
-                    if pinFetchInFlight {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Fetching…")
-                        }
-                    } else {
-                        Label("Fetch Server Pin", systemImage: "antenna.radiowaves.left.and.right")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        pinActionButtons
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        pinActionButtons
                     }
                 }
-                .disabled(pinActionsDisabled)
+                .buttonStyle(.bordered)
+                .tint(MiragePalette.accentCyan)
 
-                Button {
-                    pasteError = nil
-                    showPastePin = true
-                } label: {
-                    Label("Paste Pin…", systemImage: "doc.on.clipboard")
+                if isThisTunnelActive && vpn.isActive {
+                    Text("Disconnect before editing the configuration or managing pins.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(pinActionsDisabled)
-
-                Button {
-                    showEditor = true
-                } label: {
-                    Label("Edit Configuration…", systemImage: "square.and.pencil")
-                }
-                .disabled(pinActionsDisabled)
             }
-            .buttonStyle(.bordered)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(MiragePalette.card)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(MiragePalette.border, lineWidth: 1)
+                    )
+            )
+        }
+    }
 
-            if isThisTunnelActive && vpn.isActive {
-                Text("Disconnect before editing the configuration or managing pins.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var pinActionButtons: some View {
+        Button {
+            Task { await fetchServerPin() }
+        } label: {
+            if pinFetchInFlight {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Fetching…")
+                }
+            } else {
+                Label("Fetch Pin", systemImage: "antenna.radiowaves.left.and.right")
             }
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+        .disabled(pinActionsDisabled)
+
+        Button {
+            pasteError = nil
+            showPastePin = true
+        } label: {
+            Label("Paste Pin…", systemImage: "doc.on.clipboard")
+        }
+        .disabled(pinActionsDisabled)
+
+        Button {
+            showEditor = true
+        } label: {
+            Label("Edit TOML…", systemImage: "square.and.pencil")
+        }
+        .disabled(pinActionsDisabled)
     }
 
     // MARK: - Actions
@@ -343,8 +447,8 @@ struct TunnelDetailView: View {
     }
 
     private var statusColor: Color {
-        if isThisTunnelActive && vpn.isConnected { .green }
-        else if isThisTunnelActive && vpn.isConnecting { .orange }
+        if isThisConnected { MiragePalette.emerald }
+        else if isThisConnecting { MiragePalette.amber }
         else { .secondary }
     }
 
@@ -360,10 +464,6 @@ struct TunnelDetailView: View {
         }
     }
 
-    /// Runs `turbo_validate_config` off the main thread and surfaces the
-    /// sanitised error (nil when valid). The error text is safe to display
-    /// and to log: Turbo renders it from structured error data only and
-    /// never echoes TOML source text or secret values.
     @MainActor
     private func refreshValidation() async {
         let toml = liveTunnel.tomlContent
@@ -372,22 +472,15 @@ struct TunnelDetailView: View {
         }.value
     }
 
-    /// Saves the whole edited TOML, then validates exactly like
-    /// `turbo_create()` will at tunnel start and shows the sanitised error
-    /// inline (the save is kept, mirroring the desktop GUI: a pinless
-    /// Turbo config is exactly the one that needs the fetch-pin flow).
     @MainActor
     private func saveEditedConfig(_ edited: String) async {
         var updated = liveTunnel
         updated.tomlContent = edited
         store.update(updated)
-        // Keep the saved VPN profile in sync so the next start uses the
-        // edited TOML (a running tunnel is not disturbed).
         vpn.syncProviderConfig(for: updated)
         await refreshValidation()
     }
 
-    /// Fetches the selected config's server certificate pin over TLS.
     @MainActor
     private func fetchServerPin() async {
         guard !pinFetchInFlight else { return }
@@ -397,7 +490,6 @@ struct TunnelDetailView: View {
         let current = liveTunnel
         let toml = current.tomlContent
         do {
-            // Blocks up to the timeout inside; run it off the main actor.
             let fetched = try await Task.detached(priority: .userInitiated) {
                 try TurboConfigBridge.fetchServerPin(toml, timeoutMs: 10_000)
             }.value
@@ -410,10 +502,6 @@ struct TunnelDetailView: View {
         }
     }
 
-    /// Inserts `pin` via `turbo_insert_pin` (validates the pin, preserves
-    /// comments, re-validates the result) and stores the edited TOML.
-    /// When invoked from the paste sheet, failures keep the sheet open with
-    /// the sanitised error.
     @MainActor
     private func insertPin(_ pin: String, fromPasteSheet: Bool) async {
         guard !pinInsertInFlight else { return }
@@ -454,47 +542,61 @@ struct DetailRow: View {
     let value: String
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .frame(width: 150, alignment: .leading)
+                .frame(width: 120, alignment: .leading)
             Text(value)
+                .font(.subheadline.monospaced())
+                .foregroundStyle(.primary)
                 .textSelection(.enabled)
             Spacer()
         }
-        .font(.body)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
     }
 }
 
 struct MetricCard: View {
     let icon: String
+    let accent: Color
     let label: String
     let value: String
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
             Image(systemName: icon)
-                .foregroundStyle(.secondary)
-                .frame(width: 20)
+                .font(.title3)
+                .foregroundStyle(accent)
+                .frame(width: 34, height: 34)
+                .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                 Text(value)
-                    .font(.body.monospacedDigit())
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
             }
             Spacer()
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(MiragePalette.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(MiragePalette.border, lineWidth: 1)
+                )
+        )
     }
 }
 
 // MARK: - Whole-TOML editor sheet (macOS + iOS)
 
-/// Sheet for editing the configuration's whole TOML text. Saving always
-/// stores the text; `turbo_validate_config` then reports the sanitised
-/// error inline in the detail view (never a secret value).
 struct ConfigEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -507,9 +609,17 @@ struct ConfigEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Edit Configuration — \(tunnelName)")
-                .font(.headline)
-                .padding()
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Edit Configuration")
+                        .font(.headline)
+                    Text(tunnelName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding()
 
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
@@ -518,13 +628,13 @@ struct ConfigEditorSheet: View {
                 .keyboardType(.asciiCapable)
                 .textInputAutocapitalization(.never)
                 .scrollContentBackground(.hidden)
-                .background(Color(.secondarySystemBackground))
+                .background(MiragePalette.surface)
                 #endif
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal)
 
             HStack {
-                Text("The configuration is validated with Turbo on save.")
+                Text("Validated with Turbo on save.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -536,12 +646,14 @@ struct ConfigEditorSheet: View {
                     onSave(text)
                     dismiss()
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
             .padding()
         }
+        .preferredColorScheme(.dark)
         #if os(macOS)
-        .frame(minWidth: 520, minHeight: 420)
+        .frame(minWidth: 560, minHeight: 460)
         #endif
         .onAppear {
             if !loaded {
@@ -557,9 +669,6 @@ struct ConfigEditorSheet: View {
 
 // MARK: - Paste pin sheet (macOS + iOS)
 
-/// Sheet for pasting a pin printed by `turbo pin --cert`. The pin is
-/// validated and inserted by `turbo_insert_pin`; its value is never echoed
-/// in an error.
 struct PastePinSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -573,7 +682,7 @@ struct PastePinSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Paste Pin into \(tunnelName)")
+            Text("Paste Server Pin — \(tunnelName)")
                 .font(.headline)
 
             Text(
@@ -595,7 +704,7 @@ struct PastePinSheet: View {
             if let error {
                 Text(error)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(MiragePalette.coral)
                     .textSelection(.enabled)
             }
 
@@ -608,15 +717,17 @@ struct PastePinSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
-                Button(insertInFlight ? "Inserting…" : "Insert") {
+                Button(insertInFlight ? "Inserting…" : "Insert Pin") {
                     onInsert(text)
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                           || insertInFlight)
             }
         }
         .padding()
+        .preferredColorScheme(.dark)
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 240)
         #endif

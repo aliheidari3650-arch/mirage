@@ -17,7 +17,7 @@ binaries = [
     { path = "turbo-client-daemon", main = false }
 ]
 out_dir = "target/release"
-formats = ["deb", "appimage"]
+formats = ["deb", "rpm", "appimage"]
 
 [linux]
 generate_desktop_entry = true
@@ -25,6 +25,10 @@ generate_desktop_entry = true
 [deb]
 section = "net"
 priority = "optional"
+
+[rpm]
+release = "1"
+epoch = 0
 
 [appimage]
 # Exclude common system libraries that cause compatibility issues

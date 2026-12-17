@@ -124,3 +124,7 @@ keystore.properties
 
 # macOS
 .DS_Store
+
+# Local packaged installers
+dist/
+

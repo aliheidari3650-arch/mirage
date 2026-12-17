@@ -115,15 +115,15 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - name: Install AppImage dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse2
+      - name: Install Linux packaging dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse2 rpm
       - name: Install cargo-packager (pinned)
         run: cargo install cargo-packager --version 0.11.7 --locked
       - name: Inject version into packager config
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.linux.toml
-      - name: Package Linux installers
+      - name: Package Linux installers (Debian .deb, Fedora .rpm, AppImage)
         run: cargo packager --release -c packager.linux.toml
         env:
           SKIP_BUILD: "1"
@@ -135,6 +135,7 @@ jobs:
           [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           mv turbo-*.tar.gz artifacts/
           mv target/release/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
+          mv target/release/*.rpm artifacts/turbo-${TAG_NAME}-linux-x86_64.rpm
           mv target/release/*.AppImage artifacts/turbo-${TAG_NAME}-linux-x86_64.AppImage
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
@@ -332,11 +333,82 @@ jobs:
           name: windows-installers
           path: artifacts/
 
+  package-apple-native:
+    name: Package Apple Native (macOS SwiftUI + iPhone iOS)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        name: Checkout repository
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: brew install nasm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        name: Set up Rust toolchain with Apple targets
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        name: Cache toolchain and dependencies
+      - name: Build native SwiftUI macOS (.dmg) and iPhone/iPad (.ipa)
+        run: |
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/package-apple-macos.sh
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/package-apple-ios.sh
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        name: Upload Apple Native Packages
+        with:
+          name: apple-native-installers
+          path: artifacts/
+
+  package-android:
+    name: Package Android (.apk / .aab)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        name: Checkout repository
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        name: Set up Rust toolchain with Android targets
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        name: Cache toolchain and dependencies
+      - name: Install cargo-ndk (pinned)
+        run: cargo install cargo-ndk --version 3.5.4 --locked
+      - name: Build Android APK / AAB
+        run: |
+          TAG_NAME="$TAG_INPUT"
+          if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
+          [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          VERSION="$TAG_NAME" OUT_DIR="artifacts" ./resources/scripts/build-android.sh
+        env:
+          TAG_INPUT: ${{ github.event.inputs.version_tag }}
+          TAG_REF: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        name: Upload Android Packages
+        with:
+          name: android-installers
+          path: artifacts/
+
   # Separated least-privilege release upload, checksum generation & SLSA provenance attestation
   publish-release:
     name: Publish Release Assets & Attestations
     if: github.event_name == 'release' && !github.event.release.draft
-    needs: [package-linux, package-macos, package-windows]
+    needs: [package-linux, package-macos, package-windows, package-apple-native, package-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

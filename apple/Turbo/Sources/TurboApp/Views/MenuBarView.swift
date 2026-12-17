@@ -1,4 +1,4 @@
-// Menu bar dropdown — quick tunnel switching (macOS only)
+// Menu bar dropdown — modern quick tunnel switcher (macOS only)
 #if os(macOS)
 import SwiftUI
 import NetworkExtension
@@ -9,11 +9,25 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: vpn.isConnected ? "lock.shield.fill" : "shield")
+                    .foregroundStyle(vpn.isConnected ? MiragePalette.emerald : MiragePalette.accentCyan)
+                Text(vpn.isConnected ? "Mirage · Protected" : "Mirage · Standby")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+
+            Divider()
+
             if store.tunnels.isEmpty {
                 Text("No tunnels configured")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
             } else {
                 ForEach(store.tunnels) { tunnel in
                     MenuBarTunnelRow(
@@ -30,13 +44,13 @@ struct MenuBarView: View {
 
             Divider()
 
-            Button("Show Window") {
+            Button("Open Mirage") {
                 NSApplication.shared.setActivationPolicy(.regular)
                 openWindow(id: "main")
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
 
-            Button("Quit Turbo") {
+            Button("Quit Mirage") {
                 Task { @MainActor in
                     await vpn.disconnectAsync()
                     NSApplication.shared.terminate(nil)
@@ -55,9 +69,9 @@ struct MenuBarTunnelRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack {
+            HStack(spacing: 8) {
                 Image(systemName: isConnected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isConnected ? .green : .secondary)
+                    .foregroundStyle(isConnected ? MiragePalette.emerald : .secondary)
 
                 Text(tunnel.name)
 

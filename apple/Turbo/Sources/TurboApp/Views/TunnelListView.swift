@@ -1,4 +1,4 @@
-// Left sidebar — list of saved tunnels
+// Left sidebar / iOS tunnel list — modern Mirage Obsidian styling
 import SwiftUI
 
 struct TunnelListView: View {
@@ -14,44 +14,59 @@ struct TunnelListView: View {
 
     var body: some View {
         List(selection: $selectedTunnel) {
-            ForEach(store.tunnels) { tunnel in
-                TunnelRow(
-                    tunnel: tunnel,
-                    isConnected: vpn.connectedTunnelID == tunnel.id && vpn.isConnected,
-                    isConnecting: vpn.connectedTunnelID == tunnel.id && vpn.isConnecting
-                )
-                .tag(tunnel)
-                .contextMenu {
-                    Button("Rename…") {
-                        renameText = tunnel.name
-                        renamingTunnel = tunnel
+            Section {
+                ForEach(store.tunnels) { tunnel in
+                    TunnelRow(
+                        tunnel: tunnel,
+                        isConnected: vpn.connectedTunnelID == tunnel.id && vpn.isConnected,
+                        isConnecting: vpn.connectedTunnelID == tunnel.id && vpn.isConnecting
+                    )
+                    .tag(tunnel)
+                    .contextMenu {
+                        Button("Rename…") {
+                            renameText = tunnel.name
+                            renamingTunnel = tunnel
+                        }
+                        Divider()
+                        Button("Delete", role: .destructive) {
+                            tunnelToDelete = tunnel
+                            showDeleteConfirm = true
+                        }
                     }
-                    Divider()
-                    Button("Delete", role: .destructive) {
-                        tunnelToDelete = tunnel
-                        showDeleteConfirm = true
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            tunnelToDelete = tunnel
+                            showDeleteConfirm = true
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
                     }
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    Button(role: .destructive) {
-                        tunnelToDelete = tunnel
-                        showDeleteConfirm = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                .onDelete { offsets in
+                    for i in offsets {
+                        let tunnel = store.tunnels[i]
+                        if tunnel.id == vpn.connectedTunnelID {
+                            vpn.disconnect()
+                        }
+                        vpn.removeVPNProfile(for: tunnel)
+                    }
+                    store.remove(at: offsets)
+                    if !store.tunnels.contains(where: { $0.id == selectedTunnel?.id }) {
+                        selectedTunnel = store.tunnels.first
                     }
                 }
-            }
-            .onDelete { offsets in
-                for i in offsets {
-                    let tunnel = store.tunnels[i]
-                    if tunnel.id == vpn.connectedTunnelID {
-                        vpn.disconnect()
-                    }
-                    vpn.removeVPNProfile(for: tunnel)
-                }
-                store.remove(at: offsets)
-                if !store.tunnels.contains(where: { $0.id == selectedTunnel?.id }) {
-                    selectedTunnel = store.tunnels.first
+            } header: {
+                HStack {
+                    Text("TUNNELS")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(store.tunnels.count)")
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(MiragePalette.control, in: Capsule())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -62,16 +77,18 @@ struct TunnelListView: View {
         }
         #else
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(MiragePalette.canvas)
         #endif
-        .navigationTitle("Turbo")
+        .navigationTitle("Mirage")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(action: onImport) {
-                    Image(systemName: "plus")
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(MiragePalette.accentCyan)
                 }
             }
             ToolbarItem(placement: .topBarLeading) {
@@ -131,14 +148,18 @@ struct TunnelListView: View {
     private var bottomBar: some View {
         HStack(spacing: 8) {
             Button(action: onImport) {
-                Image(systemName: "plus")
+                Label("Add Tunnel", systemImage: "plus")
+                    .font(.subheadline.weight(.medium))
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
+            .tint(MiragePalette.accentCyan)
             .help("Import tunnel from TOML file")
+
+            Spacer()
 
             Button {
                 if let tunnel = selectedTunnel {
-                    if vpn.activeTunnelId == tunnel.id {
+                    if vpn.connectedTunnelID == tunnel.id {
                         vpn.disconnect()
                     }
                     vpn.removeVPNProfile(for: tunnel)
@@ -146,15 +167,15 @@ struct TunnelListView: View {
                     selectedTunnel = store.tunnels.first
                 }
             } label: {
-                Image(systemName: "minus")
+                Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
+            .foregroundStyle(selectedTunnel == nil ? Color.secondary : MiragePalette.coral)
             .disabled(selectedTunnel == nil)
             .help("Remove selected tunnel")
-
-            Spacer()
         }
-        .padding(8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(.bar)
     }
     #endif
@@ -168,15 +189,19 @@ struct TunnelRow: View {
     let isConnecting: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 10, height: 10)
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(statusColor.opacity(isConnected ? 0.22 : 0.10))
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 9, height: 9)
+            }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(tunnel.name)
-                    .font(.body)
-                    .fontWeight(isConnected ? .semibold : .regular)
+                    .font(.body.weight(isConnected ? .semibold : .medium))
                     .lineLimit(1)
 
                 Text(tunnel.serverDisplay)
@@ -188,9 +213,12 @@ struct TunnelRow: View {
             Spacer()
 
             if isConnected {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .font(.body)
+                Text("ON")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(MiragePalette.emerald.opacity(0.2), in: Capsule())
+                    .foregroundStyle(MiragePalette.emerald)
             } else if isConnecting {
                 ProgressView()
                     .controlSize(.small)
@@ -200,8 +228,8 @@ struct TunnelRow: View {
     }
 
     private var statusColor: Color {
-        if isConnected { .green }
-        else if isConnecting { .orange }
-        else { .gray.opacity(0.3) }
+        if isConnected { MiragePalette.emerald }
+        else if isConnecting { MiragePalette.amber }
+        else { .gray.opacity(0.45) }
     }
 }
