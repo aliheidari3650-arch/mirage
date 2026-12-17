@@ -37,7 +37,10 @@ interface_impl!(
 #[rstest]
 #[tokio::test]
 #[traced_test]
-async fn test_failed_auth(mut client_config: ClientConfig, server_config: ServerConfig) {
+async fn test_failed_auth(mut client_config: ClientConfig, mut server_config: ServerConfig) {
+    const FAILED_AUTH_PORT: u16 = 55190;
+    server_config.bind_port = FAILED_AUTH_PORT;
+    client_config.server.port = FAILED_AUTH_PORT;
     client_config.authentication.password = "wrong_password".to_string();
     let server_bind_port = server_config.bind_port;
     let mut client = TurboClient::new(client_config);
@@ -51,6 +54,10 @@ async fn test_failed_auth(mut client_config: ClientConfig, server_config: Server
         .await
         .is_err());
 
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !logs_contain("Authentication failed") && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert!(logs_contain("Authentication failed"));
     abort_and_join(server_task).await;
 }
