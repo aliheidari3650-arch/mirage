@@ -77,7 +77,8 @@ pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<(
             message: format!("failed to open adapter: {e}"),
         }
     })?;
-    let adapter_luid = adapter.get_luid();
+    // SAFETY: `NET_LUID_LH` is a C union over the 64-bit interface LUID (`Value`).
+    let adapter_luid: u64 = unsafe { adapter.get_luid().Value };
     adapter
         .set_dns_servers(dns_servers)
         .map_err(|_e| crate::error::DnsError::ConfigurationFailed)?;

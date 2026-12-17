@@ -320,6 +320,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.applyFamilySettings(
                             v4: fallbackAddress,
                             v6: nil,
+                            includedRoutes: [],
                             excludedRoutes: [],
                             dnsServers: [],
                             to: fallbackSettings

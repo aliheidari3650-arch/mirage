@@ -747,8 +747,25 @@ fn open_dir_nofollow_walk(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
+    // On macOS, `/var`, `/tmp`, and `/etc` are SIP-protected root symlinks to
+    // `/private/*` (`std::env::temp_dir()` returns `/var/folders/...`).
+    // Rewrite only those immutable OS root prefixes so `O_NOFOLLOW` still
+    // rejects every user-controlled symlink below them.
+    #[cfg(target_os = "macos")]
+    let normalized = if let Ok(rest) = dir.strip_prefix("/var") {
+        Path::new("/private/var").join(rest)
+    } else if let Ok(rest) = dir.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rest)
+    } else if let Ok(rest) = dir.strip_prefix("/etc") {
+        Path::new("/private/etc").join(rest)
+    } else {
+        dir.to_path_buf()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let normalized = dir.to_path_buf();
+
     let mut cur: Option<OwnedFd> = None;
-    for comp in dir.components() {
+    for comp in normalized.components() {
         match comp {
             Component::RootDir => {
                 let root = CString::new("/").unwrap();
