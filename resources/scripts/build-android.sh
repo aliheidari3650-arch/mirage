@@ -16,17 +16,22 @@ OUT_DIR="${OUT_DIR:-dist}"
 BUILD_TYPE="${BUILD_TYPE:-release}" # release or debug
 ANDROID_API="${ANDROID_API:-26}"
 
-# Prefer Android NDK r26-r29 when multiple NDKs are installed (NDK r30 rejects
-# unversioned clang triples in bindgen unless overridden below).
+# Prefer Android NDK r27 (then r28/r26/r29) when multiple NDKs are installed
+# so ANDROID_NDK_HOME and ANDROID_NDK_ROOT stay aligned and compatible with boring-sys.
 NDK_ROOT_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/ndk"
 if [[ -d "$NDK_ROOT_DIR" ]]; then
-    COMPAT_NDK="$(find "$NDK_ROOT_DIR" -mindepth 1 -maxdepth 1 -type d \( -name '27.*' -o -name '28.*' -o -name '29.*' -o -name '26.*' \) | sort -V | tail -n 1 || true)"
+    COMPAT_NDK="$(find "$NDK_ROOT_DIR" -mindepth 1 -maxdepth 1 -type d -name '27.*' | sort -V | tail -n 1 || true)"
+    if [[ -z "$COMPAT_NDK" ]]; then
+        COMPAT_NDK="$(find "$NDK_ROOT_DIR" -mindepth 1 -maxdepth 1 -type d \( -name '28.*' -o -name '26.*' -o -name '29.*' \) | sort -V | tail -n 1 || true)"
+    fi
     if [[ -n "$COMPAT_NDK" ]]; then
         export ANDROID_NDK_HOME="$COMPAT_NDK"
+        export ANDROID_NDK_ROOT="$COMPAT_NDK"
     fi
 fi
 if [[ -z "${ANDROID_NDK_HOME:-}" && -n "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
     export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+    export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
 fi
 
 # Ensure bindgen (used by boring-sys) receives versioned Android target triples
@@ -37,7 +42,7 @@ export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="${BINDGEN_EXTRA_CLANG_A
 echo "==> Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-<auto>} (API ${ANDROID_API})"
 echo "==> Building Rust native FFI library for Android (arm64-v8a, armeabi-v7a)..."
 cargo ndk \
-    -p "$ANDROID_API" \
+    --platform "$ANDROID_API" \
     -t arm64-v8a \
     -t armeabi-v7a \
     -o android/app/src/main/jniLibs \

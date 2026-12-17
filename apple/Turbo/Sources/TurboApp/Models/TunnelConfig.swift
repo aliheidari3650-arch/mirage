@@ -91,11 +91,16 @@ struct TunnelConfig: Identifiable, Codable, Hashable {
         }
     }
 
-    init(name: String, tomlContent: String) {
-        self.id = UUID()
+    init(
+        id: UUID = UUID(),
+        name: String,
+        tomlContent: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
         self.name = name
         self.tomlContent = tomlContent
-        self.createdAt = Date()
+        self.createdAt = createdAt
     }
 
     // MARK: - TOML value lookup

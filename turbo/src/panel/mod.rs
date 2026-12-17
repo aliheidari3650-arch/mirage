@@ -1738,17 +1738,20 @@ mod tests {
         fs::write(&key_path, pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
         fs::write(&users_path, "").unwrap();
 
+        let toml_path = |p: &Path| {
+            serde_json::to_string(&p.to_string_lossy().as_ref()).expect("valid utf-8 path")
+        };
         let server_toml = format!(
             r#"name = "tun0"
-certificate_file = "{}"
-certificate_key_file = "{}"
+certificate_file = {}
+certificate_key_file = {}
 bind_address = "0.0.0.0"
 bind_port = 443
 quic_enabled = false
 tunnel_network = "10.11.12.1/24"
 
 [authentication]
-users_file = "{}"
+users_file = {}
 
 [camouflage]
 mode = "turbo"
@@ -1762,9 +1765,9 @@ inner_encryption = false
 [log]
 level = "info"
 "#,
-            cert_path.display(),
-            key_path.display(),
-            users_path.display()
+            toml_path(&cert_path),
+            toml_path(&key_path),
+            toml_path(&users_path)
         );
         fs::write(&server_toml_path, server_toml).unwrap();
 

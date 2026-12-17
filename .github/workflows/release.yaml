@@ -118,13 +118,28 @@ jobs:
       - name: Install Linux packaging dependencies
         run: sudo apt-get update && sudo apt-get install -y libfuse2 rpm
       - name: Install cargo-packager (pinned)
-        run: cargo install cargo-packager --version 0.11.7 --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Inject version into packager config
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.linux.toml
       - name: Package Linux installers (Debian .deb, AppImage)
-        run: cargo packager --release -c packager.linux.toml
+        run: |
+          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
+          cargo packager --release -c packager.linux.toml --formats deb
+          if ! cargo packager --release -c packager.linux.toml --formats appimage; then
+            echo "==> Fixing AppRun permissions (0744 -> 0755) and building AppImage directly..."
+            APPDIR="target/release/.cargo-packager/appimage/turbo-client-gui.AppDir"
+            chmod -R a+rX "$APPDIR"
+            chmod 0755 "$APPDIR/AppRun"
+            ARCH=x86_64 OUTPUT="$(pwd)/target/release/turbo-client-gui_${VERSION}_x86_64.AppImage" \
+              "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
+              --appimage-extract-and-run \
+              --appdir "$APPDIR" \
+              --exclude-library 'libnss*' \
+              --exclude-library 'libfreetype*' \
+              --output appimage
+          fi
         env:
           SKIP_BUILD: "1"
       - name: Build Fedora / RHEL RPM package

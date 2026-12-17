@@ -13,8 +13,8 @@ class VPNManager {
     /// re-rendering the sidebar list every second when the timer fires.
     let metrics = VPNMetrics()
     private var manager: NETunnelProviderManager?
-    private var statusObserver: NSObjectProtocol?
-    private var metricsTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var metricsTimer: Timer?
 
     init() {
         loadExistingManager()
