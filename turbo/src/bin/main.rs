@@ -62,12 +62,16 @@ enum Cli {
 
 #[tokio::main]
 async fn main() {
-    let _logger = tracing::subscriber::set_default(log_subscriber("info"));
+    let mut default_logger = Some(tracing::subscriber::set_default(log_subscriber("info")));
     let cli = Cli::parse();
 
     let result = match cli {
-        Cli::Client { config, env_prefix } => run_client(config, env_prefix).await,
-        Cli::Server { config, env_prefix } => run_server(config, env_prefix).await,
+        Cli::Client { config, env_prefix } => {
+            run_client(config, env_prefix, &mut default_logger).await
+        }
+        Cli::Server { config, env_prefix } => {
+            run_server(config, env_prefix, &mut default_logger).await
+        }
         Cli::Users {
             add,
             delete,
@@ -89,7 +93,11 @@ async fn main() {
 
 // ─── Client ──────────────────────────────────────────────────────────────────
 
-async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
+async fn run_client(
+    config_path: PathBuf,
+    env_prefix: String,
+    default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
+) -> Result<()> {
     let config = ClientConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;
@@ -97,6 +105,8 @@ async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
     })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
+    // Release the temporary main-thread guard so `config.log.level` takes effect here too.
+    default_logger.take();
 
     let mut client = turbo::client::TurboClient::new(config);
 
@@ -133,7 +143,11 @@ async fn run_client(config_path: PathBuf, env_prefix: String) -> Result<()> {
 
 // ─── Server ──────────────────────────────────────────────────────────────────
 
-async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
+async fn run_server(
+    config_path: PathBuf,
+    env_prefix: String,
+    default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
+) -> Result<()> {
     let config = ServerConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;
@@ -141,6 +155,8 @@ async fn run_server(config_path: PathBuf, env_prefix: String) -> Result<()> {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
     })?;
     tracing::subscriber::set_global_default(log_subscriber(&config.log.level))?;
+    // Release the temporary main-thread guard so `config.log.level` takes effect here too.
+    default_logger.take();
 
     let server = turbo::server::TurboServer::new(config)?;
     server.run::<TunRsInterface>().await
@@ -222,14 +238,11 @@ fn run_users(add: bool, delete: bool, users_file_path: PathBuf) -> Result<()> {
         }
     }
 
-    let mut users = match load_users_file(&users_file_path) {
-        Ok(u) => u,
-        Err(_) if add => {
-            // If adding and file doesn't exist, start fresh
-            eprintln!("Users file not found, creating new one.");
-            DashMap::new()
-        }
-        Err(e) => return Err(e),
+    let mut users = if add && !users_file_path.exists() {
+        eprintln!("Users file not found, creating new one.");
+        DashMap::new()
+    } else {
+        load_users_file(&users_file_path)?
     };
 
     users = match (add, delete) {

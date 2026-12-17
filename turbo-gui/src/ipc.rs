@@ -370,9 +370,21 @@ impl IpcServer {
                 }
             }
 
-            // Only ever remove a stale *socket*; never a file, dir or symlink.
+            // Only ever remove a *stale* socket; never a file, dir, symlink, or live server.
             match fs::symlink_metadata(socket_path) {
-                Ok(meta) if meta.file_type().is_socket() => fs::remove_file(socket_path)?,
+                Ok(meta) if meta.file_type().is_socket() => {
+                    if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "refusing to replace {}: another IPC server is already listening",
+                                socket_path.display()
+                            ),
+                        )
+                        .into());
+                    }
+                    fs::remove_file(socket_path)?;
+                }
                 Ok(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,

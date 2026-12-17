@@ -259,7 +259,35 @@ where
 
         (Some(conn_receiver), context.connection_count.clone())
     } else {
-        // Primary connection: Create SessionDispatcher
+        // Primary connection: enforce active session caps before installing
+        const MAX_ACTIVE_SESSIONS: usize = 4096;
+        const MAX_SESSIONS_PER_USER: usize = 8;
+
+        if session_queues.len() >= MAX_ACTIVE_SESSIONS {
+            warn!(
+                "Rejecting new {} session for '{}': global active session limit ({}) reached",
+                protocol_label, username, MAX_ACTIVE_SESSIONS
+            );
+            return Err(crate::TurboError::system(
+                "Server active session limit reached",
+            ));
+        }
+
+        let user_sessions = session_queues
+            .iter()
+            .filter(|entry| entry.value().owner == username)
+            .count();
+        if user_sessions >= MAX_SESSIONS_PER_USER {
+            warn!(
+                "Rejecting new {} session for '{}': per-user session limit ({}) reached",
+                protocol_label, username, MAX_SESSIONS_PER_USER
+            );
+            return Err(crate::TurboError::system(
+                "Per-user active session limit reached",
+            ));
+        }
+
+        // Create SessionDispatcher
 
         // 1. Channel for TUN -> Dispatcher
         let (packet_tx, packet_rx) = channel::<Bytes>(crate::constants::PACKET_CHANNEL_SIZE);
@@ -274,12 +302,15 @@ where
         // 4. Create Channel for THIS primary connection
         let (conn_sender, conn_receiver) = channel::<Bytes>(crate::constants::PACKET_CHANNEL_SIZE);
 
-        // 5. Register primary connection immediately
+        // 5. Register primary connection immediately (fail closed if dispatcher died)
         if let Err(e) = register_tx.send(conn_sender).await {
             warn!(
-                "Failed to register primary {} connection (should not happen): {}",
+                "Failed to register primary {} connection: {}",
                 protocol_label, e
             );
+            return Err(crate::TurboError::system(format!(
+                "Failed to register primary {protocol_label} connection: {e}"
+            )));
         }
 
         // 6. Update global maps
@@ -358,6 +389,9 @@ where
     relay_result
 }
 
+/// Maximum concurrent parallel connections allowed to share a single session.
+const MAX_CONNECTIONS_PER_SESSION: usize = 32;
+
 /// Owns one claimed connection slot of a session. Dropping it (normal end,
 /// early return, panic, or the handler future being cancelled at an await)
 /// releases the slot and runs full teardown if it was the last one.
@@ -388,9 +422,9 @@ impl Drop for SlotGuard {
 /// Atomically claims a live connection slot on an existing session owned by
 /// `username` while holding the `session_queues` lookup guard.
 ///
-/// If the session does not exist, belongs to another user, or is already
-/// tearing down (`connection_count == 0`), the claim loop returns `None` and
-/// this returns `None` so the caller treats the session as vanished.
+/// If the session does not exist, belongs to another user, is at its per-session
+/// connection cap, or is already tearing down (`connection_count == 0`), this
+/// returns `None`.
 fn try_claim_session(
     session_queues: &SessionQueues,
     session_id: &[u8; 8],
@@ -402,7 +436,7 @@ fn try_claim_session(
     }
     let mut prev = guard.connection_count.load(Ordering::Acquire);
     loop {
-        if prev == 0 {
+        if prev == 0 || prev >= MAX_CONNECTIONS_PER_SESSION {
             return None;
         }
         match guard.connection_count.compare_exchange_weak(

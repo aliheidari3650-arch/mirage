@@ -75,6 +75,7 @@ object KeystoreKeyProvider {
     // NewApi: setIsStrongBoxBacked (API 28) is only invoked on the
     // strongBox=true path, which StrongBoxFallback guarantees is taken
     // solely when sdkInt >= Build.VERSION_CODES.P (unit-tested).
+    @Synchronized
     @SuppressLint("NewApi")
     fun getKey(): SecretKey {
         val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore")

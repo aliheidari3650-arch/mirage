@@ -168,10 +168,15 @@ object TunnelBuilder {
             if (carried) ops += BuilderOp.AddAddress(normaliseCidr(trimmed))
         }
 
-        // Carried-family routes: configured list verbatim, else full tunnel.
-        if (params.routes.isNotEmpty()) {
-            for (route in params.routes) {
-                ops += BuilderOp.AddRoute(normaliseCidr(route.trim()))
+        // Carried-family routes: configured list filtered to carried families, else full tunnel.
+        val carriedRoutes = params.routes
+            .map { it.trim() }
+            .filter { route ->
+                route.isNotEmpty() && (if (isV6(route)) params.carriesV6 else params.carriesV4)
+            }
+        if (carriedRoutes.isNotEmpty()) {
+            for (route in carriedRoutes) {
+                ops += BuilderOp.AddRoute(normaliseCidr(route))
             }
         } else {
             if (params.carriesV4) ops += BuilderOp.AddRoute(V4_DEFAULT)

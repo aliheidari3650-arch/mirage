@@ -278,15 +278,18 @@ fn parse_ack(buf: &[u8], expected_seq: u32) -> std::result::Result<(), AckError>
             "netlink: seq mismatch (expected {expected_seq}, got {seq})"
         )));
     }
-    if msg_type == NLMSG_ERROR {
-        if buf.len() < NLMSG_HDRLEN + 4 {
-            return Err(AckError::Other("netlink: truncated error message".into()));
-        }
-        // Negative errno, or 0 for a plain ACK.
-        let errno = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
-        if errno != 0 {
-            return Err(AckError::Kernel(errno.checked_neg().unwrap_or(i32::MAX)));
-        }
+    if msg_type != NLMSG_ERROR {
+        return Err(AckError::Other(format!(
+            "netlink: unexpected reply type {msg_type} (expected NLMSG_ERROR)"
+        )));
+    }
+    if buf.len() < NLMSG_HDRLEN + 4 {
+        return Err(AckError::Other("netlink: truncated error message".into()));
+    }
+    // Negative errno, or 0 for a plain ACK.
+    let errno = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    if errno != 0 {
+        return Err(AckError::Kernel(errno.checked_neg().unwrap_or(i32::MAX)));
     }
     Ok(())
 }

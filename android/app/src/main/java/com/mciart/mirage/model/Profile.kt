@@ -52,7 +52,9 @@ data class ProfileFields(
         if (password.isEmpty()) return "Password is required"
         if (protocols.isEmpty()) return "At least one transport protocol is required"
         val pinned = protocols.any { it.lowercase() in setOf("tcp", "websocket", "grpc") }
-        if (pinned && mode.equals("mirage", ignoreCase = true)) {
+        val isCamouflageActive =
+            mode.equals("turbo", ignoreCase = true) || mode.equals("mirage", ignoreCase = true)
+        if (pinned && isCamouflageActive) {
             if (secret.isEmpty()) return "Camouflage secret is required"
             if (secret.toByteArray(Charsets.UTF_8).size < 32) {
                 return "Camouflage secret must be at least 32 bytes"
@@ -117,11 +119,24 @@ internal fun tomlBasicString(value: String): String {
  */
 internal fun isIpLiteral(value: String): Boolean {
     val bare = value.trim().removeSurrounding("[", "]")
+    if (bare.isEmpty()) return false
     if (bare.contains(':')) {
-        val groups = bare.split(':')
-        if (groups.size < 2) return false
-        return groups.withIndex().all { (i, group) ->
-            val g = group.substringBefore('%') // strip zone id on last group
+        val noZone = bare.substringBefore('%')
+        if (noZone.contains(":::")) return false
+        val doubleColonCount = noZone.windowed(2).count { it == "::" }
+        if (doubleColonCount > 1) return false
+        if ((noZone.startsWith(":") && !noZone.startsWith("::")) ||
+            (noZone.endsWith(":") && !noZone.endsWith("::"))
+        ) {
+            return false
+        }
+        val groups = noZone.split(':')
+        val hasV4Tail = groups.last().contains('.')
+        val maxGroups = if (hasV4Tail) 7 else 8
+        val nonEmpty = groups.filter { it.isNotEmpty() }
+        if (doubleColonCount == 0 && groups.size != maxGroups) return false
+        if (doubleColonCount == 1 && nonEmpty.size >= maxGroups) return false
+        return groups.withIndex().all { (i, g) ->
             if (g.contains('.')) {
                 i == groups.lastIndex && g.split('.').let { parts ->
                     parts.size == 4 && parts.all {
@@ -129,7 +144,6 @@ internal fun isIpLiteral(value: String): Boolean {
                     }
                 }
             } else {
-                // Empty groups come from "::" compression and are valid.
                 g.isEmpty() || (g.length in 1..4 && g.all { it.digitToIntOrNull(16) != null })
             }
         }

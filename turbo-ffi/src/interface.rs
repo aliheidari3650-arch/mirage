@@ -275,6 +275,7 @@ impl InterfaceIO for AppleInterfaceIO {
         interface_address_v6: Option<IpNet>,
         mtu: u16,
         tunnel_gateway: Option<IpAddr>,
+        _tunnel_gateway_v6: Option<IpAddr>,
         _interface_name: Option<&str>,
         routes: Option<&[IpNet]>,
         dns_servers: Option<&[IpAddr]>,

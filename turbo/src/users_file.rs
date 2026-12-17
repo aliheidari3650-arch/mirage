@@ -73,10 +73,13 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
         skip_ip_allocation: bool,
         allow_v6_primary: bool,
     ) -> Result<(String, IpNet, Option<IpNet>)> {
-        // `from_value` consumes the Value and moves its strings out (no
-        // copy); the payload zeroizes itself on drop (`ZeroizeOnDrop`).
-        let mut payload: UsersFilePayload = serde_json::from_value(authentication_payload)
-            .map_err(|_| AuthError::InvalidPayload)?;
+        // Wrap payload strings so even if deserialization fails, plaintext
+        // credentials inside the JSON value are scrubbed on drop.
+        let mut authentication_payload = authentication_payload;
+        let payload_res: std::result::Result<UsersFilePayload, _> =
+            serde_json::from_value(authentication_payload.clone());
+        scrub_json_strings(&mut authentication_payload);
+        let mut payload = payload_res.map_err(|_| AuthError::InvalidPayload)?;
 
         // Move (not clone) the password out of the payload into a
         // zeroizing wrapper: no second plaintext copy is created.
@@ -200,11 +203,38 @@ impl TryFrom<String> for User {
     type Error = crate::TurboError;
 
     fn try_from(user_string: String) -> Result<Self> {
-        let split: Vec<String> = user_string.split(':').map(|str| str.to_owned()).collect();
-        let name = split.first().ok_or(AuthError::InvalidPayload)?.clone();
-        let password_hash_string = split.get(1).ok_or(AuthError::InvalidPayload)?.clone();
+        let (name, password_hash) = user_string
+            .split_once(':')
+            .ok_or(AuthError::InvalidPayload)?;
+        if name.is_empty()
+            || password_hash.is_empty()
+            || name.chars().any(|c| c == ':' || c.is_control())
+            || password_hash.chars().any(|c| c.is_control())
+        {
+            return Err(AuthError::InvalidPayload.into());
+        }
 
-        Ok(User::new(name, password_hash_string))
+        Ok(User::new(name.to_owned(), password_hash.to_owned()))
+    }
+}
+
+/// Recursively zeroes all JSON string contents in place so failed payload
+/// deserialization does not leave plaintext credentials in heap memory.
+fn scrub_json_strings(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_json_strings(v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -348,7 +378,11 @@ pub fn load_users_file(users_file: &Path) -> Result<DashMap<String, User>> {
 
     for line in lines {
         let line_content = line.map_err(|_| AuthError::StoreUnavailable)?;
-        let user: User = line_content.try_into()?;
+        let trimmed = line_content.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let user: User = trimmed.to_owned().try_into()?;
         result.insert(user.username.clone(), user);
     }
 
@@ -372,9 +406,19 @@ pub fn save_users_file(users_file: &Path, users: DashMap<String, User>) -> Resul
     fn write_entries(file: &File, users: &DashMap<String, User>) -> std::io::Result<()> {
         let mut writer = BufWriter::new(file);
         for entry in users.iter() {
-            writer.write_all(
-                format!("{}:{}\n", entry.key(), entry.value().password_hash).as_bytes(),
-            )?;
+            let username = entry.key();
+            let password_hash = &entry.value().password_hash;
+            if username.is_empty()
+                || password_hash.is_empty()
+                || username.chars().any(|c| c == ':' || c.is_control())
+                || password_hash.chars().any(|c| c.is_control())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid username or password hash characters",
+                ));
+            }
+            writer.write_all(format!("{username}:{password_hash}\n").as_bytes())?;
         }
         writer.flush()?;
         drop(writer);
@@ -395,6 +439,27 @@ pub fn save_users_file(users_file: &Path, users: DashMap<String, User>) -> Resul
     tmp_name.push(name);
     tmp_name.push(format!(".tmp.{}", hex::encode(rnd)));
     let tmp = dir.join(tmp_name);
+
+    // Serialize concurrent saves in-process and (on Unix) across processes via
+    // an advisory flock on the containing directory so two writers never race
+    // on temp files or delete each other's active temp file.
+    static SAVE_MUTEX: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let _in_proc_guard = SAVE_MUTEX
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    #[cfg(unix)]
+    let _dir_lock = {
+        use std::os::fd::AsRawFd;
+        let dir_fd = File::open(&dir).map_err(unavailable)?;
+        // SAFETY: dir_fd is an open file descriptor owned by this scope.
+        let rc = unsafe { libc::flock(dir_fd.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(AuthError::StoreUnavailable.into());
+        }
+        dir_fd
+    };
 
     if fs::symlink_metadata(users_file).is_ok_and(|m| m.file_type().is_symlink()) {
         tracing::error!(
@@ -426,14 +491,14 @@ pub fn save_users_file(users_file: &Path, users: DashMap<String, User>) -> Resul
     }
     // Persist the rename itself: fsync the containing directory (Unix).
     #[cfg(unix)]
-    if let Err(e) = File::open(&dir).and_then(|d| d.sync_all()) {
+    if let Err(e) = _dir_lock.sync_all() {
         tracing::warn!("users file saved but directory fsync failed: {e}");
     }
     Ok(())
 }
 
 /// Removes crash-leftover `.<name>.tmp.<32 hex>` files (regular files only,
-/// never following links) from `dir`.
+/// never following links) from `dir`. Caller must hold the directory save lock.
 fn remove_stale_temp_files(dir: &Path, name: &std::ffi::OsStr) {
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(name);

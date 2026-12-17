@@ -48,9 +48,11 @@ pub fn load_certificate_from_pem(pem_data: &str) -> Result<X509> {
 /// ### Returns
 /// - `PKey<Private>` - The loaded private key.
 pub fn load_private_key_from_file(path: &Path) -> Result<PKey<Private>> {
-    let pem_data = fs::read(path).map_err(|_| CertificateError::PrivateKeyLoadFailed {
-        path: path.to_path_buf(),
-    })?;
+    let pem_data = zeroize::Zeroizing::new(fs::read(path).map_err(|_| {
+        CertificateError::PrivateKeyLoadFailed {
+            path: path.to_path_buf(),
+        }
+    })?);
 
     PKey::private_key_from_pem(&pem_data).map_err(|_| {
         CertificateError::PrivateKeyLoadFailed {

@@ -185,6 +185,17 @@ fn pre_auth_handshake_timeout(config: &ServerConfig) -> Duration {
     Duration::from_secs(config.connection.timeout_s.clamp(1, 10))
 }
 
+/// Returns the remaining duration until `deadline` (capped by `step_cap`),
+/// or `None` once the overall pre-auth deadline has already elapsed.
+fn remaining_pre_auth(deadline: tokio::time::Instant, step_cap: Duration) -> Option<Duration> {
+    let rem = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    if rem.is_zero() {
+        None
+    } else {
+        Some(rem.min(step_cap))
+    }
+}
+
 /// Runs the server side of the TLS handshake under `handshake_timeout`.
 ///
 /// Returns `None` (the stream is dropped, closing the socket) when the
@@ -290,14 +301,25 @@ impl TurboServer {
         )?;
         let interface = Arc::new(interface);
 
-        // Run PostUp hooks (WireGuard-style lifecycle scripts)
-        // Variable is named _hooks to keep it alive until the end of the function (RAII cleanup)
+        // Run PostUp hooks (WireGuard-style lifecycle scripts) on a blocking
+        // thread so hook execution never stalls Tokio async workers. Fail closed
+        // (empty name -> hooks skipped) if the interface name cannot be queried.
+        let iface_name = interface.name().unwrap_or_default();
+        if iface_name.is_empty()
+            && (!self.config.post_up.is_empty() || !self.config.post_down.is_empty())
+        {
+            tracing::error!(
+                "Could not determine TUN interface name; refusing to execute PostUp/PostDown hooks"
+            );
+        }
+        let post_up = self.config.post_up.clone();
+        let post_down = self.config.post_down.clone();
         #[allow(unused_variables)]
-        let _hooks = LifecycleHooks::run_post_up(
-            interface.name().unwrap_or_else(|| "unknown".to_string()),
-            &self.config.post_up,
-            self.config.post_down.clone(),
-        );
+        let _hooks = tokio::task::spawn_blocking(move || {
+            LifecycleHooks::run_post_up(iface_name, &post_up, post_down)
+        })
+        .await
+        .map_err(|e| TurboError::system(format!("Lifecycle PostUp hook task failed: {e}")))?;
 
         let authenticator = Box::new(UsersFileServerAuthenticator::new(
             &self.config.authentication,
@@ -365,9 +387,20 @@ impl TurboServer {
         // Create TLS acceptor with BoringSSL
         let acceptor = self.create_tls_acceptor()?;
 
-        // Bind TCP listener
+        // Bind TCP listener honoring `reuse_socket`
         let bind_addr = SocketAddr::new(self.config.bind_address, self.config.bind_port);
-        let listener = TcpListener::bind(bind_addr).await?;
+        let domain = match bind_addr {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        sock.set_reuse_address(self.config.reuse_socket)?;
+        sock.set_nonblocking(true)?;
+        sock.bind(&bind_addr.into())?;
+        sock.listen(1024)?;
+        let std_listener: std::net::TcpListener = sock.into();
+        let listener = TcpListener::from_std(std_listener)?;
 
         info!("Starting TLS server on: {}", bind_addr);
 
@@ -471,15 +504,32 @@ impl TurboServer {
                     let fallback_config = self.config.fallback.clone();
 
                     connection_tasks.push(tokio::spawn(async move {
+                        // Single overall pre-auth deadline from accept through TLS,
+                        // optional WS/gRPC handshake, and fallback so chained steps
+                        // cannot multiply timeouts (Slowloris protection).
+                        let pre_auth_budget = handshake_timeout
+                            .saturating_add(auth_server.authentication_deadline())
+                            .min(Duration::from_secs(45));
+                        let pre_auth_deadline = tokio::time::Instant::now() + pre_auth_budget;
+
                         match dispatcher.dispatch(tcp_stream).await {
                             Ok(DispatchResult::Accept(stream, hello, via_cdn_sni))
                             | Ok(DispatchResult::Fallback(stream, hello, via_cdn_sni)) => {
+                                let Some(tls_timeout) =
+                                    remaining_pre_auth(pre_auth_deadline, handshake_timeout)
+                                else {
+                                    debug!(
+                                        "Pre-auth deadline expired before TLS handshake for {}",
+                                        remote_addr.ip()
+                                    );
+                                    return Ok(());
+                                };
                                 // Proceed with VPN Handshake, bounded by
                                 // the pre-auth deadline (F-01).
                                 let Some(tls_stream) = accept_tls_with_timeout(
                                     &acceptor,
                                     stream,
-                                    handshake_timeout,
+                                    tls_timeout,
                                     remote_addr,
                                 )
                                 .await
@@ -516,6 +566,7 @@ impl TurboServer {
                                         obfuscation.clone(),
                                         inner_key,
                                         Some(pre_auth_permit),
+                                        pre_auth_deadline,
                                     )
                                     .await,
                                     None => {
@@ -527,13 +578,18 @@ impl TurboServer {
                                             // unreachable today): a CDN SNI
                                             // must never reach plain TCP
                                             // auth without the sniff branch.
-                                            let mut tls_stream = tls_stream;
-                                            let _ = web_fallback::serve_fallback(
-                                                &mut tls_stream,
-                                                &fallback_config,
+                                            if let Some(fb_timeout) = remaining_pre_auth(
+                                                pre_auth_deadline,
                                                 handshake_timeout,
-                                            )
-                                            .await;
+                                            ) {
+                                                let mut tls_stream = tls_stream;
+                                                let _ = web_fallback::serve_fallback(
+                                                    &mut tls_stream,
+                                                    &fallback_config,
+                                                    fb_timeout,
+                                                )
+                                                .await;
+                                            }
                                             return Ok(());
                                         }
                                         Self::handle_client(
@@ -646,6 +702,7 @@ impl TurboServer {
         obfuscation: ObfuscationConfig,
         inner_key: Option<String>,
         pre_auth_permit: Option<OwnedSemaphorePermit>,
+        pre_auth_deadline: tokio::time::Instant,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -664,26 +721,35 @@ impl TurboServer {
             );
         }
 
-        let prefix = match web_fallback::read_first_bytes(&mut tls_stream, transports.timeout).await
-        {
-            Ok(prefix) => prefix,
-            Err(e) => {
-                debug!("Reading first bytes from {} failed: {e}", remote_addr.ip());
-                if via_cdn_sni {
-                    // A CDN connection gets the fallback page, never a
-                    // silent close into (or out of) plain TCP auth. The
-                    // write itself will usually fail on a broken stream;
-                    // that outcome is deliberately ignored.
-                    let _ = web_fallback::serve_fallback(
-                        &mut tls_stream,
-                        &transports.fallback,
-                        transports.timeout,
-                    )
-                    .await;
-                }
-                return Ok(());
-            }
+        let Some(first_bytes_timeout) = remaining_pre_auth(pre_auth_deadline, transports.timeout)
+        else {
+            debug!(
+                "Pre-auth deadline expired before reading first bytes from {}",
+                remote_addr.ip()
+            );
+            return Ok(());
         };
+
+        let prefix =
+            match web_fallback::read_first_bytes(&mut tls_stream, first_bytes_timeout).await {
+                Ok(prefix) => prefix,
+                Err(e) => {
+                    debug!("Reading first bytes from {} failed: {e}", remote_addr.ip());
+                    if via_cdn_sni {
+                        if let Some(fb_timeout) =
+                            remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                        {
+                            let _ = web_fallback::serve_fallback(
+                                &mut tls_stream,
+                                &transports.fallback,
+                                fb_timeout,
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(());
+                }
+            };
 
         match first_bytes_route(
             web_fallback::classify_first_bytes(&prefix),
@@ -691,12 +757,20 @@ impl TurboServer {
             via_cdn_sni,
         ) {
             FirstBytesRoute::Grpc => {
+                let Some(grpc_timeout) = remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                else {
+                    debug!(
+                        "Pre-auth deadline expired before gRPC handshake for {}",
+                        remote_addr.ip()
+                    );
+                    return Ok(());
+                };
                 let replay = PrefixedStream::new(prefix, tls_stream);
                 match grpc::server_handshake_with_timeout(
                     replay,
                     &transports.grpc.path,
                     transports.fallback.status,
-                    transports.timeout,
+                    grpc_timeout,
                 )
                 .await
                 {
@@ -730,31 +804,48 @@ impl TurboServer {
                         "HTTP request from {} but WebSocket is disabled; serving fallback",
                         remote_addr.ip()
                     );
-                    let mut replay = PrefixedStream::new(prefix, tls_stream);
-                    let _ = web_fallback::serve_fallback(
-                        &mut replay,
-                        &transports.fallback,
-                        transports.timeout,
-                    )
-                    .await;
+                    if let Some(fb_timeout) =
+                        remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                    {
+                        let mut replay = PrefixedStream::new(prefix, tls_stream);
+                        let _ = web_fallback::serve_fallback(
+                            &mut replay,
+                            &transports.fallback,
+                            fb_timeout,
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
 
+                let Some(head_timeout) = remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                else {
+                    debug!(
+                        "Pre-auth deadline expired before HTTP head read for {}",
+                        remote_addr.ip()
+                    );
+                    return Ok(());
+                };
+
                 let mut replay = PrefixedStream::new(prefix, tls_stream);
                 let (mut request_prefix, head) =
-                    match web_fallback::read_request_head(&mut replay, transports.timeout).await {
+                    match web_fallback::read_request_head(&mut replay, head_timeout).await {
                         Ok(parsed) => parsed,
                         Err(e) => {
                             debug!(
                                 "HTTP request head from {} unavailable: {e}",
                                 remote_addr.ip()
                             );
-                            let _ = web_fallback::serve_fallback(
-                                &mut replay,
-                                &transports.fallback,
-                                transports.timeout,
-                            )
-                            .await;
+                            if let Some(fb_timeout) =
+                                remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                            {
+                                let _ = web_fallback::serve_fallback(
+                                    &mut replay,
+                                    &transports.fallback,
+                                    fb_timeout,
+                                )
+                                .await;
+                            }
                             return Ok(());
                         }
                     };
@@ -766,14 +857,27 @@ impl TurboServer {
                         head.path,
                         remote_addr.ip()
                     );
-                    let _ = web_fallback::serve_fallback(
-                        &mut replay,
-                        &transports.fallback,
-                        transports.timeout,
-                    )
-                    .await;
+                    if let Some(fb_timeout) =
+                        remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                    {
+                        let _ = web_fallback::serve_fallback(
+                            &mut replay,
+                            &transports.fallback,
+                            fb_timeout,
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
+
+                let Some(ws_timeout) = remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                else {
+                    debug!(
+                        "Pre-auth deadline expired before WebSocket handshake for {}",
+                        remote_addr.ip()
+                    );
+                    return Ok(());
+                };
 
                 // `read_request_head` consumed the replay prefix plus any
                 // further bytes from the socket; the WebSocket handshake
@@ -791,7 +895,7 @@ impl TurboServer {
                     &transports.websocket.path,
                     transports.websocket.host.as_deref(),
                     &transports.fallback,
-                    transports.timeout,
+                    ws_timeout,
                 )
                 .await
                 {
@@ -837,13 +941,13 @@ impl TurboServer {
                     "Non-WS/gRPC first bytes on CDN connection from {}; serving fallback",
                     remote_addr.ip()
                 );
-                let mut replay = PrefixedStream::new(prefix, tls_stream);
-                let _ = web_fallback::serve_fallback(
-                    &mut replay,
-                    &transports.fallback,
-                    transports.timeout,
-                )
-                .await;
+                if let Some(fb_timeout) = remaining_pre_auth(pre_auth_deadline, transports.timeout)
+                {
+                    let mut replay = PrefixedStream::new(prefix, tls_stream);
+                    let _ =
+                        web_fallback::serve_fallback(&mut replay, &transports.fallback, fb_timeout)
+                            .await;
+                }
                 Ok(())
             }
             FirstBytesRoute::Tcp => {
@@ -1614,6 +1718,7 @@ mod tests {
                 ObfuscationConfig::default(),
                 None,
                 pre_auth_permit,
+                tokio::time::Instant::now() + Duration::from_secs(30),
             )
             .await
         })

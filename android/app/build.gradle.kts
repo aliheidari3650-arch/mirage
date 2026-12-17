@@ -141,7 +141,9 @@ val verifyReleaseSigning by tasks.registering {
     }
 }
 tasks.configureEach {
-    if (name == "assembleRelease") dependsOn(verifyReleaseSigning)
+    if (name == "assembleRelease" || name == "bundleRelease") {
+        dependsOn(verifyReleaseSigning)
+    }
 }
 
 dependencies {

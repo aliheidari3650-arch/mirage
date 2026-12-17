@@ -138,7 +138,9 @@ struct TunnelListView: View {
 
             Button {
                 if let tunnel = selectedTunnel {
-                    vpn.disconnect()
+                    if vpn.activeTunnelId == tunnel.id {
+                        vpn.disconnect()
+                    }
                     vpn.removeVPNProfile(for: tunnel)
                     store.remove(tunnel)
                     selectedTunnel = store.tunnels.first

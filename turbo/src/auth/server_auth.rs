@@ -327,14 +327,28 @@ impl AuthServer {
                     }
 
                     let skip_ip_allocation = existing_session.is_some();
-                    let (username, mut client_address_v4, mut client_address_v6) = self
+                    let (username, mut client_address_v4, mut client_address_v6) = match self
                         .authenticator
                         .authenticate_user(
                             std::mem::take(&mut payload.0),
                             skip_ip_allocation,
                             !v4_primary_fallback,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(err) => {
+                            let _ = self
+                                .send_reply(
+                                    &mut auth_stream,
+                                    AuthMessage::Failed,
+                                    client_nonce,
+                                    None,
+                                )
+                                .await;
+                            return Err(err);
+                        }
+                    };
 
                     // Armed guard for freshly reserved addresses (not for a join,
                     // whose addresses are placeholders).
@@ -1377,8 +1391,11 @@ mod tests {
             run_with_hook(&rejecting, &pool, authenticate_msg(None), None).await;
         assert!(!ok);
         assert_eq!(hits, 0);
-        // The error is propagated without a reply: the client sees EOF.
-        assert!(reply.is_none(), "expected EOF, got {reply:?}");
+        // Uniform rejection reply: avoids credential vs session-join oracle.
+        assert!(
+            matches!(reply, Some(AuthMessage::Failed)),
+            "expected uniform AuthMessage::Failed, got {reply:?}"
+        );
     }
 
     #[test]

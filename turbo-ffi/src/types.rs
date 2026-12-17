@@ -168,11 +168,18 @@ pub type TurboStatusCallback =
 pub type TurboTunnelConfigCallback =
     Option<unsafe extern "C" fn(config: *const TurboTunnelConfig, context: *mut c_void)>;
 
-/// Helper to copy a Rust string into a fixed-size C char buffer.
+/// Helper to copy a Rust string into a fixed-size C char buffer, truncating at
+/// a UTF-8 character boundary and always NUL-terminating when `buf` is non-empty.
 pub(crate) fn copy_str_to_buf(s: &str, buf: &mut [c_char]) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(buf.len() - 1);
-    for (i, &b) in bytes[..len].iter().enumerate() {
+    if buf.is_empty() {
+        return;
+    }
+    let max_len = buf.len() - 1;
+    let mut len = s.len().min(max_len);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    for (i, &b) in s.as_bytes()[..len].iter().enumerate() {
         buf[i] = b as c_char;
     }
     buf[len] = 0;

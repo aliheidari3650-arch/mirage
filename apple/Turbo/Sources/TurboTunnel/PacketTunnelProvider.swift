@@ -650,6 +650,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         applyFamilySettings(
             v4: v4,
             v6: v6,
+            includedRoutes: config.routes,
             excludedRoutes: config.excludedRoutes,
             dnsServers: config.dnsServers,
             to: settings
@@ -658,17 +659,56 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
+    override func sleep(completionHandler: @escaping () -> Void) {
+        Self.log.info("System entering sleep; flushing pending packets")
+        writeBuffer?.flush()
+        completionHandler()
+    }
+
+    override func wake() {
+        Self.log.info("System woke from sleep")
+    }
+
     /// Applies per-family `NEIPv4Settings`/`NEIPv6Settings` to `settings`,
     /// blackholing the family that was not assigned, plus per-family DNS.
     private func applyFamilySettings(
         v4: TunnelAddress?,
         v6: TunnelAddress?,
+        includedRoutes: [String],
         excludedRoutes: [String],
         dnsServers: [String],
         to settings: NEPacketTunnelNetworkSettings
     ) {
         carriesIPv4 = v4 != nil
         carriesIPv6 = v6 != nil
+
+        // Parse configured included routes per family (if any). When empty,
+        // fall back to full-tunnel default routes.
+        var configuredV4Included: [NEIPv4Route] = []
+        var configuredV6Included: [NEIPv6Route] = []
+        for route in includedRoutes {
+            let parts = route.split(separator: "/")
+            guard let dest = parts.first.map(String.init),
+                  let rawPrefix = parts.last.flatMap({ Int($0) })
+            else { continue }
+            if dest.contains(":") {
+                guard carriesIPv6 else { continue }
+                let prefix = min(max(rawPrefix, 0), 128)
+                configuredV6Included.append(NEIPv6Route(
+                    destinationAddress: dest,
+                    networkPrefixLength: prefix as NSNumber
+                ))
+            } else {
+                guard carriesIPv4 else { continue }
+                let prefix = min(max(rawPrefix, 0), 32)
+                let mask = prefix == 0 ? UInt32(0) : ~UInt32(0) << (32 - prefix)
+                let maskStr = "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
+                configuredV4Included.append(NEIPv4Route(
+                    destinationAddress: dest,
+                    subnetMask: maskStr
+                ))
+            }
+        }
 
         // Excluded routes are already family-tagged ("::/x" vs "a.b.c.d/x")
         // and only honored for a family the tunnel actually carries: an
@@ -702,11 +742,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // IPv4 family (primary or secondary).
         if let v4 = v4 {
-            // Use .default() for both IPv4 & IPv6.
+            // Use configured routes when provided, else .default() for full tunnel.
             // DO NOT use includeAllNetworks=true in VPNManager — it creates a compulsory
-            // NECP agent that ignores excludedRoutes. Without it, .default() still captures
-            // traffic and excludedRoutes work via longest-prefix-match in the routing table.
-            var ipv4Included: [NEIPv4Route] = [NEIPv4Route.default()]
+            // NECP agent that ignores excludedRoutes.
+            var ipv4Included: [NEIPv4Route] = configuredV4Included.isEmpty
+                ? [NEIPv4Route.default()]
+                : configuredV4Included
 
             // Use /32 on the interface to avoid creating a connected route for
             // the VPN subnet; add the VPN subnet as an explicit included route
@@ -729,7 +770,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             if !ipv4Excluded.isEmpty {
                 ipv4.excludedRoutes = ipv4Excluded
             }
-            Self.log.info("IPv4: addr=\(v4.address, privacy: .public) default route + \(ipv4Excluded.count, privacy: .public) excluded routes")
+            Self.log.info("IPv4: addr=\(v4.address, privacy: .public) \(ipv4Included.count, privacy: .public) included + \(ipv4Excluded.count, privacy: .public) excluded routes")
             settings.ipv4Settings = ipv4
         } else {
             // No IPv4 was assigned: blackhole IPv4 instead of letting it
@@ -748,8 +789,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         if let v6 = v6 {
             let ipv6 = NEIPv6Settings(addresses: [v6.address], networkPrefixLengths: [v6.prefix as NSNumber])
 
-            // .default() + VPN subnet (same reason as IPv4: override local IPv6 routes).
-            var ipv6Included: [NEIPv6Route] = [NEIPv6Route.default()]
+            // Use configured routes when provided, else .default() + VPN subnet.
+            var ipv6Included: [NEIPv6Route] = configuredV6Included.isEmpty
+                ? [NEIPv6Route.default()]
+                : configuredV6Included
             if v6.prefix > 0 && v6.prefix <= 128 {
                 // Compute network address by zeroing host bits
                 var addr = in6_addr()
@@ -783,7 +826,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             if !ipv6Excluded.isEmpty {
                 ipv6.excludedRoutes = ipv6Excluded
             }
-            Self.log.info("IPv6: addr=\(v6.address, privacy: .public) default route + \(ipv6Excluded.count, privacy: .public) excluded routes")
+            Self.log.info("IPv6: addr=\(v6.address, privacy: .public) \(ipv6Included.count, privacy: .public) included + \(ipv6Excluded.count, privacy: .public) excluded routes")
             settings.ipv6Settings = ipv6
         } else {
             // No IPv6 was assigned: blackhole IPv6 (::/0 into the tunnel,

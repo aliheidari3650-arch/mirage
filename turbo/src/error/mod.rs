@@ -124,9 +124,20 @@ impl From<tracing::subscriber::SetGlobalDefaultError> for TurboError {
 impl From<figment::Error> for TurboError {
     fn from(err: figment::Error) -> Self {
         let config_error = if err.path.is_empty() {
-            ConfigError::ParseError {
-                message: err.to_string(),
-            }
+            let reason = match &err.kind {
+                figment::error::Kind::MissingField(field) => {
+                    format!("missing required field '{field}'")
+                }
+                figment::error::Kind::DuplicateField(field) => {
+                    format!("duplicate field '{field}'")
+                }
+                figment::error::Kind::UnknownField(field, _) => {
+                    format!("unknown field '{field}'")
+                }
+                _ => "failed to parse configuration file (check TOML syntax and field types)"
+                    .to_string(),
+            };
+            ConfigError::ParseError { message: reason }
         } else {
             let path = PathBuf::from(err.path.join("."));
             match err.kind {
@@ -161,8 +172,9 @@ impl From<figment::Error> for TurboError {
                     field: path.to_string_lossy().to_string(),
                     reason: "unsupported value".to_string(),
                 },
-                figment::error::Kind::Message(_) => ConfigError::ParseError {
-                    message: err.to_string(),
+                figment::error::Kind::Message(_) => ConfigError::InvalidValue {
+                    field: path.to_string_lossy().to_string(),
+                    reason: "invalid configuration value".to_string(),
                 },
                 figment::error::Kind::InvalidValue(_, _) => ConfigError::InvalidValue {
                     field: path.to_string_lossy().to_string(),

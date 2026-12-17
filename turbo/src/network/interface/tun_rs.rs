@@ -256,6 +256,7 @@ impl InterfaceIO for TunRsInterface {
         interface_address_v6: Option<IpNet>,
         mtu: u16,
         tunnel_gateway: Option<IpAddr>,
+        tunnel_gateway_v6: Option<IpAddr>,
         interface_name: Option<&str>,
         routes: Option<&[IpNet]>,
         _dns_servers: Option<&[IpAddr]>,
@@ -285,10 +286,13 @@ impl InterfaceIO for TunRsInterface {
             builder = builder.name(interface_name);
         }
 
-        // Either family may be primary. `addr_plan` routes the primary and the
-        // optional opposite-family secondary into the correct builder slots;
-        // `DeviceBuilder` chains `.ipv4(..)`/`.ipv6(..)` in either order.
-        let (v4, v6) = addr_plan(interface_address, interface_address_v6, tunnel_gateway);
+        // Either family may be primary. Select whichever gateway is IPv4 so
+        // dual-stack IPv6-primary tunnels keep their IPv4 point-to-point dest.
+        let gw_v4 = [tunnel_gateway, tunnel_gateway_v6]
+            .into_iter()
+            .flatten()
+            .find(|ip| ip.is_ipv4());
+        let (v4, v6) = addr_plan(interface_address, interface_address_v6, gw_v4);
         if let Some((addr, netmask, destination)) = v4 {
             builder = builder.ipv4(addr, netmask, destination);
         }
@@ -679,12 +683,13 @@ fn reader_task(
     use std::io::ErrorKind;
     use tun_rs::{IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
-    let batch_size = (u16::MAX as usize / mtu).min(IDEAL_BATCH_SIZE);
-
-    let mut original_buffer = [0; VIRTIO_NET_HDR_LEN + u16::MAX as usize];
-    let mut sizes = vec![0; batch_size];
+    let batch_size = (u16::MAX as usize / mtu).clamp(1, IDEAL_BATCH_SIZE);
 
     tokio::spawn(async move {
+        // Heap-allocate the 65 KiB GSO/GRO receive buffer instead of placing it
+        // on the async Future's stack frame.
+        let mut original_buffer = vec![0u8; VIRTIO_NET_HDR_LEN + u16::MAX as usize];
+        let mut sizes = vec![0usize; batch_size];
         // [优化] 在循环外预分配 Vec，避免热路径重复堆分配
         let mut bufs = Vec::with_capacity(batch_size);
 
@@ -694,17 +699,25 @@ fn reader_task(
             for _ in 0..batch_size {
                 bufs.push(zeroed_bytes_mut(mtu));
             }
+            sizes.fill(0);
 
             let num_packets = interface
                 .recv_multiple(&mut original_buffer, &mut bufs, &mut sizes, 0)
                 .await;
 
             let num_packets = match num_packets {
-                Ok(num_packets) => Ok(num_packets),
-                Err(e) if e.kind() == ErrorKind::Other => Ok(batch_size),
-                Err(e) => Err(e),
-            }
-            .inspect_err(|e| error!("failed to receive packets from interface: {e}"))?;
+                Ok(num_packets) => num_packets.min(batch_size),
+                Err(e) if e.kind() == ErrorKind::Other => {
+                    tracing::warn!(
+                        "transient tun-rs offload recv_multiple error (skipping batch): {e}"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    error!("failed to receive packets from interface: {e}");
+                    return Err(e.into());
+                }
+            };
 
             if reader_channel_tx.is_closed() {
                 break;
@@ -712,6 +725,9 @@ fn reader_task(
 
             for idx in 0..num_packets {
                 let size = sizes[idx];
+                if size == 0 || size > bufs[idx].len() {
+                    continue;
+                }
                 let packet = bufs[idx].split_to(size).into();
 
                 let send_res = reader_channel_tx.send(packet).await;

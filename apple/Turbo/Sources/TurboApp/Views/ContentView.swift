@@ -36,7 +36,7 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showImportDialog,
-            allowedContentTypes: [.init(filenameExtension: "toml")!],
+            allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText],
             allowsMultipleSelection: false
         ) { result in
             Task { await handleImport(result) }
@@ -64,7 +64,7 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showImportDialog,
-            allowedContentTypes: [.init(filenameExtension: "toml")!],
+            allowedContentTypes: [UTType(filenameExtension: "toml") ?? .plainText],
             allowsMultipleSelection: false
         ) { result in
             Task { await handleImport(result) }

@@ -87,6 +87,9 @@ impl TurboClient {
         let mut connections: Vec<MuxConnection<TransportStream>> = Vec::new();
 
         // Primary connection: keys from the primary auth nonce exchange.
+        let mut slot_addrs = Vec::with_capacity(num_parallel);
+        slot_addrs.push(remote_addr);
+
         connections.push(MuxConnection {
             reader: primary_reader,
             writer: primary_writer,
@@ -107,7 +110,7 @@ impl TurboClient {
             );
 
             match self.connect_to_server(&[target_addr]).await {
-                Ok((stream, _, _)) => {
+                Ok((stream, connected_addr, _)) => {
                     let (r, w) = tokio::io::split(stream);
                     let secondary_auth = AuthClient::new(
                         Box::new(UsersFileClientAuthenticator::new(
@@ -137,6 +140,7 @@ impl TurboClient {
                                         writer,
                                         cipher_keys,
                                     });
+                                    slot_addrs.push(connected_addr);
                                     info!("Parallel connection {} joined session", i + 1);
                                 }
                                 Err(e) => {
@@ -173,13 +177,6 @@ impl TurboClient {
         let (conn_request_tx, mut conn_request_rx) = tokio::sync::mpsc::channel::<
             crate::transport::mux::ConnectionRequest<TransportStream>,
         >(4);
-
-        // Slot → address mapping (each slot rotates to the same address)
-        let mut slot_addrs = Vec::with_capacity(num_parallel);
-        slot_addrs.push(remote_addr);
-        for i in 1..num_parallel {
-            slot_addrs.push(pool_addrs[i % pool_addrs.len()]);
-        }
 
         // Spawn connection factory background task
         let auth_config = self.config.authentication.clone();
@@ -604,6 +601,7 @@ mod tests {
             _interface_address_v6: Option<ipnet::IpNet>,
             _mtu: u16,
             _tunnel_gateway: Option<std::net::IpAddr>,
+            _tunnel_gateway_v6: Option<std::net::IpAddr>,
             _interface_name: Option<&str>,
             _routes: Option<&[ipnet::IpNet]>,
             _dns_servers: Option<&[std::net::IpAddr]>,

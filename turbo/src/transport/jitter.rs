@@ -99,7 +99,8 @@ fn heartbeat_padding_len(config: &ObfuscationConfig) -> Option<usize> {
 /// `None` when padding is not allowed or the per-packet probability roll
 /// fails. Lengths are always clamped into `[padding_min, padding_max]`.
 fn data_padding_len<R: Rng>(rng: &mut R, config: &ObfuscationConfig) -> Option<usize> {
-    if !padding_allowed(config) || !rng.gen_bool(config.padding_probability) {
+    let prob = config.padding_probability.clamp(0.0, 1.0);
+    if !padding_allowed(config) || !rng.gen_bool(prob) {
         return None;
     }
 
@@ -206,9 +207,10 @@ where
         }
 
         // Slow Path: Jitter Queue
-        // Queue to hold packets waiting for their send time
+        // Queue to hold packets waiting for their send time (bounded to preserve channel backpressure).
         // Item: (Packet, TargetSendTime)
-        let mut queue: VecDeque<(Packet, Instant)> = VecDeque::new();
+        const MAX_JITTER_QUEUE: usize = 256;
+        let mut queue: VecDeque<(Packet, Instant)> = VecDeque::with_capacity(MAX_JITTER_QUEUE);
 
         // Track the previous packet's target time to ensure monotonic order
         let mut last_target_time = Instant::now();
@@ -240,8 +242,8 @@ where
             let independent_padding_future = tokio::time::sleep_until(next_independent_padding);
 
             tokio::select! {
-                // 1. Receive new packets
-                res = rx.recv() => {
+                // 1. Receive new packets (apply backpressure once local queue is full)
+                res = rx.recv(), if queue.len() < MAX_JITTER_QUEUE => {
                     match res {
                         Some(packet) => {
                             // Activity detection: received real data, reset heartbeat timer.
@@ -323,6 +325,7 @@ where
                         if let Some(final_len) = final_len {
                             if let Err(e) = writer.send_padding(final_len).await {
                                 warn!("Failed to send padding: {}", e);
+                                break;
                             }
                         }
                     }
@@ -340,6 +343,7 @@ where
                         Some(pad_len) => {
                             if let Err(e) = writer.send_padding(pad_len).await {
                                 warn!("Failed to send heartbeat padding: {}", e);
+                                break;
                             }
                         }
                         None => {
@@ -348,6 +352,7 @@ where
                             // looks alive to middleboxes.
                             if let Err(e) = writer.send_heartbeat().await {
                                 warn!("Failed to send heartbeat keep-alive: {}", e);
+                                break;
                             }
                         }
                     }
@@ -381,7 +386,10 @@ where
                         let final_len =
                             independent_padding_len(&mut rand::thread_rng(), &config, boost);
                         if let Some(final_len) = final_len {
-                            let _ = writer.send_padding(final_len).await;
+                            if let Err(e) = writer.send_padding(final_len).await {
+                                warn!("Failed to send independent padding: {}", e);
+                                break;
+                            }
                         }
                     }
 

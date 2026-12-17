@@ -362,7 +362,7 @@ class MirageVpnService : VpnService() {
 
     private fun startLastProfile() {
         // FGS window: go foreground synchronously, before any IO.
-        startForegroundNotification("Mirage", "Connecting…")
+        if (!startForegroundNotification("Mirage", "Connecting…")) return
         serviceScope.launch {
             val profile = ProfileStore(filesDir).load()
             if (destroyed) return@launch
@@ -379,7 +379,7 @@ class MirageVpnService : VpnService() {
     private fun startProfile(profileId: String?) {
         // 7B stores a single profile; the id extra is accepted for the 7C
         // multi-profile store and currently selects that stored profile.
-        startForegroundNotification("Mirage", "Connecting…")
+        if (!startForegroundNotification("Mirage", "Connecting…")) return
         serviceScope.launch {
             val profile = ProfileStore(filesDir).load()
             if (destroyed) return@launch
@@ -463,7 +463,7 @@ class MirageVpnService : VpnService() {
 
     private fun currentSessionLabel(): String = sessionLabel
 
-    private fun startForegroundNotification(title: String, text: String) {
+    private fun startForegroundNotification(title: String, text: String): Boolean {
         sessionLabel = title
         val notification = buildNotification(title, text)
         lastNotifText = text
@@ -474,16 +474,19 @@ class MirageVpnService : VpnService() {
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+            return true
         } catch (e: Exception) {
             // FGS-type enforcement differences across OEMs: try the legacy
             // two-arg form once; if that also fails, fail loudly (clear log
             // + stop) instead of escaping the service lifecycle (note N12).
             Log.w(TAG, "typed startForeground failed (${e.message}); retrying untyped")
-            try {
+            return try {
                 startForeground(NOTIF_ID, notification)
+                true
             } catch (e2: Exception) {
                 Log.e(TAG, "startForeground failed twice; stopping service: ${e2.message}")
                 stopSelf()
+                false
             }
         }
     }

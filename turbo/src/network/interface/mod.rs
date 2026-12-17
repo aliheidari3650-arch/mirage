@@ -25,11 +25,13 @@ pub trait InterfaceIO: Send + Sync + 'static {
     }
 
     /// Creates a new interface with the specified parameters.
+    #[allow(clippy::too_many_arguments)]
     fn create_interface(
         interface_address: IpNet,
         interface_address_v6: Option<IpNet>,
         mtu: u16,
         tunnel_gateway: Option<IpAddr>,
+        tunnel_gateway_v6: Option<IpAddr>,
         interface_name: Option<&str>,
         routes: Option<&[IpNet]>,
         dns_servers: Option<&[IpAddr]>,
@@ -144,6 +146,7 @@ impl<I: InterfaceIO> Interface<I> {
             interface_address_v6,
             mtu,
             tunnel_gateway,
+            tunnel_gateway_v6,
             interface_name.as_deref(),
             routes.as_deref(),
             dns_servers.as_deref(),

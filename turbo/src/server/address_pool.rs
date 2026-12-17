@@ -43,11 +43,20 @@ impl AddressPool {
 
     /// Returns the next available address pair (primary, secondary?).
     pub fn next_available_address(&self) -> (Option<IpNet>, Option<IpNet>) {
-        let primary = self.find_available(self.network_primary);
-        let secondary = self
-            .network_secondary
-            .and_then(|net| self.find_available(net));
-        (primary, secondary)
+        let Some(primary) = self.find_available(self.network_primary) else {
+            return (None, None);
+        };
+        if let Some(sec_net) = self.network_secondary {
+            match self.find_available(sec_net) {
+                Some(secondary) => (Some(primary), Some(secondary)),
+                None => {
+                    self.release_address(&primary.addr());
+                    (None, None)
+                }
+            }
+        } else {
+            (Some(primary), None)
+        }
     }
 
     /// Allocates a dynamic address from the primary network.
@@ -129,11 +138,32 @@ impl AddressPool {
         }
     }
 
+    /// Returns true if `address` is permanently reserved (network, broadcast, or server IP).
+    fn is_reserved(&self, address: &IpAddr) -> bool {
+        for net in [Some(self.network_primary), self.network_secondary]
+            .into_iter()
+            .flatten()
+        {
+            if *address == net.network() || *address == net.addr() {
+                return true;
+            }
+            if matches!(net, IpNet::V4(_)) && *address == net.broadcast() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Releases the specified address so it can be used in further requests.
+    ///
+    /// Reserved network, broadcast, and server addresses are never released.
     ///
     /// ### Arguments
     /// - `address` - the address to release
     pub fn release_address(&self, address: &IpAddr) {
+        if self.is_reserved(address) {
+            return;
+        }
         self.used_addresses.remove(address);
     }
 

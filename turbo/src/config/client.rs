@@ -158,6 +158,13 @@ pub struct ClientAuthenticationConfig {
     pub trusted_certificates: Vec<String>,
 }
 
+impl Drop for ClientAuthenticationConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
+}
+
 impl fmt::Debug for ClientAuthenticationConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientAuthenticationConfig")
@@ -179,10 +186,24 @@ impl ClientConfig {
             return Err(TurboError::config_error("No transport protocols specified"));
         }
 
-        if self.transport.parallel_connections == 0 {
+        if self.transport.parallel_connections == 0 || self.transport.parallel_connections > 16 {
             return Err(TurboError::config_error(
-                "parallel_connections must be at least 1",
+                "parallel_connections must be between 1 and 16",
             ));
+        }
+
+        if !(576..=65500).contains(&self.connection.mtu) {
+            return Err(TurboError::config_error(format!(
+                "connection.mtu ({}) must be between 576 and 65500",
+                self.connection.mtu
+            )));
+        }
+
+        if tracing_subscriber::EnvFilter::try_new(&self.log.level).is_err() {
+            return Err(TurboError::config_error(format!(
+                "invalid log.level {:?}",
+                self.log.level
+            )));
         }
 
         // JLS requires both password and IV

@@ -74,6 +74,8 @@ pub struct TlsDispatcher {
     /// could be served by; otherwise there is nothing legitimate for a
     /// CDN connection to reach and it takes the normal non-VPN route.
     advanced_transports_enabled: bool,
+    /// Whether to enable TCP_NODELAY on accepted sockets.
+    tcp_nodelay: bool,
 }
 
 impl TlsDispatcher {
@@ -101,6 +103,7 @@ impl TlsDispatcher {
                 .filter_map(|name| normalize_cdn_name(name))
                 .collect(),
             advanced_transports_enabled: config.websocket.enabled || config.grpc.enabled,
+            tcp_nodelay: config.connection.tcp_nodelay,
         }
     }
 
@@ -162,9 +165,7 @@ impl TlsDispatcher {
     /// on deadline the connection is closed so a silent peer cannot hold a
     /// task — and can never see the Turbo endpoint.
     pub async fn dispatch(&self, mut stream: TcpStream) -> Result<DispatchResult> {
-        // [新增] 强制开启 TCP_NODELAY，这对降低延迟至关重要
-        // 否则在 Buffer 模式下，小包（如 Ping）会被 OS 卡住等待合并
-        if let Err(e) = stream.set_nodelay(true) {
+        if let Err(e) = stream.set_nodelay(self.tcp_nodelay) {
             warn!("Failed to set TCP_NODELAY on incoming connection: {}", e);
         }
 
@@ -264,7 +265,7 @@ impl TlsDispatcher {
                 return Ok(DispatchResult::Accept(stream, Some(info), true));
             }
 
-            if sni == self.target_sni {
+            if sni.eq_ignore_ascii_case(&self.target_sni) {
                 // SNI matches the disguised domain: authenticate via the
                 // HMAC tag in the ClientHello legacy_session_id.
                 if let (Some(key), Some(sid)) = (&self.auth_key, info.session_id.as_deref()) {

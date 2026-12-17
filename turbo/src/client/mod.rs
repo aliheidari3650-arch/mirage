@@ -141,14 +141,27 @@ fn classify_target_tun(
     resolve_gateway_iface: impl FnOnce(IpAddr) -> Option<String>,
 ) -> TunCheck {
     use crate::network::route::RouteTarget;
-    let Some(tun) = tun_name else {
-        return TunCheck::Safe;
-    };
     let iface = match target {
         RouteTarget::Interface(iface) | RouteTarget::GatewayOnInterface(_, iface) => {
             Some(iface.clone())
         }
         RouteTarget::Gateway(gw) => resolve_gateway_iface(*gw),
+    };
+    let Some(tun) = tun_name else {
+        // Even without an explicit configured interface_name, catch routes
+        // pointing through a leftover `turbo*` interface or a gateway inside
+        // the tunnel's own address range.
+        if let Some(ref name) = iface {
+            if name.starts_with("turbo") {
+                return TunCheck::UsesTun;
+            }
+        }
+        if let RouteTarget::Gateway(gw) | RouteTarget::GatewayOnInterface(gw, _) = target {
+            if tunnel_nets.iter().any(|net| net.contains(gw)) {
+                return TunCheck::UsesTun;
+            }
+        }
+        return TunCheck::Safe;
     };
     match iface {
         Some(iface) if iface == tun => TunCheck::UsesTun,
@@ -923,7 +936,7 @@ impl TurboClient {
         let session = auth_client.authenticate(read_half, write_half).await?;
 
         info!("Successfully authenticated");
-        info!("Session ID: {:02x?}", session.session_id);
+        tracing::debug!("Session ID: {:02x?}", session.session_id);
         info!(
             "Parallel connections configured: {}",
             self.config.transport.parallel_connections

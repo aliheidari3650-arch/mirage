@@ -69,7 +69,16 @@ pub(crate) fn parse_bsd_sockaddr_ip(
         let oct: [u8; 4] = data[4..8].try_into().ok()?;
         Some(IpAddr::V4(Ipv4Addr::from(oct)))
     } else if family == af_inet6 && sa_len >= 24 {
-        let oct: [u8; 16] = data[8..24].try_into().ok()?;
+        let mut oct: [u8; 16] = data[8..24].try_into().ok()?;
+        // macOS/BSD KAME embeds the interface scope index in bytes 2..4 of
+        // IPv6 link-local (fe80::/10) and interface-local multicast (ff01::/16,
+        // ff02::/16) addresses. Clear it so standard Ipv6Addr parsing matches.
+        if (oct[0] == 0xfe && (oct[1] & 0xc0) == 0x80)
+            || (oct[0] == 0xff && (oct[1] & 0x0f) <= 0x02)
+        {
+            oct[2] = 0;
+            oct[3] = 0;
+        }
         Some(IpAddr::V6(Ipv6Addr::from(oct)))
     } else {
         None
