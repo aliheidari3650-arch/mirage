@@ -223,44 +223,64 @@ impl TurboGui {
             )
         } else {
             Self::status_badge(
-                "Standby",
+                "Ready",
                 ColorPalette::TEXT_SECONDARY,
                 ColorPalette::BACKGROUND_TERTIARY,
             )
         };
 
         let brand_logo = image_widget(image_widget::Handle::from_bytes(APP_ICON_PNG))
-            .width(Length::Fixed(32.0))
-            .height(Length::Fixed(32.0));
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0));
 
-        let brand_header = column![
-            row![
-                brand_logo,
-                text("TURBO")
-                    .size(Typography::TITLE)
+        let brand_header = column![row![
+            brand_logo,
+            column![
+                text("Turbo")
+                    .size(Typography::HEADING)
                     .color(ColorPalette::TEXT_PRIMARY)
                     .font(Font {
                         weight: iced::font::Weight::Bold,
                         ..Font::DEFAULT
                     }),
-                space::horizontal(),
-                brand_badge,
+                text("Stealth VPN")
+                    .size(11.0)
+                    .color(ColorPalette::TEXT_SECONDARY),
             ]
-            .spacing(Spacing::SM)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            text("Stealth Multi-Transport VPN")
-                .size(Typography::CAPTION)
-                .color(ColorPalette::TEXT_MUTED),
+            .spacing(1.0),
+            space::horizontal(),
+            brand_badge,
         ]
+        .spacing(Spacing::SM)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),]
         .spacing(Spacing::XS);
 
-        let section_label = text(format!("TUNNELS ({})", self.configs.len()))
+        let section_label = text(format!("LOCATIONS ({})", self.configs.len()))
             .size(11.0)
             .color(ColorPalette::TEXT_MUTED);
 
         let config_buttons = self.build_config_button_list();
         let new_config_button = self.build_new_config_button();
+
+        let engine_card = container_widget(
+            row![
+                text("●").size(10.0).color(ColorPalette::SUCCESS),
+                text("BoringSSL")
+                    .size(Typography::CAPTION)
+                    .color(ColorPalette::TEXT_SECONDARY),
+                space::horizontal(),
+                text("Daemon Ready")
+                    .size(11.0)
+                    .color(ColorPalette::TEXT_MUTED),
+            ]
+            .spacing(6.0)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([Spacing::MD, Spacing::MD])
+        .width(Length::Fill)
+        .style(|_theme| CustomContainerStyles::card());
 
         container_widget(
             column![
@@ -269,6 +289,7 @@ impl TurboGui {
                 section_label,
                 config_buttons,
                 new_config_button,
+                engine_card,
             ]
             .spacing(Spacing::MD)
             .height(Length::Fill)

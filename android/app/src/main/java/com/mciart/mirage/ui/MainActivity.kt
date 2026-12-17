@@ -101,24 +101,24 @@ import kotlin.math.ln
 import kotlin.math.pow
 
 private object MirageColors {
-    val Canvas = Color(0xFF0B0F19)
-    val Surface = Color(0xFF111827)
-    val Card = Color(0xFF162033)
-    val Control = Color(0xFF1E293B)
-    val Border = Color(0xFF26344D)
-    val AccentBlue = Color(0xFF2563EB)
-    val AccentCyan = Color(0xFF38BDF8)
-    val Emerald = Color(0xFF10B981)
-    val Amber = Color(0xFFF59E0B)
-    val Coral = Color(0xFFEF4444)
-    val TextPrimary = Color(0xFFF8FAFC)
-    val TextSecondary = Color(0xFF94A3B8)
-    val TextMuted = Color(0xFF64748B)
+    val Canvas = Color(0xFF0B0B0D)
+    val Surface = Color(0xFF161618)
+    val Card = Color(0xFF1C1C1E)
+    val Control = Color(0xFF2C2C2E)
+    val Border = Color(0x16FFFFFF)
+    val AccentBlue = Color(0xFFE11D2E)
+    val AccentCyan = Color(0xFFE11D2E)
+    val Emerald = Color(0xFF34C759)
+    val Amber = Color(0xFFFF9F0A)
+    val Coral = Color(0xFFFF453A)
+    val TextPrimary = Color(0xFFFFFFFF)
+    val TextSecondary = Color(0xFF98989F)
+    val TextMuted = Color(0xFF6E6E73)
 }
 
 private val MirageDarkColorScheme = darkColorScheme(
     primary = MirageColors.AccentCyan,
-    onPrimary = Color(0xFF04121F),
+    onPrimary = Color.White,
     secondary = MirageColors.AccentBlue,
     background = MirageColors.Canvas,
     onBackground = MirageColors.TextPrimary,
@@ -131,7 +131,7 @@ private val MirageDarkColorScheme = darkColorScheme(
 )
 
 /**
- * Modern Mirage Obsidian Compose client for Android.
+ * Minimal Turbo VPN Compose client for Android matching the unified multi-platform design.
  *
  * Security invariants preserved:
  * - `FLAG_SECURE` prevents credential leakage into recent-apps screenshots.
@@ -144,8 +144,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-        window.statusBarColor = android.graphics.Color.parseColor("#0B0F19")
-        window.navigationBarColor = android.graphics.Color.parseColor("#111827")
+        window.statusBarColor = android.graphics.Color.parseColor("#0B0B0D")
+        window.navigationBarColor = android.graphics.Color.parseColor("#161618")
         handleDeepLink(intent)
         setContent {
             MaterialTheme(colorScheme = MirageDarkColorScheme) {

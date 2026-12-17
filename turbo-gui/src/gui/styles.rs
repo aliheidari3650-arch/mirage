@@ -61,68 +61,68 @@ impl Layout {
     pub const PIN_MODAL_WIDTH: f32 = 560.0;
 }
 
-/// Border radius values for consistent modern rounded corners.
+/// Border radius values matching the Apple iOS 18 / macOS Sequoia minimal UI.
 pub struct BorderRadius;
 
 impl BorderRadius {
     /// Standard radius for buttons, inputs
-    pub const STANDARD: f32 = 10.0;
+    pub const STANDARD: f32 = 12.0;
     /// Card and panel radius
-    pub const LARGE: f32 = 14.0;
+    pub const LARGE: f32 = 20.0;
     /// Hero card & modal radius
-    pub const MODAL: f32 = 18.0;
+    pub const MODAL: f32 = 24.0;
     /// Pill badges and hero action buttons
     pub const PILL: f32 = 999.0;
 }
 
-/// Mirage Obsidian dark color palette — unified with Apple & Android apps.
+/// Apple Sequoia Dark + Turbo Crimson palette — unified across Desktop, Apple & Android.
 pub struct ColorPalette;
 
 impl ColorPalette {
-    /// Deep Obsidian backgrounds
-    pub const BACKGROUND_CANVAS: Color = Color::from_rgb(0.043, 0.059, 0.098); // #0B0F19
-    pub const BACKGROUND_PRIMARY: Color = Color::from_rgb(0.067, 0.094, 0.153); // #111827
-    pub const BACKGROUND_SECONDARY: Color = Color::from_rgb(0.086, 0.125, 0.200); // #162033
-    pub const BACKGROUND_TERTIARY: Color = Color::from_rgb(0.118, 0.161, 0.231); // #1E293B
+    /// Apple Dark backgrounds (#0B0B0D canvas, #161618 sidebar, #1C1C1E card, #2C2C2E secondary)
+    pub const BACKGROUND_CANVAS: Color = Color::from_rgb(0.043, 0.043, 0.051); // #0B0B0D
+    pub const BACKGROUND_PRIMARY: Color = Color::from_rgb(0.086, 0.086, 0.094); // #161618
+    pub const BACKGROUND_SECONDARY: Color = Color::from_rgb(0.110, 0.110, 0.118); // #1C1C1E
+    pub const BACKGROUND_TERTIARY: Color = Color::from_rgb(0.173, 0.173, 0.180); // #2C2C2E
 
-    /// Brand accents (Electric Blue / Sky Cyan)
-    pub const ACCENT_PRIMARY: Color = Color::from_rgb(0.145, 0.388, 0.922); // #2563EB
-    pub const ACCENT_SECONDARY: Color = Color::from_rgb(0.231, 0.510, 0.965); // #3B82F6
-    pub const ACCENT_TERTIARY: Color = Color::from_rgb(0.114, 0.306, 0.847); // #1D4ED8
-    pub const ACCENT_CYAN: Color = Color::from_rgb(0.220, 0.741, 0.973); // #38BDF8
-    pub const ACCENT_TINT: Color = Color::from_rgba(0.220, 0.741, 0.973, 0.14);
+    /// Brand accents (Turbo Crimson #E11D2E)
+    pub const ACCENT_PRIMARY: Color = Color::from_rgb(0.882, 0.114, 0.180); // #E11D2E
+    pub const ACCENT_SECONDARY: Color = Color::from_rgb(0.933, 0.176, 0.243); // #EE2D3E
+    pub const ACCENT_TERTIARY: Color = Color::from_rgb(0.753, 0.090, 0.145); // #C01725
+    pub const ACCENT_CYAN: Color = Color::from_rgb(0.882, 0.114, 0.180); // #E11D2E crimson accent
+    pub const ACCENT_TINT: Color = Color::from_rgba(0.882, 0.114, 0.180, 0.18);
 
-    /// Text hierarchy
-    pub const TEXT_PRIMARY: Color = Color::from_rgb(0.973, 0.980, 0.988); // #F8FAFC
-    pub const TEXT_SECONDARY: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
-    pub const TEXT_MUTED: Color = Color::from_rgb(0.392, 0.455, 0.545); // #64748B
+    /// Text hierarchy (#FFFFFF, #98989F, #6E6E73)
+    pub const TEXT_PRIMARY: Color = Color::from_rgb(1.000, 1.000, 1.000); // #FFFFFF
+    pub const TEXT_SECONDARY: Color = Color::from_rgb(0.596, 0.596, 0.624); // #98989F
+    pub const TEXT_MUTED: Color = Color::from_rgb(0.431, 0.431, 0.451); // #6E6E73
 
-    /// Status colors & soft surface tints
-    pub const SUCCESS: Color = Color::from_rgb(0.063, 0.725, 0.506); // #10B981
-    pub const SUCCESS_HOVER: Color = Color::from_rgb(0.020, 0.588, 0.412); // #059669
-    pub const SUCCESS_TINT: Color = Color::from_rgb(0.051, 0.165, 0.145); // #0D2A25
-    pub const WARNING: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
-    pub const WARNING_TINT: Color = Color::from_rgb(0.169, 0.133, 0.071); // #2B2212
-    pub const ERROR: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
-    pub const ERROR_TINT: Color = Color::from_rgb(0.176, 0.082, 0.102); // #2D151A
+    /// Apple system status colors & soft tints
+    pub const SUCCESS: Color = Color::from_rgb(0.204, 0.780, 0.349); // #34C759
+    pub const SUCCESS_HOVER: Color = Color::from_rgb(0.165, 0.690, 0.298); // #2AB04C
+    pub const SUCCESS_TINT: Color = Color::from_rgba(0.204, 0.780, 0.349, 0.16);
+    pub const WARNING: Color = Color::from_rgb(1.000, 0.624, 0.039); // #FF9F0A
+    pub const WARNING_TINT: Color = Color::from_rgba(1.000, 0.624, 0.039, 0.18);
+    pub const ERROR: Color = Color::from_rgb(1.000, 0.271, 0.227); // #FF453A
+    pub const ERROR_TINT: Color = Color::from_rgba(1.000, 0.271, 0.227, 0.18);
 
     /// Danger button variants
-    pub const DANGER_HOVER: Color = Color::from_rgb(0.863, 0.149, 0.149); // #DC2626
-    pub const DANGER_BORDER: Color = Color::from_rgb(0.725, 0.110, 0.110);
+    pub const DANGER_HOVER: Color = Color::from_rgb(0.882, 0.114, 0.180); // #E11D2E
+    pub const DANGER_BORDER: Color = Color::from_rgba(1.000, 0.271, 0.227, 0.45);
 
     /// Modal backdrop overlay
-    pub const BACKDROP_OVERLAY: Color = Color::from_rgba(0.02, 0.03, 0.06, 0.76);
+    pub const BACKDROP_OVERLAY: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.65);
 
-    /// Crisp hairline borders
-    pub const BORDER_LIGHT: Color = Color::from_rgb(0.173, 0.235, 0.345); // #2C3C58
-    pub const BORDER_SUBTLE: Color = Color::from_rgb(0.125, 0.173, 0.255); // #202C41
-    pub const BORDER_DARK: Color = Color::from_rgb(0.098, 0.137, 0.208); // #192335
+    /// Apple hairline borders
+    pub const BORDER_LIGHT: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.15);
+    pub const BORDER_SUBTLE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.085);
+    pub const BORDER_DARK: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.055);
 }
 
-/// Builds the custom Mirage Obsidian Iced theme.
+/// Builds the custom Turbo Minimal Dark Iced theme.
 pub fn mirage_theme() -> Theme {
     Theme::custom(
-        "Mirage Obsidian".to_string(),
+        "Turbo Minimal Dark".to_string(),
         iced::theme::Palette {
             background: ColorPalette::BACKGROUND_CANVAS,
             text: ColorPalette::TEXT_PRIMARY,
@@ -134,24 +134,24 @@ pub fn mirage_theme() -> Theme {
     )
 }
 
-/// Custom button styles for the Mirage Obsidian theme.
+/// Custom button styles for the Turbo Minimal theme.
 pub struct CustomButtonStyles;
 
 impl CustomButtonStyles {
-    /// Primary action button style (Connect, Save)
+    /// Primary action button style (Connect, Save, Fetch Pin)
     pub fn primary() -> button::Style {
         button::Style {
             background: Some(Background::Color(ColorPalette::ACCENT_PRIMARY)),
             text_color: ColorPalette::TEXT_PRIMARY,
             border: Border {
-                color: ColorPalette::ACCENT_SECONDARY,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
                 width: 1.0,
-                radius: border::Radius::from(BorderRadius::STANDARD),
+                radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.145, 0.388, 0.922, 0.35),
+                color: Color::from_rgba(0.882, 0.114, 0.180, 0.30),
                 offset: Vector::new(0.0, 4.0),
-                blur_radius: 12.0,
+                blur_radius: 14.0,
             },
             snap: false,
         }
@@ -162,14 +162,14 @@ impl CustomButtonStyles {
             background: Some(Background::Color(ColorPalette::ACCENT_SECONDARY)),
             text_color: ColorPalette::TEXT_PRIMARY,
             border: Border {
-                color: ColorPalette::ACCENT_CYAN,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
                 width: 1.0,
-                radius: border::Radius::from(BorderRadius::STANDARD),
+                radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.220, 0.741, 0.973, 0.40),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 16.0,
+                color: Color::from_rgba(0.882, 0.114, 0.180, 0.42),
+                offset: Vector::new(0.0, 5.0),
+                blur_radius: 18.0,
             },
             snap: false,
         }
@@ -182,27 +182,27 @@ impl CustomButtonStyles {
             border: Border {
                 color: ColorPalette::ACCENT_PRIMARY,
                 width: 1.0,
-                radius: border::Radius::from(BorderRadius::STANDARD),
+                radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow::default(),
             snap: false,
         }
     }
 
-    /// Pill hero button for primary Connect / Disconnect action
+    /// Pill hero button for primary Connect action (Turbo Crimson #E11D2E)
     pub fn hero_connect() -> button::Style {
         button::Style {
             background: Some(Background::Color(ColorPalette::ACCENT_PRIMARY)),
             text_color: ColorPalette::TEXT_PRIMARY,
             border: Border {
-                color: ColorPalette::ACCENT_CYAN,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                 width: 1.0,
                 radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.220, 0.741, 0.973, 0.35),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 16.0,
+                color: Color::from_rgba(0.882, 0.114, 0.180, 0.38),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 20.0,
             },
             snap: false,
         }
@@ -213,33 +213,33 @@ impl CustomButtonStyles {
             background: Some(Background::Color(ColorPalette::ACCENT_SECONDARY)),
             text_color: ColorPalette::TEXT_PRIMARY,
             border: Border {
-                color: ColorPalette::ACCENT_CYAN,
-                width: 1.5,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+                width: 1.0,
                 radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.220, 0.741, 0.973, 0.50),
-                offset: Vector::new(0.0, 5.0),
-                blur_radius: 20.0,
+                color: Color::from_rgba(0.882, 0.114, 0.180, 0.50),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 24.0,
             },
             snap: false,
         }
     }
 
-    /// Pill hero button when connected (Emerald Disconnect)
+    /// Pill hero button when connected (Apple Green #34C759)
     pub fn hero_disconnect() -> button::Style {
         button::Style {
             background: Some(Background::Color(ColorPalette::SUCCESS)),
             text_color: ColorPalette::TEXT_PRIMARY,
             border: Border {
-                color: Color::from_rgba(0.6, 1.0, 0.85, 0.5),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
                 width: 1.0,
                 radius: border::Radius::from(BorderRadius::PILL),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.063, 0.725, 0.506, 0.40),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 16.0,
+                color: Color::from_rgba(0.204, 0.780, 0.349, 0.38),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 20.0,
             },
             snap: false,
         }

@@ -11,11 +11,17 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: vpn.isConnected ? "lock.shield.fill" : "shield")
-                    .foregroundStyle(vpn.isConnected ? MiragePalette.emerald : MiragePalette.accentCyan)
-                Text(vpn.isConnected ? "Mirage · Protected" : "Mirage · Standby")
+                Image("TurboLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 20, height: 20)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Text(vpn.isConnected ? "Turbo · Protected" : "Turbo · Ready")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                Circle()
+                    .fill(vpn.isConnected ? MiragePalette.emerald : Color.secondary.opacity(0.45))
+                    .frame(width: 7, height: 7)
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -23,7 +29,7 @@ struct MenuBarView: View {
             Divider()
 
             if store.tunnels.isEmpty {
-                Text("No tunnels configured")
+                Text("No locations configured")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
@@ -44,13 +50,13 @@ struct MenuBarView: View {
 
             Divider()
 
-            Button("Open Mirage") {
+            Button("Open Turbo") {
                 NSApplication.shared.setActivationPolicy(.regular)
                 openWindow(id: "main")
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
 
-            Button("Quit Mirage") {
+            Button("Quit Turbo") {
                 Task { @MainActor in
                     await vpn.disconnectAsync()
                     NSApplication.shared.terminate(nil)

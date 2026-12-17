@@ -57,7 +57,7 @@ struct TunnelListView: View {
                 }
             } header: {
                 HStack {
-                    Text("TUNNELS")
+                    Text("LOCATIONS")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -80,7 +80,7 @@ struct TunnelListView: View {
         .scrollContentBackground(.hidden)
         .background(MiragePalette.canvas)
         #endif
-        .navigationTitle("Mirage")
+        .navigationTitle("Turbo")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {

@@ -2,18 +2,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Shared Mirage Obsidian design tokens across macOS and iOS views.
+/// Shared Apple iOS 18 & macOS Sequoia minimal palette across macOS and iOS views.
 enum MiragePalette {
-    static let canvas = Color(red: 0.043, green: 0.059, blue: 0.098)         // #0B0F19
-    static let surface = Color(red: 0.067, green: 0.094, blue: 0.153)        // #111827
-    static let card = Color(red: 0.086, green: 0.125, blue: 0.200)           // #162033
-    static let control = Color(red: 0.118, green: 0.161, blue: 0.231)        // #1E293B
-    static let border = Color(red: 0.149, green: 0.204, blue: 0.302)         // #26344D
-    static let accentBlue = Color(red: 0.145, green: 0.388, blue: 0.922)     // #2563EB
-    static let accentCyan = Color(red: 0.220, green: 0.741, blue: 0.973)     // #38BDF8
-    static let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)        // #10B981
-    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
-    static let coral = Color(red: 0.937, green: 0.267, blue: 0.267)          // #EF4444
+    static let canvas = Color(red: 0.043, green: 0.043, blue: 0.051)         // #0B0B0D
+    static let surface = Color(red: 0.086, green: 0.086, blue: 0.094)        // #161618
+    static let card = Color(red: 0.110, green: 0.110, blue: 0.118)           // #1C1C1E
+    static let control = Color(red: 0.173, green: 0.173, blue: 0.180)        // #2C2C2E
+    static let border = Color.white.opacity(0.085)                           // Apple hairline
+    static let accentBlue = Color(red: 0.882, green: 0.114, blue: 0.180)     // #E11D2E Turbo Crimson
+    static let accentCyan = Color(red: 0.882, green: 0.114, blue: 0.180)     // #E11D2E Turbo Crimson
+    static let emerald = Color(red: 0.204, green: 0.780, blue: 0.349)        // #34C759 Apple Green
+    static let amber = Color(red: 1.000, green: 0.624, blue: 0.039)          // #FF9F0A Apple Amber
+    static let coral = Color(red: 1.000, green: 0.271, blue: 0.227)          // #FF453A Apple Red
 }
 
 struct ContentView: View {
