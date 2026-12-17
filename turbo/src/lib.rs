@@ -13,6 +13,7 @@ pub mod constants;
 pub mod crypto;
 pub mod error;
 pub mod network;
+pub mod panel;
 pub mod protocol;
 pub mod server;
 pub mod transport;

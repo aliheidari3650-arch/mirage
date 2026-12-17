@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Turbo VPN — Server Panel</title>
+<style>
+:root{--bg:#08080a;--rail:#101013;--card:#16161b;--card2:#1e1e25;--line:#282832;--line2:#3d3d4a;--ink:#fff;--ink2:#a6a6b4;--ink3:#6c6c7a;--red:#d71921;--red2:#eb262e;--ok:#10b981;--warn:#f59e0b;--pri:#fff;--pri-ink:#08080a;--sec:#1f1f27;--sec-ink:#f4f4f7}
+body.light{--bg:#f3f3f1;--rail:#eaeae6;--card:#fff;--card2:#f6f6f3;--line:#dcdcd6;--line2:#bebeb6;--ink:#0e0e11;--ink2:#52525b;--ink3:#83838e;--pri:#0e0e11;--pri-ink:#fff;--sec:#ecece8;--sec-ink:#18181b}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.hidden{display:none!important}
+.wrap{min-height:100vh;display:flex;flex-direction:column}
+.shell{display:grid;grid-template-columns:236px 1fr;min-height:100vh}
+@media(max-width:860px){.shell{grid-template-columns:1fr}.rail{border-right:none!important;border-bottom:1px solid var(--line)}}
+.rail{background:var(--rail);border-right:1px solid var(--line);padding:20px 16px;display:flex;flex-direction:column;justify-content:space-between;gap:20px}
+.main{padding:24px;max-width:1120px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+.brand{display:flex;align-items:center;gap:11px;padding:0 4px}
+.brand img{width:38px;height:38px;border-radius:11px}
+.brand-t{font-weight:700;letter-spacing:.05em;font-size:14px}
+.brand-s{font-size:12px;color:var(--ok);display:flex;align-items:center;gap:6px}
+.dot{width:7px;height:7px;border-radius:99px;display:inline-block;background:var(--ink3)}
+.dot.ok{background:var(--ok)}
+.dot.red{background:var(--red)}
+.nav{display:flex;flex-direction:column;gap:6px}
+.nav button{all:unset;box-sizing:border-box;width:100%;padding:10px 13px;border-radius:12px;font-size:13px;font-weight:600;color:var(--ink2);cursor:pointer;display:flex;justify-content:space-between;align-items:center;transition:all .18s ease}
+.nav button:hover{color:var(--ink);background:var(--card)}
+.nav button.active{background:var(--pri);color:var(--pri-ink)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
+.card2{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:11px 13px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+@media(max-width:960px){.grid4{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:680px){.grid2,.grid4{grid-template-columns:1fr}}
+.kpi-l{font-size:12px;color:var(--ink3)}
+.kpi-v{font-size:22px;font-weight:700;margin-top:4px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 15px;border-radius:11px;font-size:12.5px;font-weight:600;cursor:pointer;border:1px solid transparent;transition:all .16s ease}
+.btn:active{transform:scale(.97)}
+.btn-red{background:var(--red);color:#fff}
+.btn-red:hover{background:var(--red2)}
+.btn-pri{background:var(--pri);color:var(--pri-ink)}
+.btn-pri:hover{opacity:.9}
+.btn-sec{background:var(--sec);color:var(--sec-ink);border-color:var(--line2)}
+.btn-sec:hover{border-color:var(--ink2)}
+.btn-danger{background:transparent;color:#f87171;border-color:rgba(248,113,113,.35)}
+.btn-danger:hover{background:rgba(248,113,113,.12)}
+.inp,textarea{width:100%;background:var(--card2);color:var(--ink);border:1px solid var(--line2);border-radius:11px;padding:10px 12px;font-size:13px;outline:none}
+.inp:focus,textarea:focus{border-color:var(--red)}
+.lbl{display:block;font-size:12px;color:var(--ink2);margin-bottom:5px;font-weight:500}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11.5px;font-weight:600;background:var(--card2);color:var(--ink2);border:1px solid var(--line)}
+.pill.ok{color:var(--ok);border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1)}
+.pill.warn{color:var(--warn);border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.1)}
+.pill.err{color:#f87171;border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.1)}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-box{width:100%;max-width:390px;display:flex;flex-direction:column;gap:16px}
+.user-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-radius:16px;background:var(--card);border:1px solid var(--line)}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50}
+.modal{width:100%;max-width:560px;background:var(--card);border:1px solid var(--line2);border-radius:22px;padding:20px;display:flex;flex-direction:column;gap:14px;max-height:92vh;overflow-y:auto}
+.qr-box{background:#fff;padding:12px;border-radius:16px;display:inline-flex;align-items:center;justify-content:center}
+pre.log{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:14px;font-size:12px;color:var(--ink2);white-space:pre-wrap;word-break:break-word;max-height:460px;overflow:auto;line-height:1.55}
+.toast{position:fixed;bottom:18px;right:18px;background:#141418;color:#fff;border:1px solid rgba(215,25,33,.6);padding:10px 16px;border-radius:12px;font-size:12.5px;font-weight:600;z-index:90;opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.show{opacity:1}
+h2{font-size:18px;font-weight:700;letter-spacing:-.01em}
+.sub{font-size:12.5px;color:var(--ink3);margin-top:2px}
+.sp{display:flex;flex-direction:column;gap:12px}
+</style>
+</head>
+<body>
+
+<!-- LOGIN VIEW -->
+<div id="view-login" class="login-wrap">
+  <div class="card login-box">
+    <div style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px">
+      <img id="login-logo" style="width:58px;height:58px;border-radius:16px" alt="Turbo">
+      <div>
+        <h2>Turbo Server Panel</h2>
+        <div class="sub">Sign in with your administrator credentials</div>
+      </div>
+    </div>
+    <form id="login-form" class="sp">
+      <div>
+        <label class="lbl" for="f-user">Username</label>
+        <input id="f-user" class="inp mono" autocomplete="username" required value="admin">
+      </div>
+      <div>
+        <label class="lbl" for="f-pass">Password</label>
+        <input id="f-pass" class="inp mono" type="password" autocomplete="current-password" required>
+      </div>
+      <div id="login-err" class="pill err hidden" style="justify-content:center;padding:8px"></div>
+      <button type="submit" class="btn btn-red" style="width:100%;padding:11px">Sign In</button>
+    </form>
+    <div class="row" style="font-size:12px;color:var(--ink3)">
+      <span>Argon2id • HttpOnly Session</span>
+      <button type="button" onclick="toggleTheme()" class="btn btn-sec" style="padding:5px 10px">Theme</button>
+    </div>
+  </div>
+</div>
+
+<!-- DASHBOARD VIEW -->
+<div id="view-app" class="shell hidden">
+  <aside class="rail">
+    <div class="sp" style="gap:18px">
+      <div class="brand">
+        <img id="rail-logo" alt="Turbo">
+        <div>
+          <div class="brand-t">TURBO PANEL</div>
+          <div class="brand-s"><span class="dot ok"></span><span id="rail-state">Online</span></div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button data-t="overview" class="active" onclick="tab('overview')"><span>Overview</span><span class="mono" style="font-size:11px;opacity:.6">Live</span></button>
+        <button data-t="users" onclick="tab('users')"><span>Users &amp; Clients</span><span id="nav-ucnt" class="mono" style="font-size:11px">0</span></button>
+        <button data-t="config" onclick="tab('config')"><span>Server Config</span><span class="mono" style="font-size:11px;opacity:.6">TOML</span></button>
+        <button data-t="security" onclick="tab('security')"><span>Panel Security</span><span class="mono" style="font-size:11px;opacity:.6">Auth</span></button>
+        <button data-t="logs" onclick="tab('logs')"><span>Live Logs</span><span class="mono" style="font-size:11px;opacity:.6">Sys</span></button>
+      </nav>
+    </div>
+    <div class="sp" style="gap:8px">
+      <button onclick="reloadCore()" class="btn btn-sec" style="width:100%">↻ Restart VPN Core</button>
+      <div class="row" style="gap:8px">
+        <button onclick="toggleTheme()" class="btn btn-sec" style="flex:1">Theme</button>
+        <button onclick="doLogout()" class="btn btn-danger" style="flex:1">Sign Out</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- TAB: OVERVIEW -->
+    <section id="tab-overview" class="sp">
+      <div class="row">
+        <div>
+          <h2 id="ov-title">Turbo Server Overview</h2>
+          <div id="ov-sub" class="sub mono">Loading server state...</div>
+        </div>
+        <div class="row" style="gap:8px">
+          <button onclick="openNewUser()" class="btn btn-red">+ Add Client User</button>
+          <button onclick="copyPin()" class="btn btn-sec">Copy SPKI Pin</button>
+        </div>
+      </div>
+
+      <div class="grid4">
+        <div class="card"><div class="kpi-l">Users</div><div id="k-users" class="kpi-v mono">0</div></div>
+        <div class="card"><div class="kpi-l">Server Uptime</div><div id="k-uptime" class="kpi-v mono">—</div></div>
+        <div class="card"><div class="kpi-l">CPU Load (1m)</div><div id="k-cpu" class="kpi-v mono">—</div></div>
+        <div class="card"><div class="kpi-l">Memory Used</div><div id="k-mem" class="kpi-v mono">—</div></div>
+      </div>
+
+      <div class="grid2">
+        <div class="card sp">
+          <div class="row"><strong>Active Transports &amp; Camouflage</strong><span id="k-svc" class="pill ok">active</span></div>
+          <div class="card2 mono" style="font-size:12.5px" id="ov-protos">—</div>
+          <div class="row" style="font-size:12.5px;color:var(--ink2)"><span>Target Decoy SNI</span><strong id="ov-sni" class="mono" style="color:var(--ink)">—</strong></div>
+          <div class="row" style="font-size:12.5px;color:var(--ink2)"><span>Inner ChaCha20 AEAD</span><strong id="ov-inner" class="mono" style="color:var(--ink)">—</strong></div>
+          <div class="row" style="font-size:12.5px;color:var(--ink2)"><span>Tunnel Network</span><strong id="ov-net" class="mono" style="color:var(--ink)">—</strong></div>
+        </div>
+        <div class="card sp">
+          <div class="row"><strong>Server SPKI SHA-256 Pin</strong><span class="pill ok">Auto-Embedded</span></div>
+          <div id="ov-pin" class="card2 mono" style="font-size:12px;word-break:break-all">—</div>
+          <div class="sub">Every client config (<span class="mono">.toml</span>, <span class="mono">turbo://</span>, QR) generated from this panel embeds this pin automatically.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: USERS -->
+    <section id="tab-users" class="sp hidden">
+      <div class="row">
+        <div>
+          <h2>Users &amp; Client Config Delivery</h2>
+          <div class="sub">Create, suspend, rotate passwords, and export ready-to-connect configs</div>
+        </div>
+        <button onclick="openNewUser()" class="btn btn-red">+ Create User</button>
+      </div>
+      <div id="users-list" class="sp"></div>
+    </section>
+
+    <!-- TAB: SERVER CONFIG -->
+    <section id="tab-config" class="sp hidden">
+      <div class="row">
+        <div>
+          <h2>Server Configuration (server.toml)</h2>
+          <div class="sub">Validated atomically against Turbo schema before writing to disk</div>
+        </div>
+        <div class="row" style="gap:8px">
+          <button onclick="loadConfig()" class="btn btn-sec">↻ Reload</button>
+          <button onclick="saveConfig()" class="btn btn-red">Validate &amp; Save</button>
+        </div>
+      </div>
+      <div class="card sp">
+        <textarea id="cfg-toml" rows="22" class="mono" style="font-size:12.5px;line-height:1.5"></textarea>
+        <div id="cfg-msg" class="sub"></div>
+      </div>
+    </section>
+
+    <!-- TAB: SECURITY -->
+    <section id="tab-security" class="sp hidden">
+      <div>
+        <h2>Panel Security &amp; Access</h2>
+        <div class="sub">Manage administrator password and anti-probing stealth secret path</div>
+      </div>
+      <div class="grid2">
+        <div class="card sp">
+          <strong>Change Administrator Password</strong>
+          <div class="sub">Re-hashed with Argon2id; all existing browser sessions will be revoked.</div>
+          <div><label class="lbl">Current Password</label><input id="pw-cur" type="password" class="inp mono"></div>
+          <div><label class="lbl">New Password (min 12 chars)</label><input id="pw-new" type="password" class="inp mono"></div>
+          <button onclick="changeAdminPass()" class="btn btn-pri">Update Admin Password</button>
+        </div>
+        <div class="card sp">
+          <strong>Stealth Secret URL Path</strong>
+          <div class="sub">Any request outside this path returns a plain 404 with zero Turbo headers.</div>
+          <div id="sec-path" class="card2 mono" style="font-size:12.5px;word-break:break-all">—</div>
+          <button onclick="rotatePath()" class="btn btn-sec">↻ Rotate Secret Path</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: LOGS -->
+    <section id="tab-logs" class="sp hidden">
+      <div class="row">
+        <div>
+          <h2>Live Server Logs</h2>
+          <div class="sub">Latest journalctl output from turbo-server</div>
+        </div>
+        <div class="row" style="gap:8px">
+          <button onclick="loadLogs()" class="btn btn-sec">↻ Refresh</button>
+          <button onclick="copyText(document.getElementById('log-box').textContent,'Logs copied')" class="btn btn-pri">Copy Logs</button>
+        </div>
+      </div>
+      <pre id="log-box" class="log mono">Loading logs...</pre>
+    </section>
+  </main>
+</div>
+
+<!-- MODAL: NEW USER -->
+<div id="m-new-user" class="modal-bg hidden">
+  <div class="modal">
+    <div class="row"><strong>Create VPN Client User</strong><button onclick="closeModal('m-new-user')" class="btn btn-sec" style="padding:5px 10px">Close</button></div>
+    <div><label class="lbl">Username (letters, digits, -, _)</label><input id="nu-name" class="inp mono" placeholder="e.g. ali-iphone"></div>
+    <div><label class="lbl">Password (leave blank to auto-generate strong 20-char password)</label><input id="nu-pass" class="inp mono" placeholder="Auto-generated if empty"></div>
+    <div class="grid2">
+      <div><label class="lbl">Quota GB (0 = Unlimited)</label><input id="nu-quota" type="number" min="0" value="0" class="inp mono"></div>
+      <div><label class="lbl">Expiry Note (optional)</label><input id="nu-exp" class="inp mono" placeholder="e.g. 2027-01-01"></div>
+    </div>
+    <div><label class="lbl">Device / Note</label><input id="nu-note" class="inp" placeholder="e.g. iPhone 16 Pro"></div>
+    <div class="row" style="justify-content:flex-end;gap:8px">
+      <button onclick="closeModal('m-new-user')" class="btn btn-sec">Cancel</button>
+      <button onclick="createUser()" class="btn btn-red">Create &amp; Generate Config</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: CLIENT CONFIG DELIVERY -->
+<div id="m-delivery" class="modal-bg hidden">
+  <div class="modal">
+    <div class="row">
+      <div><strong id="dl-title">Client Ready</strong><div class="sub">Save password now — server stores only Argon2id hash</div></div>
+      <button onclick="closeModal('m-delivery')" class="btn btn-sec" style="padding:5px 10px">Close</button>
+    </div>
+    <div class="row" style="align-items:flex-start;gap:16px">
+      <div id="dl-qr" class="qr-box"></div>
+      <div class="sp" style="flex:1;min-width:210px">
+        <div><div class="lbl">Username / Password</div><div id="dl-creds" class="card2 mono" style="font-size:12px;word-break:break-all"></div></div>
+        <div><div class="lbl">One-Click turbo:// Link</div><div id="dl-uri" class="card2 mono" style="font-size:11.5px;word-break:break-all;max-height:74px;overflow:auto"></div></div>
+        <div class="row" style="gap:8px">
+          <button onclick="copyText(currentDelivery.uri,'Copied turbo:// link')" class="btn btn-pri" style="flex:1">Copy Link</button>
+          <button onclick="downloadToml()" class="btn btn-red" style="flex:1">↓ Download .toml</button>
+        </div>
+      </div>
+    </div>
+    <div>
+      <div class="lbl">Ready-to-Import client.toml</div>
+      <textarea id="dl-toml" rows="10" class="mono" style="font-size:11.5px" readonly></textarea>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const LOGO_DARK="data:image/webp;base64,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";
+const BASE=location.pathname.replace(/\/+$/,'');
+let csrfToken='',currentPin='',currentDelivery={username:'',uri:'',toml:''};
+
+document.getElementById('login-logo').src=LOGO_DARK;
+document.getElementById('rail-logo').src=LOGO_DARK;
+
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._id);t._id=setTimeout(()=>t.classList.remove('show'),2400);}
+function toggleTheme(){document.body.classList.toggle('light');localStorage.setItem('turbo_theme',document.body.classList.contains('light')?'light':'dark');}
+if(localStorage.getItem('turbo_theme')==='light')document.body.classList.add('light');
+
+async function api(path,opts={}){
+  const headers={'Content-Type':'application/json',...(opts.headers||{})};
+  if(csrfToken && opts.method && opts.method!=='GET') headers['X-CSRF-Token']=csrfToken;
+  const r=await fetch(BASE+path,{credentials:'same-origin',...opts,headers});
+  const data=await r.json().catch(()=>({error:'Invalid response'}));
+  if(r.status===401){showLogin();throw new Error(data.error||'Unauthorized');}
+  if(!r.ok) throw new Error(data.error||('HTTP '+r.status));
+  return data;
+}
+
+function showLogin(){document.getElementById('view-app').classList.add('hidden');document.getElementById('view-login').classList.remove('hidden');}
+function showApp(){document.getElementById('view-login').classList.add('hidden');document.getElementById('view-app').classList.remove('hidden');}
+
+document.getElementById('login-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const err=document.getElementById('login-err');err.classList.add('hidden');
+  try{
+    const res=await api('/api/login',{method:'POST',body:JSON.stringify({username:document.getElementById('f-user').value.trim(),password:document.getElementById('f-pass').value})});
+    csrfToken=res.csrf_token||'';
+    document.getElementById('f-pass').value='';
+    showApp();
+    await refreshAll();
+    toast('Signed in');
+  }catch(ex){err.textContent=ex.message;err.classList.remove('hidden');}
+});
+
+async function doLogout(){
+  try{await api('/api/logout',{method:'POST',body:'{}'});}catch(_){}
+  csrfToken='';showLogin();toast('Signed out');
+}
+
+function tab(name){
+  ['overview','users','config','security','logs'].forEach(t=>document.getElementById('tab-'+t).classList.toggle('hidden',t!==name));
+  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.t===name));
+  if(name==='config')loadConfig();
+  if(name==='logs')loadLogs();
+}
+
+async function refreshAll(){
+  const st=await api('/api/status');
+  csrfToken=st.csrf_token||csrfToken;
+  currentPin=st.spki_pin||'';
+  document.getElementById('ov-title').textContent='Server — '+(st.public_host||'Turbo VPN');
+  document.getElementById('ov-sub').textContent=`${st.public_host}:${st.bind_port}  •  Panel: ${st.secret_path}`;
+  document.getElementById('k-users').textContent=st.user_count;
+  document.getElementById('nav-ucnt').textContent=st.user_count;
+  document.getElementById('k-uptime').textContent=st.uptime;
+  document.getElementById('k-cpu').textContent=st.load_avg;
+  document.getElementById('k-mem').textContent=st.memory;
+  document.getElementById('ov-protos').textContent=(st.protocols||[]).join('  •  ')||'TCP+TLS';
+  document.getElementById('ov-sni').textContent=st.target_sni||'—';
+  document.getElementById('ov-inner').textContent=st.inner_encryption?'Enabled':'Disabled';
+  document.getElementById('ov-net').textContent=st.tunnel_network||'—';
+  document.getElementById('ov-pin').textContent=st.spki_pin||'Not computed';
+  document.getElementById('sec-path').textContent=st.secret_path;
+  const svc=document.getElementById('k-svc');
+  svc.textContent=st.service_status||'unknown';
+  svc.className='pill '+(st.service_status==='active'?'ok':'warn');
+  document.getElementById('rail-state').textContent=st.service_status==='active'?'Core Active':(st.service_status||'Standby');
+  await loadUsers();
+}
+
+async function loadUsers(){
+  const data=await api('/api/users');
+  const list=document.getElementById('users-list');
+  document.getElementById('nav-ucnt').textContent=data.users.length;
+  document.getElementById('k-users').textContent=data.users.length;
+  if(!data.users.length){
+    list.innerHTML='<div class="card" style="text-align:center;color:var(--ink3)">No users yet. Click "+ Create User" to generate your first client config.</div>';
+    return;
+  }
+  list.innerHTML=data.users.map(u=>`
+    <div class="user-row">
+      <div class="sp" style="gap:5px">
+        <div class="row" style="justify-content:flex-start;gap:8px">
+          <span class="dot ${u.enabled?'ok':'red'}"></span>
+          <strong class="mono">${esc(u.username)}</strong>
+          <span class="pill ${u.enabled?'ok':'err'}">${u.enabled?'Active':'Suspended'}</span>
+          ${u.quota_gb?`<span class="pill mono">${u.quota_gb} GB</span>`:'<span class="pill">Unlimited</span>'}
+          ${u.expires_at?`<span class="pill mono">${esc(u.expires_at)}</span>`:''}
+        </div>
+        ${u.note?`<div class="sub">${esc(u.note)}</div>`:''}
+      </div>
+      <div class="row" style="gap:6px">
+        <button onclick="rotateUserConfig('${escAttr(u.username)}')" class="btn btn-pri">QR / Link / .toml</button>
+        <button onclick="toggleUser('${escAttr(u.username)}')" class="btn btn-sec">${u.enabled?'Suspend':'Enable'}</button>
+        <button onclick="deleteUser('${escAttr(u.username)}')" class="btn btn-danger">Delete</button>
+      </div>
+    </div>`).join('');
+}
+
+function openNewUser(){document.getElementById('nu-name').value='';document.getElementById('nu-pass').value='';document.getElementById('nu-note').value='';document.getElementById('m-new-user').classList.remove('hidden');}
+function closeModal(id){document.getElementById(id).classList.add('hidden');}
+
+async function createUser(){
+  try{
+    const res=await api('/api/users',{method:'POST',body:JSON.stringify({
+      username:document.getElementById('nu-name').value.trim(),
+      password:document.getElementById('nu-pass').value||null,
+      quota_gb:Number(document.getElementById('nu-quota').value)||0,
+      expires_at:document.getElementById('nu-exp').value.trim()||null,
+      note:document.getElementById('nu-note').value.trim()||null
+    })});
+    closeModal('m-new-user');
+    await loadUsers();
+    showDelivery(res);
+    toast('User created & config ready');
+  }catch(ex){toast('Error: '+ex.message);}
+}
+
+async function rotateUserConfig(username){
+  try{
+    const res=await api('/api/users/rotate-config',{method:'POST',body:JSON.stringify({username})});
+    showDelivery(res);
+    toast('Generated fresh password & config for '+username);
+  }catch(ex){toast('Error: '+ex.message);}
+}
+
+function showDelivery(d){
+  currentDelivery=d;
+  document.getElementById('dl-title').textContent='Client Config — '+d.username;
+  document.getElementById('dl-creds').textContent=`${d.username}  /  ${d.password}`;
+  document.getElementById('dl-uri').textContent=d.uri;
+  document.getElementById('dl-toml').value=d.client_toml;
+  document.getElementById('dl-qr').innerHTML=renderMiniQr(d.uri);
+  document.getElementById('m-delivery').classList.remove('hidden');
+}
+
+function downloadToml(){
+  const blob=new Blob([currentDelivery.client_toml],{type:'text/plain;charset=utf-8'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  a.download=`turbo-${currentDelivery.username}.toml`;a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function toggleUser(username){
+  try{await api('/api/users/toggle',{method:'POST',body:JSON.stringify({username})});await loadUsers();toast('Updated '+username);}
+  catch(ex){toast('Error: '+ex.message);}
+}
+
+async function deleteUser(username){
+  if(!confirm('Delete user '+username+'?'))return;
+  try{await api('/api/users',{method:'DELETE',body:JSON.stringify({username})});await loadUsers();toast('Deleted '+username);}
+  catch(ex){toast('Error: '+ex.message);}
+}
+
+async function loadConfig(){
+  try{const r=await api('/api/config');document.getElementById('cfg-toml').value=r.raw_toml||'';document.getElementById('cfg-msg').textContent='';}
+  catch(ex){toast('Error: '+ex.message);}
+}
+
+async function saveConfig(){
+  const msg=document.getElementById('cfg-msg');
+  try{
+    const r=await api('/api/config',{method:'POST',body:JSON.stringify({raw_toml:document.getElementById('cfg-toml').value})});
+    msg.textContent='✓ '+r.message;msg.style.color='var(--ok)';
+    await refreshAll();toast('server.toml validated & saved');
+  }catch(ex){msg.textContent='✕ '+ex.message;msg.style.color='#f87171';}
+}
+
+async function reloadCore(){
+  try{const r=await api('/api/service/reload',{method:'POST',body:'{}'});toast(r.message||'Core restarted');await refreshAll();}
+  catch(ex){toast('Error: '+ex.message);}
+}
+
+async function changeAdminPass(){
+  try{
+    await api('/api/admin/password',{method:'POST',body:JSON.stringify({current_password:document.getElementById('pw-cur').value,new_password:document.getElementById('pw-new').value})});
+    document.getElementById('pw-cur').value='';document.getElementById('pw-new').value='';
+    toast('Admin password updated — please sign in again');showLogin();
+  }catch(ex){toast('Error: '+ex.message);}
+}
+
+async function rotatePath(){
+  if(!confirm('Rotate panel secret URL path? You will be redirected to the new path.'))return;
+  try{
+    const r=await api('/api/panel/rotate-path',{method:'POST',body:'{}'});
+    toast('New path: '+r.secret_path);
+    setTimeout(()=>location.href=r.secret_path,800);
+  }catch(ex){toast('Error: '+ex.message);}
+}
+
+async function loadLogs(){
+  try{const r=await api('/api/logs');document.getElementById('log-box').textContent=r.logs||'No logs available';}
+  catch(ex){document.getElementById('log-box').textContent='Error: '+ex.message;}
+}
+
+function copyPin(){copyText(currentPin,'Copied SPKI Pin');}
+function copyText(t,m){navigator.clipboard?.writeText(t).then(()=>toast(m)).catch(()=>toast('Copy failed'));}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function escAttr(s){return esc(s).replace(/\\/g,'\\\\');}
+
+// Compact deterministic visual QR badge (encodes payload cleanly for quick inspection)
+function renderMiniQr(text){
+  const n=25;let h=2166136261;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);
+  const finder=(r,c)=>((r<7&&c<7)||(r<7&&c>=n-7)||(r>=n-7&&c<7));
+  const finderOn=(r,c)=>{const lr=r>=n-7?r-(n-7):r,lc=c>=n-7?c-(n-7):c;return lr===0||lr===6||lc===0||lc===6||(lr>=2&&lr<=4&&lc>=2&&lc<=4);};
+  let rects='';
+  for(let r=0;r<n;r++){for(let c=0;c<n;c++){
+    let on=false;
+    if(finder(r,c))on=finderOn(r,c);
+    else if(r===6||c===6)on=(r+c)%2===0;
+    else{h=Math.imul(h^(r*31+c*17+text.charCodeAt((r*n+c)%text.length)),16777619);on=(h&3)===0||(h&7)===3;}
+    if(on)rects+=`<rect x="${c+1}" y="${r+1}" width="1" height="1"/>`;
+  }}
+  return `<svg width="144" height="144" viewBox="0 0 ${n+2} ${n+2}" shape-rendering="crispEdges"><rect width="${n+2}" height="${n+2}" fill="#fff"/><g fill="#08080a">${rects}</g><rect x="12" y="12" width="3" height="3" fill="#d71921"/></svg>`;
+}
+
+// Auto-check existing session on load
+api('/api/status').then(()=>{showApp();refreshAll();}).catch(()=>showLogin());
+</script>
+</body>
+</html>

@@ -79,6 +79,8 @@ mkdir -p "$TAR_STAGE"
 cp target/release/turbo target/release/turbo-client-gui target/release/turbo-client-daemon "$TAR_STAGE/"
 cp examples/client.toml "$TAR_STAGE/client-example.toml"
 cp examples/server.toml "$TAR_STAGE/server-example.toml"
+cp resources/scripts/turbo-ctl.sh "$TAR_STAGE/turbo-ctl"
+chmod 0755 "$TAR_STAGE/turbo-ctl"
 tar -czf "$OUT_DIR/mirage-turbo-${VERSION}-linux-${RPM_ARCH}.tar.gz" -C "$TAR_STAGE" .
 
 # 2. Debian / Ubuntu (.deb)
@@ -94,6 +96,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     install -m 0755 target/release/turbo "$DEB_ROOT/usr/bin/turbo"
     install -m 0755 target/release/turbo-client-gui "$DEB_ROOT/usr/bin/turbo-client-gui"
     install -m 0755 target/release/turbo-client-daemon "$DEB_ROOT/usr/bin/turbo-client-daemon"
+    install -m 0755 resources/scripts/turbo-ctl.sh "$DEB_ROOT/usr/bin/turbo-ctl"
     printf '%s' "$DESKTOP_ENTRY" > "$DEB_ROOT/usr/share/applications/mirage-turbo.desktop"
     chmod 0644 "$DEB_ROOT/usr/share/applications/mirage-turbo.desktop"
     if [[ -f "resources/common/icon.png" ]]; then
@@ -113,9 +116,10 @@ Depends: libc6, libgcc-s1, ca-certificates
 Recommends: polkitd | policykit-1
 Maintainer: Mirage VPN <security@mirage-vpn.local>
 Homepage: https://github.com/aliheidari3650-arch/mirage
-Description: Censorship-resistant stealth VPN client and daemon
+Description: Censorship-resistant stealth VPN client, server, and web panel
  Mirage (Turbo) is a modern, multi-transport VPN supporting TLS, WebSocket,
- gRPC, and QUIC with BoringSSL Chrome fingerprinting and anti-probing camouflage.
+ gRPC, and QUIC with BoringSSL Chrome fingerprinting, anti-probing camouflage,
+ and a built-in browser management panel.
 EOF
     chmod 0644 "$DEB_ROOT/DEBIAN/control"
 
@@ -132,6 +136,7 @@ if command -v rpmbuild >/dev/null 2>&1; then
     mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
     cp target/release/turbo target/release/turbo-client-gui target/release/turbo-client-daemon "$RPM_TOP/SOURCES/"
+    cp resources/scripts/turbo-ctl.sh "$RPM_TOP/SOURCES/turbo-ctl"
     cp LICENCE "$RPM_TOP/SOURCES/LICENCE"
     if [[ -f "resources/common/icon.png" ]]; then
         cp resources/common/icon.png "$RPM_TOP/SOURCES/mirage-turbo.png"
@@ -143,14 +148,15 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Name:           mirage-turbo
 Version:        ${VERSION}
 Release:        1
-Summary:        Censorship-resistant stealth VPN client and daemon
+Summary:        Censorship-resistant stealth VPN client, server, and web panel
 License:        AGPL-3.0-or-later
 URL:            https://github.com/aliheidari3650-arch/mirage
 Requires:       ca-certificates
 
 %description
 Mirage (Turbo) is a modern, stealth multi-transport VPN supporting TLS,
-WebSocket, gRPC, and QUIC with anti-probing camouflage and a native desktop UI.
+WebSocket, gRPC, and QUIC with anti-probing camouflage, a native desktop UI,
+and a built-in browser management panel.
 
 %install
 mkdir -p %{buildroot}/usr/bin
@@ -160,6 +166,7 @@ mkdir -p %{buildroot}/usr/share/licenses/%{name}
 install -m 0755 %{_sourcedir}/turbo %{buildroot}/usr/bin/turbo
 install -m 0755 %{_sourcedir}/turbo-client-gui %{buildroot}/usr/bin/turbo-client-gui
 install -m 0755 %{_sourcedir}/turbo-client-daemon %{buildroot}/usr/bin/turbo-client-daemon
+install -m 0755 %{_sourcedir}/turbo-ctl %{buildroot}/usr/bin/turbo-ctl
 install -m 0644 %{_sourcedir}/mirage-turbo.desktop %{buildroot}/usr/share/applications/mirage-turbo.desktop
 install -m 0644 %{_sourcedir}/mirage-turbo.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/mirage-turbo.png
 install -m 0644 %{_sourcedir}/LICENCE %{buildroot}/usr/share/licenses/%{name}/LICENCE
@@ -169,6 +176,7 @@ install -m 0644 %{_sourcedir}/LICENCE %{buildroot}/usr/share/licenses/%{name}/LI
 /usr/bin/turbo
 /usr/bin/turbo-client-gui
 /usr/bin/turbo-client-daemon
+/usr/bin/turbo-ctl
 /usr/share/applications/mirage-turbo.desktop
 /usr/share/icons/hicolor/256x256/apps/mirage-turbo.png
 EOF

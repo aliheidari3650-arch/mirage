@@ -58,6 +58,64 @@ enum Cli {
         #[arg(long, requires = "fetch")]
         sni: Option<String>,
     },
+    /// Run or manage the built-in browser Web Management Panel
+    Panel {
+        #[command(subcommand)]
+        command: PanelCommand,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum PanelCommand {
+    /// Start the HTTPS/HTTP browser management panel
+    Serve {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+    },
+    /// Initialize /etc/turbo/panel.json with Argon2id credentials and random stealth URL path
+    Init {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+        #[arg(long, default_value = "/etc/turbo/server.toml")]
+        server_config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        bind: String,
+        #[arg(long)]
+        public_host: String,
+        #[arg(long, default_value = "admin")]
+        username: String,
+        /// Read admin password from stdin (avoids exposing secrets in process list); if omitted, auto-generates a strong password
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        #[arg(long, default_value = "turbo-server")]
+        service_name: String,
+        /// Output JSON for installer scripts
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset admin username/password or rotate the stealth secret URL path
+    Passwd {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+        #[arg(long)]
+        username: Option<String>,
+        /// Read new password from stdin; if omitted and --rotate-path is not set, generates a random strong password
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        rotate_path: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the configured panel URL, bind address, and admin username
+    Info {
+        #[arg(long, default_value = "/etc/turbo/panel.json")]
+        config: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -83,6 +141,7 @@ async fn main() {
             config,
             sni,
         } => run_pin(cert, fetch, config, sni).await,
+        Cli::Panel { command } => run_panel(command).await,
     };
 
     if let Err(e) = result {
@@ -440,6 +499,112 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = ctrl_c => { info!("Received Ctrl+C, shutting down..."); },
             _ = terminate => { info!("Received SIGTERM, shutting down..."); },
+        }
+    }
+}
+
+// ─── Web Management Panel ────────────────────────────────────────────────────
+
+async fn run_panel(command: PanelCommand) -> Result<()> {
+    use std::io::Read;
+    use turbo::panel::{
+        build_panel_url, init_panel_config, load_panel_config, serve_panel,
+        update_panel_credentials, PanelInitParams,
+    };
+
+    let read_stdin_password = || -> Result<Option<String>> {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    };
+
+    match command {
+        PanelCommand::Serve { config } => {
+            print_banner("panel");
+            serve_panel(config, shutdown_signal()).await
+        }
+        PanelCommand::Init {
+            config,
+            server_config,
+            bind,
+            public_host,
+            username,
+            password_stdin,
+            tls_cert,
+            tls_key,
+            service_name,
+            json,
+        } => {
+            let admin_password = if password_stdin {
+                read_stdin_password()?
+            } else {
+                None
+            };
+            let out = init_panel_config(PanelInitParams {
+                config_path: config,
+                server_config_path: server_config,
+                bind_address: bind,
+                public_host,
+                admin_username: username,
+                admin_password,
+                tls_cert_file: tls_cert,
+                tls_key_file: tls_key,
+                service_name,
+            })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| {
+                        turbo::TurboError::config_error(format!("JSON encode failed: {e}"))
+                    })?
+                );
+            } else {
+                println!("Panel URL : {}", out.panel_url);
+                println!("Username  : {}", out.admin_username);
+                println!("Password  : {}", out.admin_password);
+            }
+            Ok(())
+        }
+        PanelCommand::Passwd {
+            config,
+            username,
+            password_stdin,
+            rotate_path,
+            json,
+        } => {
+            let new_password = if password_stdin {
+                read_stdin_password()?
+            } else {
+                None
+            };
+            let out = update_panel_credentials(&config, username, new_password, rotate_path)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| {
+                        turbo::TurboError::config_error(format!("JSON encode failed: {e}"))
+                    })?
+                );
+            } else {
+                println!("Panel URL : {}", out.panel_url);
+                println!("Username  : {}", out.admin_username);
+                println!("Password  : {}", out.admin_password);
+            }
+            Ok(())
+        }
+        PanelCommand::Info { config } => {
+            let cfg = load_panel_config(&config)?;
+            println!("Panel URL    : {}", build_panel_url(&cfg));
+            println!("Bind Address : {}", cfg.bind_address);
+            println!("Secret Path  : {}/", cfg.secret_path);
+            println!("Username     : {}", cfg.admin_username);
+            println!("Server Config: {}", cfg.server_config_path.display());
+            Ok(())
         }
     }
 }
