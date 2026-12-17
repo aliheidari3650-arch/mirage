@@ -78,7 +78,7 @@ jobs:
           if [ -f "target/release/turbo-client-daemon" ]; then
             cp target/release/turbo-client-daemon release/
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload build artifacts
         with:
           name: linux-binaries
@@ -160,7 +160,7 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload Linux Packages
         with:
           name: linux-installers
@@ -193,7 +193,7 @@ jobs:
           if [ -f "target/release/turbo-client-daemon" ]; then
             cp target/release/turbo-client-daemon release/
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload build artifacts
         with:
           name: macos-binaries
@@ -252,7 +252,7 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload macOS Packages
         with:
           name: macos-installers
@@ -283,7 +283,7 @@ jobs:
           if (Test-Path "target/release/turbo-client-daemon.exe") {
             cp target/release/turbo-client-daemon.exe release/
           }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload build artifacts
         with:
           name: windows-binaries
@@ -346,7 +346,7 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload Windows Packages
         with:
           name: windows-installers
@@ -380,7 +380,7 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload Apple Native Packages
         with:
           name: apple-native-installers
@@ -416,7 +416,7 @@ jobs:
         env:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Upload Android Packages
         with:
           name: android-installers
