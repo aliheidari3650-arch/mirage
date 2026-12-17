@@ -16,6 +16,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
+
 use crate::auth::server_auth::AuthServer;
 use crate::config::ObfuscationConfig;
 use crate::config::{FallbackConfig, GrpcConfig, ServerConfig, WebSocketConfig};
@@ -306,9 +308,10 @@ impl TurboServer {
             self.config.primary_network(),
             self.config.secondary_network(),
             clamped_connection_timeout(self.config.connection.timeout_s),
-            // Exchange a fresh per-connection nonce when inner encryption is
-            // enabled; every relay derives its connection's keys from it.
+            // Encrypt & authenticate auth handshake + exchange fresh per-connection
+            // nonces when inner encryption is enabled.
             self.config.obfuscation.inner_encryption,
+            self.config.camouflage.inner_key.clone(),
         ));
 
         let (sender, receiver) = channel(PACKET_CHANNEL_SIZE);
@@ -325,6 +328,8 @@ impl TurboServer {
                 interface,
                 receiver,
                 self.config.isolate_clients,
+                primary_network,
+                secondary_network,
             )),
         ]);
 
@@ -1006,7 +1011,7 @@ impl TurboServer {
                         tokio::sync::mpsc::error::TrySendError::Closed(_) => {
                             debug!("Channel closed for client {dest_addr}, removing from queue");
                             drop(connection_queue);
-                            connection_queues.remove(&dest_addr);
+                            connection_queues.remove_if(&dest_addr, |_, tx| tx.is_closed());
                         }
                     }
                 }
@@ -1020,11 +1025,20 @@ impl TurboServer {
         interface: Arc<Interface<impl InterfaceIO>>,
         ingress_queue: Receiver<Packet>,
         isolate_clients: bool,
+        primary_network: IpNet,
+        secondary_network: Option<IpNet>,
     ) -> Result<()> {
         debug!("Started tunnel inbound traffic task (tunnel queue -> interface)");
 
         if isolate_clients {
-            relay_isolated(connection_queues, interface, ingress_queue).await
+            relay_isolated(
+                connection_queues,
+                interface,
+                ingress_queue,
+                primary_network,
+                secondary_network,
+            )
+            .await
         } else {
             relay_unisolated(connection_queues, interface, ingress_queue).await
         }
@@ -1032,16 +1046,53 @@ impl TurboServer {
 }
 
 #[inline]
+fn is_isolated_destination(
+    dest_addr: IpAddr,
+    connection_queues: &ConnectionQueues,
+    primary_network: IpNet,
+    secondary_network: Option<IpNet>,
+) -> bool {
+    if dest_addr.is_multicast() {
+        return true;
+    }
+    if let IpAddr::V4(v4) = dest_addr {
+        if v4.is_broadcast() {
+            return true;
+        }
+    }
+    if connection_queues.contains_key(&dest_addr) {
+        return true;
+    }
+    // Allow packets addressed directly to the VPN server's own tunnel gateway IP(s),
+    // but block all other addresses inside the tunnel subnet(s) (active/inactive
+    // client IPs, network ID, subnet broadcast).
+    if primary_network.contains(&dest_addr) && dest_addr != primary_network.addr() {
+        return true;
+    }
+    if let Some(sec) = secondary_network {
+        if sec.contains(&dest_addr) && dest_addr != sec.addr() {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
 async fn relay_isolated(
     connection_queues: ConnectionQueues,
     interface: Arc<Interface<impl InterfaceIO>>,
     mut ingress_queue: Receiver<Packet>,
+    primary_network: IpNet,
+    secondary_network: Option<IpNet>,
 ) -> Result<()> {
     loop {
         let mut packets = Vec::with_capacity(PACKET_BUFFER_SIZE);
-        ingress_queue
+        let received = ingress_queue
             .recv_many(&mut packets, PACKET_BUFFER_SIZE)
             .await;
+        if received == 0 {
+            return Ok(());
+        }
 
         let filtered_packets = packets
             .into_iter()
@@ -1053,11 +1104,18 @@ async fn relay_isolated(
                         return false;
                     }
                 };
-                !connection_queues.contains_key(&dest_addr)
+                !is_isolated_destination(
+                    dest_addr,
+                    &connection_queues,
+                    primary_network,
+                    secondary_network,
+                )
             })
             .collect::<Vec<_>>();
 
-        interface.write_packets(filtered_packets).await?;
+        if !filtered_packets.is_empty() {
+            interface.write_packets(filtered_packets).await?;
+        }
     }
 }
 
@@ -1070,9 +1128,12 @@ async fn relay_unisolated(
     loop {
         let mut packets = Vec::with_capacity(PACKET_BUFFER_SIZE);
 
-        ingress_queue
+        let received = ingress_queue
             .recv_many(&mut packets, PACKET_BUFFER_SIZE)
             .await;
+        if received == 0 {
+            return Ok(());
+        }
 
         for packet in packets {
             let dest_addr = match packet.destination() {
@@ -1094,7 +1155,7 @@ async fn relay_unisolated(
                             tokio::sync::mpsc::error::TrySendError::Closed(_) => {
                                 debug!("Channel closed for relay to {dest_addr}");
                                 drop(connection_queue);
-                                connection_queues.remove(&dest_addr);
+                                connection_queues.remove_if(&dest_addr, |_, tx| tx.is_closed());
                             }
                         }
                     }
@@ -1370,6 +1431,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         );
 
         let server = tokio::spawn(async move {
@@ -1408,6 +1470,7 @@ mod tests {
             Box::new(StaticClientAuthenticator),
             Duration::from_secs(5),
             false,
+            None,
         );
         let session = client
             .authenticate(read, write)
@@ -1520,6 +1583,7 @@ mod tests {
             None,
             auth_timeout,
             false,
+            None,
         ));
         let (ingress_queue, _ingress_receiver) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
@@ -1682,6 +1746,7 @@ mod tests {
                 Box::new(StaticClientAuthenticator),
                 Duration::from_secs(5),
                 false,
+                None,
             );
             auth_client
                 .authenticate(read, write)
@@ -1726,6 +1791,7 @@ mod tests {
                 Box::new(StaticClientAuthenticator),
                 Duration::from_secs(5),
                 false,
+                None,
             );
             auth_client
                 .authenticate(read, write)
@@ -1761,6 +1827,7 @@ mod tests {
                 Box::new(StaticClientAuthenticator),
                 Duration::from_secs(5),
                 false,
+                None,
             );
             auth_client
                 .authenticate(read, write)
@@ -1981,6 +2048,7 @@ mod tests {
             Box::new(StaticClientAuthenticator),
             Duration::from_secs(5),
             false,
+            None,
         );
         let _session = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2291,6 +2359,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_queue, ingress_receiver) = channel(16);
         let task = tokio::spawn(async move {

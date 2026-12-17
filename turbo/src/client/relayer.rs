@@ -18,19 +18,22 @@ use tracing::{debug, info};
 
 /// Client relayer that handles packet forwarding between the TUN interface and the TCP/TLS tunnel.
 pub struct ClientRelayer {
-    relayer_task: JoinHandle<Result<()>>,
-    /// Kept alive so `shutdown_rx.recv()` in the relay task blocks until this struct is dropped.
-    /// Without this, the broadcast receiver returns immediately and the relay exits.
-    _shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    relayer_task: Option<JoinHandle<Result<()>>>,
+    /// Kept alive so `shutdown_rx.recv()` in the relay task blocks until shutdown.
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    /// Auxiliary background tasks (e.g., MUX rotation connection factory) that
+    /// must be aborted when the relayer shuts down.
+    extra_tasks: Vec<JoinHandle<()>>,
 }
 
 impl ClientRelayer {
     /// Creates a new instance of the client relayer and starts relaying packets between
     /// the TUN interface and the TCP/TLS connection.
     ///
-    /// `inner_nonces` carries the per-connection nonce pair negotiated during
-    /// THIS connection's authentication; it is required (fail closed) when
-    /// `obfuscation.inner_encryption` is enabled.
+    /// Configures TUN routes and DNS synchronously BEFORE spawning background
+    /// tasks so any configuration error drops `Interface` cleanly without
+    /// leaking tasks holding `Arc<Interface>`, and so callers signaling
+    /// readiness only fire after routes/DNS are installed.
     pub fn start<R, W>(
         interface: Interface<impl InterfaceIO>,
         reader: R,
@@ -43,30 +46,80 @@ impl ClientRelayer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        // Validate inner-encryption keys before installing OS routes/DNS.
+        let cipher_keys = if obfuscation.inner_encryption {
+            Some(crate::transport::crypto::require_connection_keys(
+                inner_key.as_deref(),
+                inner_nonces.as_ref(),
+            )?)
+        } else {
+            None
+        };
+
+        // Install routes & DNS before spawning any task that clones Arc<Interface>.
+        interface.configure()?;
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
         let interface = Arc::new(interface);
 
         let relayer_task = tokio::spawn(Self::relay_packets(
-            interface.clone(),
+            interface,
             reader,
             writer,
             shutdown_rx,
             obfuscation,
-            inner_key,
-            inner_nonces,
+            cipher_keys,
         ));
 
         Ok(Self {
-            relayer_task,
-            _shutdown_tx: shutdown_tx,
+            relayer_task: Some(relayer_task),
+            shutdown_tx,
+            extra_tasks: Vec::new(),
         })
     }
 
-    /// Waits for the relayer task to finish. Consumes this Relayer instance.
-    pub async fn wait_for_shutdown(self) -> Result<()> {
-        self.relayer_task
-            .await
-            .map_err(|e| crate::TurboError::system(format!("Relayer task failed: {e}")))?
+    /// Waits for the relayer task to finish without consuming `self`, so a
+    /// `tokio::select!` caller can still run [`Self::shutdown`] cleanly when a
+    /// shutdown signal wins the race.
+    pub async fn wait_for_shutdown(&mut self) -> Result<()> {
+        let res = match self.relayer_task.as_mut() {
+            Some(handle) => handle
+                .await
+                .map_err(|e| crate::TurboError::system(format!("Relayer task failed: {e}")))?,
+            None => Ok(()),
+        };
+        self.relayer_task = None;
+        for handle in self.extra_tasks.drain(..) {
+            handle.abort();
+            let _ = handle.await;
+        }
+        res
+    }
+
+    /// Signals the relayer task to stop, aborts auxiliary tasks, and awaits
+    /// full teardown so `Arc<Interface>` drops (removing TUN `/1` routes and
+    /// DNS overrides) before the caller drops host exclusion route guards.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _ = self.shutdown_tx.send(());
+        for handle in self.extra_tasks.drain(..) {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(mut handle) = self.relayer_task.take() {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle).await {
+                Ok(join_res) => {
+                    return join_res.map_err(|e| {
+                        crate::TurboError::system(format!("Relayer task panicked: {e}"))
+                    })?;
+                }
+                Err(_) => {
+                    tracing::warn!("Relayer shutdown timed out after 5s; aborting task");
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Relays packets between the TUN interface and the TCP/TLS tunnel.
@@ -76,8 +129,7 @@ impl ClientRelayer {
         writer: W,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
         obfuscation: crate::config::ObfuscationConfig,
-        inner_key: Option<String>,
-        inner_nonces: Option<ConnectionNonces>,
+        cipher_keys: Option<crate::transport::crypto::KeyPair>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -88,15 +140,7 @@ impl ClientRelayer {
         let mut framed_writer = crate::transport::framed::FramedWriter::new(writer);
         framed_writer.set_tls_record_padding(obfuscation.tls_record_padding);
 
-        // Application-layer encryption setup with per-connection keys derived
-        // from THIS connection's negotiated nonce pair. Fail closed: if
-        // encryption is requested but the key or the negotiated nonces are
-        // missing, refuse to run in plaintext.
-        if obfuscation.inner_encryption {
-            let (c2s_key, s2c_key) = crate::transport::crypto::require_connection_keys(
-                inner_key.as_deref(),
-                inner_nonces.as_ref(),
-            )?;
+        if let Some((c2s_key, s2c_key)) = cipher_keys {
             // Client writer encrypts with c2s_key, reader decrypts with s2c_key
             framed_writer.set_cipher(crate::transport::crypto::FrameCipher::new(&c2s_key));
             framed_reader.set_cipher(crate::transport::crypto::FrameCipher::new(&s2c_key));
@@ -151,8 +195,6 @@ impl ClientRelayer {
                 interface.clone(),
             )));
         }
-
-        interface.configure()?;
 
         let result = tokio::select! {
              Some(task_result) = tasks.next() => task_result?,
@@ -269,16 +311,30 @@ impl ClientRelayer {
         interface: Interface<I>,
         mux: crate::transport::mux::MuxController<S>,
         obfuscation: crate::config::ObfuscationConfig,
+        factory_task: Option<JoinHandle<()>>,
     ) -> Result<Self> {
+        if let Err(e) = interface.configure() {
+            if let Some(handle) = factory_task {
+                handle.abort();
+            }
+            return Err(e);
+        }
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
         let interface = Arc::new(interface);
 
         let relayer_task =
             tokio::spawn(async move { mux.run(interface, shutdown_rx, obfuscation).await });
 
+        let mut extra_tasks = Vec::new();
+        if let Some(handle) = factory_task {
+            extra_tasks.push(handle);
+        }
+
         Ok(Self {
-            relayer_task,
-            _shutdown_tx: shutdown_tx,
+            relayer_task: Some(relayer_task),
+            shutdown_tx,
+            extra_tasks,
         })
     }
 }

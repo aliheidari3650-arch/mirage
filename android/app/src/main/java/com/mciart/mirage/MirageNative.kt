@@ -28,7 +28,7 @@ package com.mciart.mirage
  */
 object MirageNative {
     init {
-        System.loadLibrary("mirage_ffi")
+        System.loadLibrary("turbo_ffi")
     }
 
     /** Throws [MirageException] on config/runtime failures. */

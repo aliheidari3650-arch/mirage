@@ -605,6 +605,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GrpcStream<S> {
             return Poll::Ready(Ok(()));
         }
 
+        let initial_filled = buf.filled().len();
+        let mut non_data_iters = 0usize;
+        const MAX_NON_DATA_ITERS_PER_POLL: usize = 32;
+
         loop {
             if !this.pending.is_empty() {
                 let state = std::mem::replace(&mut this.state, GrpcReadState::header());
@@ -623,7 +627,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GrpcStream<S> {
                                     error = Some(e);
                                     GrpcReadState::header()
                                 }
-                                Ok(0) => GrpcReadState::header(),
+                                Ok(0) => {
+                                    non_data_iters += 1;
+                                    GrpcReadState::header()
+                                }
                                 Ok(len) => GrpcReadState::Payload { remaining: len },
                             }
                         } else {
@@ -651,17 +658,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for GrpcStream<S> {
                 this.state = next_state;
                 if let Some(e) = error {
                     let e = this.record_error(e);
+                    if buf.filled().len() > initial_filled {
+                        return Poll::Ready(Ok(()));
+                    }
                     return Poll::Ready(Err(e));
                 }
                 if buf.remaining() == 0 {
                     return Poll::Ready(Ok(()));
                 }
+                if non_data_iters >= MAX_NON_DATA_ITERS_PER_POLL {
+                    if buf.filled().len() > initial_filled {
+                        return Poll::Ready(Ok(()));
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 continue;
+            }
+
+            // Never return Poll::Pending (or discard progress on a later error)
+            // after we have already written payload bytes into `buf` and
+            // consumed them from `this.pending`.
+            if buf.filled().len() > initial_filled {
+                return Poll::Ready(Ok(()));
             }
 
             match this.recv.poll_data(cx) {
                 Poll::Ready(Some(Ok(data))) => {
                     if data.is_empty() {
+                        non_data_iters += 1;
+                        if non_data_iters >= MAX_NON_DATA_ITERS_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         continue;
                     }
                     this.pending = data;

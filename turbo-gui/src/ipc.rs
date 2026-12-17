@@ -680,29 +680,124 @@ fn verify_socket_owner(socket_path: &Path) -> Result<u32> {
     Ok(meta.uid())
 }
 
+/// Verifies that an IPC socket belongs to `expected_uid` when known.
+#[cfg(unix)]
+pub fn verify_socket_expected_owner(socket_path: &Path, expected_uid: Option<u32>) -> Result<()> {
+    let owner = verify_socket_owner(socket_path)?;
+    if let Some(expected) = expected_uid {
+        if owner != expected {
+            return Err(TurboError::system(format!(
+                "refusing IPC socket {}: owner uid {owner} does not match expected uid {expected}",
+                socket_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Opens the daemon log (create+append, mode 0600) without following
 /// symlinks or blocking on FIFOs, then verifies it is a regular file with a
-/// single link owned by root or the current user.
+/// single link owned by the expected user.
 #[cfg(unix)]
 pub fn open_log_file_safely(path: &Path) -> io::Result<fs::File> {
     open_log_file_safely_for(path, None)
 }
 
-/// Whether a log directory or file owned by `owner` is acceptable: root, the
-/// current effective user, or the (GUI) user the elevated daemon logs for.
+/// Whether a log directory owned by `owner` is acceptable:
+/// - When `log_owner_uid` is `Some(uid)` (elevated daemon logging into the
+///   unprivileged GUI user's directory), ONLY `owner == uid` is accepted (never
+///   root-owned system directories such as `/etc` or `/root`).
+/// - Otherwise, only `owner == euid` is accepted.
 #[cfg(unix)]
 pub(crate) fn log_owner_acceptable(owner: u32, euid: u32, log_owner_uid: Option<u32>) -> bool {
-    owner == 0 || owner == euid || log_owner_uid == Some(owner)
+    match log_owner_uid {
+        Some(uid) => owner == uid,
+        None => owner == euid,
+    }
 }
 
-/// Like [`open_log_file_safely`], additionally accepting directories and
-/// files owned by `log_owner_uid`. The elevated daemon runs as root but its
-/// log lives in the unprivileged GUI user's directory, so the GUI passes its
-/// uid on the daemon command line.
+/// Opens every component of `dir` without following symlinks using `openat`.
+#[cfg(unix)]
+fn open_dir_nofollow_walk(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let mut cur: Option<OwnedFd> = None;
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => {
+                let root = CString::new("/").unwrap();
+                // SAFETY: static valid C string.
+                let fd = unsafe {
+                    libc::open(
+                        root.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                cur = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            Component::CurDir => {
+                if cur.is_none() {
+                    let dot = CString::new(".").unwrap();
+                    let fd = unsafe {
+                        libc::open(
+                            dot.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    cur = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+            }
+            Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing '..' component in log directory path",
+                ));
+            }
+            Component::Normal(part) => {
+                let c_part = CString::new(part.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "NUL byte in log path")
+                })?;
+                let base_fd = match &cur {
+                    Some(d) => d.as_raw_fd(),
+                    None => libc::AT_FDCWD,
+                };
+                // SAFETY: base_fd is a valid directory fd or AT_FDCWD; c_part is NUL-terminated.
+                let next_fd = unsafe {
+                    libc::openat(
+                        base_fd,
+                        c_part.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                cur = Some(unsafe { OwnedFd::from_raw_fd(next_fd) });
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+
+    cur.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty log parent path"))
+}
+
+/// Like [`open_log_file_safely`], additionally accepting directories owned by
+/// `log_owner_uid` (and files owned by `log_owner_uid` or `euid`). Every
+/// ancestor component is opened with `O_NOFOLLOW` so symlinks anywhere in the
+/// path are rejected.
 #[cfg(unix)]
 pub fn open_log_file_safely_for(path: &Path, log_owner_uid: Option<u32>) -> io::Result<fs::File> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
     let deny = |why: &str| {
@@ -718,32 +813,18 @@ pub fn open_log_file_safely_for(path: &Path, log_owner_uid: Option<u32>) -> io::
     let name = path
         .file_name()
         .ok_or_else(|| deny("path has no file name"))?;
-    let c_parent = CString::new(parent.as_os_str().as_bytes())
-        .map_err(|_| deny("path contains a NUL byte"))?;
     let c_name = CString::new(name.as_bytes()).map_err(|_| deny("path contains a NUL byte"))?;
 
-    // Open the parent directory itself without following a symlink in its
-    // last component, vet the *opened* directory (not a re-resolved path),
-    // and create/open the log relative to that fd so nothing can be swapped
-    // in between the checks and the open.
-    // SAFETY: c_parent is a valid NUL-terminated path.
-    let dir_fd = unsafe {
-        libc::open(
-            c_parent.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if dir_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: dir_fd is a freshly opened descriptor owned by nobody else.
-    let dir = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    // Walk every directory component with O_NOFOLLOW to prevent ancestor
+    // symlink traversal, then vet the opened parent directory fd itself.
+    let dir = open_dir_nofollow_walk(parent)?;
     let dir_meta = fs::File::from(dir.try_clone()?).metadata()?;
     if !dir_meta.file_type().is_dir() {
         return Err(deny("parent is not a directory"));
     }
-    if !log_owner_acceptable(dir_meta.uid(), effective_uid(), log_owner_uid) {
-        return Err(deny("parent directory owned by another user"));
+    let euid = effective_uid();
+    if !log_owner_acceptable(dir_meta.uid(), euid, log_owner_uid) {
+        return Err(deny("parent directory owned by an unexpected user"));
     }
     if dir_meta.mode() & 0o022 != 0 {
         return Err(deny("parent directory is writable by group or others"));
@@ -776,10 +857,11 @@ pub fn open_log_file_safely_for(path: &Path, log_owner_uid: Option<u32>) -> io::
     if meta.nlink() != 1 {
         return Err(deny("file has multiple hard links"));
     }
-    // Root-owned 0600 when the elevated daemon creates it: read it with sudo.
-    // (Handing ownership to the GUI user is deliberately not done: choosing
-    // the chown target from a re-resolved path is racy.)
-    if !log_owner_acceptable(meta.uid(), effective_uid(), log_owner_uid) {
+    // The log file inside the vetted user directory may be owned by either
+    // `log_owner_uid` (if pre-existing) or `euid` (if just created by root
+    // daemon inside the user's directory).
+    let file_owner_ok = meta.uid() == euid || log_owner_uid.is_some_and(|uid| meta.uid() == uid);
+    if !file_owner_ok {
         return Err(deny("owned by another user"));
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -1047,10 +1129,14 @@ mod tests {
 
         #[test]
         fn log_owner_acceptance() {
-            assert!(log_owner_acceptable(0, 1000, None));
+            // Without an explicit log_owner_uid, only euid is accepted.
             assert!(log_owner_acceptable(1000, 1000, None));
+            assert!(!log_owner_acceptable(0, 1000, None));
             assert!(!log_owner_acceptable(1001, 0, None));
+            // When elevated daemon logs for uid 1001, ONLY uid 1001 is
+            // accepted — root-owned dirs (/etc, /root) must be refused!
             assert!(log_owner_acceptable(1001, 0, Some(1001)));
+            assert!(!log_owner_acceptable(0, 0, Some(1001)));
             assert!(!log_owner_acceptable(1002, 0, Some(1001)));
         }
 

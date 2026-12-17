@@ -59,11 +59,14 @@ class VPNManager {
             let manager = try await loadOrCreateManager(for: tunnel)
             NSLog("[Turbo] Manager loaded/created")
 
+            // Store secret TOML strictly in the shared Keychain, never in
+            // NETunnelProviderProtocol.providerConfiguration (system prefs).
+            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = TurboConstants.tunnelBundleID
             proto.serverAddress = tunnel.serverDisplay
             proto.providerConfiguration = [
-                "config_toml": tunnel.tomlContent,
                 "tunnel_id": tunnel.id.uuidString,
             ]
             // Prevent iOS from tearing down the tunnel during sleep
@@ -358,8 +361,8 @@ class VPNManager {
                           let config = proto.providerConfiguration,
                           let idStr = config["tunnel_id"] as? String,
                           idStr == tunnel.id.uuidString else { continue }
+                    TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
                     proto.providerConfiguration = [
-                        "config_toml": tunnel.tomlContent,
                         "tunnel_id": tunnel.id.uuidString,
                     ]
                     proto.serverAddress = tunnel.serverDisplay

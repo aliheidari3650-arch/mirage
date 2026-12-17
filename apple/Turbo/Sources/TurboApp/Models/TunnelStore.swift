@@ -15,22 +15,28 @@ class TunnelStore {
     // MARK: - CRUD
 
     func add(_ tunnel: TunnelConfig) {
+        TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
         tunnels.append(tunnel)
         save()
     }
 
     func remove(at offsets: IndexSet) {
+        for idx in offsets where tunnels.indices.contains(idx) {
+            TurboKeychain.deleteToml(for: tunnels[idx].id.uuidString)
+        }
         tunnels.remove(atOffsets: offsets)
         save()
     }
 
     func remove(_ tunnel: TunnelConfig) {
+        TurboKeychain.deleteToml(for: tunnel.id.uuidString)
         tunnels.removeAll { $0.id == tunnel.id }
         save()
     }
 
     func update(_ tunnel: TunnelConfig) {
         if let index = tunnels.firstIndex(where: { $0.id == tunnel.id }) {
+            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
             tunnels[index] = tunnel
             save()
         }
@@ -54,15 +60,56 @@ class TunnelStore {
     // MARK: - Persistence
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(tunnels) else { return }
+        // Store TOML secrets strictly in Keychain; persist only scrubbed metadata
+        // (empty tomlContent) in App Group UserDefaults so plaintext passwords and
+        // camouflage secrets never touch plist files or iCloud/Finder backups.
+        let scrubbed = tunnels.map { tunnel -> TunnelConfig in
+            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+            return TunnelConfig(
+                id: tunnel.id,
+                name: tunnel.name,
+                tomlContent: "",
+                createdAt: tunnel.createdAt
+            )
+        }
+        guard let data = try? JSONEncoder().encode(scrubbed) else { return }
         TurboConstants.sharedDefaults.set(data, forKey: storageKey)
     }
 
     private func load() {
         let defaults = TurboConstants.sharedDefaults
-        if let data = defaults.data(forKey: storageKey),
-           let loaded = try? JSONDecoder().decode([TunnelConfig].self, from: data) {
-            tunnels = loaded
+        guard let data = defaults.data(forKey: storageKey),
+              let loaded = try? JSONDecoder().decode([TunnelConfig].self, from: data)
+        else {
+            return
+        }
+
+        var needsMigrationScrub = false
+        tunnels = loaded.map { item in
+            let idStr = item.id.uuidString
+            if let secretToml = TurboKeychain.loadToml(for: idStr) {
+                if !item.tomlContent.isEmpty {
+                    needsMigrationScrub = true
+                }
+                return TunnelConfig(
+                    id: item.id,
+                    name: item.name,
+                    tomlContent: secretToml,
+                    createdAt: item.createdAt
+                )
+            } else if !item.tomlContent.isEmpty {
+                // Legacy plaintext record in UserDefaults: migrate to Keychain
+                // and scrub UserDefaults immediately.
+                TurboKeychain.saveToml(item.tomlContent, for: idStr)
+                needsMigrationScrub = true
+                return item
+            } else {
+                return item
+            }
+        }
+
+        if needsMigrationScrub {
+            save()
         }
     }
 }

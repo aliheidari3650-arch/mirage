@@ -313,6 +313,7 @@ where
         remote_addr,
         username,
         client_address,
+        client_address_v6,
         connection_receiver,
         ingress_queue,
         obfuscation,
@@ -652,6 +653,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -720,6 +722,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
 
@@ -791,6 +794,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         ));
         let (ingress_tx, _ingress_rx) = channel::<Packet>(8);
 

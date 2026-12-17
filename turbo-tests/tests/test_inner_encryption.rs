@@ -199,17 +199,28 @@ async fn test_inner_encryption_key_mismatch_delivers_nothing(
     wait_for_server_ready(server_bind_port).await;
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    // No unwrap inside the task: with mismatched keys the tunnel is expected to
-    // tear the connection down, so `start` may legitimately return an error.
+    // With encrypted AuthStream envelopes (CRIT-01), mismatched inner_key
+    // fails closed during authentication itself — never establishing a tunnel.
     let client_task = tokio::spawn(async move {
-        let _ = client
+        client
             .start::<MismatchClientInterface, std::future::Pending<()>>(None, Some(ready_tx))
-            .await;
+            .await
     });
-    ready_rx.await.unwrap();
 
-    // Push a packet into the client interface: it must never surface on the
-    // server because the AEAD tag cannot be verified with the server's key.
+    let client_res = timeout(Duration::from_secs(10), client_task)
+        .await
+        .expect("client must fail promptly on inner_key mismatch")
+        .expect("client task must not panic");
+    assert!(
+        client_res.is_err(),
+        "client authentication must fail closed when inner keys differ"
+    );
+    assert!(
+        ready_rx.await.is_err(),
+        "ready_tx must never be signaled when inner keys differ"
+    );
+
+    // Push a packet into the client interface: it must never surface on the server.
     let test_packet = dummy_packet(ip_client, ip_server);
     MISMATCH_QUEUE_CLIENT_RECV
         .0
@@ -218,7 +229,7 @@ async fn test_inner_encryption_key_mismatch_delivers_nothing(
         .send(test_packet)
         .unwrap();
 
-    let delivered = timeout(Duration::from_secs(2), async {
+    let delivered = timeout(Duration::from_secs(1), async {
         MISMATCH_QUEUE_SERVER_SEND.1.lock().await.recv().await
     })
     .await;
@@ -228,14 +239,11 @@ async fn test_inner_encryption_key_mismatch_delivers_nothing(
         "no packet may reach the server when the inner keys differ"
     );
 
-    // Neither side may panic or exit while dropping undecryptable frames.
+    // Server must stay alive and never panic while rejecting mismatched keys.
     assert!(
         !server_task.is_finished(),
         "server task exited unexpectedly (panic or fatal error)"
     );
 
-    // Aborting and then joining surfaces a task that panicked on its own
-    // during the run (cancellation caused by the abort itself is ignored).
-    abort_and_join(client_task).await;
     abort_and_join(server_task).await;
 }

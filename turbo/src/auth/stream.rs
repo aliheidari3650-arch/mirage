@@ -300,11 +300,347 @@ where
         message: AuthMessage,
         connection_timeout: Duration,
     ) -> Result<()> {
-        match timeout(connection_timeout, self.send_message(message)).await {
+        let mut message = ScrubbedMessage(message);
+        let msg = std::mem::replace(&mut message.0, AuthMessage::Failed);
+        match timeout(connection_timeout, self.send_message(msg)).await {
             Ok(result) => result,
             Err(_) => Err(AuthError::Timeout.into()),
         }
     }
+
+    /// Sends an authenticated & encrypted client `AuthMessage` envelope bound
+    /// to `inner_key` and `client_nonce`.
+    ///
+    /// Wire format: `[TAE1 (4B)][client_nonce (16B)][ct_len u32 BE (4B)][AEAD(JSON)]`
+    /// where `JSON` wraps `{ "ts": unix_secs, "msg": AuthMessage }` and AAD is
+    /// `TAE1 || client_nonce`.
+    pub async fn send_encrypted_client_message(
+        &mut self,
+        message: AuthMessage,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+    ) -> Result<()> {
+        use crate::transport::crypto::{
+            derive_auth_c2s_key, encrypt_auth_payload, AUTH_ENVELOPE_MAGIC,
+        };
+
+        let message = ScrubbedMessage(message);
+        let envelope = EncryptedAuthEnvelope {
+            ts: unix_now_secs(),
+            msg: &message.0,
+        };
+
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, &envelope).map_err(|_| AuthError::InvalidPayload)?;
+        let mut serialized = Zeroizing::new(Vec::with_capacity(counter.0));
+        serde_json::to_writer(&mut *serialized, &envelope)
+            .map_err(|_| AuthError::InvalidPayload)?;
+
+        let key = derive_auth_c2s_key(inner_key, client_nonce);
+        let mut aad = [0u8; 4 + crate::transport::crypto::INNER_NONCE_SIZE];
+        aad[..4].copy_from_slice(&AUTH_ENVELOPE_MAGIC);
+        aad[4..].copy_from_slice(client_nonce);
+
+        let ciphertext = encrypt_auth_payload(&key, &aad, serialized.as_slice())
+            .map_err(|_| AuthError::InvalidPayload)?;
+        let len = u32::try_from(ciphertext.len()).map_err(|_| AuthError::InvalidPayload)?;
+
+        self.writer
+            .write_all(&AUTH_ENVELOPE_MAGIC)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(client_nonce)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(&ciphertext)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        Ok(())
+    }
+
+    /// Receives, authenticates, decrypts, and replay-checks a client
+    /// `AuthMessage` envelope bound to `inner_key`.
+    pub async fn recv_encrypted_client_message(
+        &mut self,
+        inner_key: &str,
+        replay_cache: &crate::transport::crypto::AuthReplayCache,
+    ) -> Result<(AuthMessage, crate::transport::crypto::InnerNonce)> {
+        use crate::transport::crypto::{
+            decrypt_auth_payload, derive_auth_c2s_key, AUTH_ENVELOPE_MAGIC, INNER_NONCE_SIZE,
+            TAG_SIZE,
+        };
+
+        let mut header = [0u8; 4 + INNER_NONCE_SIZE + 4];
+        self.reader
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        if header[..4] != AUTH_ENVELOPE_MAGIC {
+            return Err(AuthError::InvalidPayload.into());
+        }
+
+        let mut client_nonce = [0u8; INNER_NONCE_SIZE];
+        client_nonce.copy_from_slice(&header[4..4 + INNER_NONCE_SIZE]);
+        let len = u32::from_be_bytes([
+            header[4 + INNER_NONCE_SIZE],
+            header[5 + INNER_NONCE_SIZE],
+            header[6 + INNER_NONCE_SIZE],
+            header[7 + INNER_NONCE_SIZE],
+        ]) as usize;
+
+        if !(TAG_SIZE..=AUTH_MESSAGE_BUFFER_SIZE + TAG_SIZE + 64).contains(&len) {
+            return Err(AuthError::InvalidPayload.into());
+        }
+
+        let mut raw = BytesMut::with_capacity(len);
+        raw.resize(len, 0);
+        let mut buf = ZeroizingBytesMut(raw);
+        self.reader
+            .read_exact(&mut buf.0)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        let key = derive_auth_c2s_key(inner_key, &client_nonce);
+        let mut aad = [0u8; 4 + INNER_NONCE_SIZE];
+        aad[..4].copy_from_slice(&AUTH_ENVELOPE_MAGIC);
+        aad[4..].copy_from_slice(&client_nonce);
+
+        let plaintext =
+            decrypt_auth_payload(&key, &aad, &buf.0).map_err(|_| AuthError::InvalidCredentials)?;
+
+        let mut tree: Value =
+            serde_json::from_slice(plaintext.as_slice()).map_err(|_| AuthError::InvalidPayload)?;
+        let parsed = OwnedEncryptedAuthEnvelope::deserialize(&tree);
+        scrub_value(&mut tree);
+        let envelope = parsed.map_err(|_| AuthError::InvalidPayload)?;
+
+        if !replay_cache.check_and_insert(client_nonce, envelope.ts, unix_now_secs()) {
+            let _scrub = ScrubbedMessage(envelope.msg);
+            return Err(AuthError::InvalidCredentials.into());
+        }
+
+        Ok((envelope.msg, client_nonce))
+    }
+
+    /// Sends an authenticated & encrypted server `AuthMessage` reply bound to
+    /// `inner_key`, `client_nonce`, and `server_nonce`.
+    pub async fn send_encrypted_server_message(
+        &mut self,
+        message: AuthMessage,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+        server_nonce: &crate::transport::crypto::InnerNonce,
+    ) -> Result<()> {
+        use crate::transport::crypto::{
+            derive_auth_s2c_key, encrypt_auth_payload, AUTH_ENVELOPE_MAGIC, INNER_NONCE_SIZE,
+        };
+
+        let message = ScrubbedMessage(message);
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, &message.0).map_err(|_| AuthError::InvalidPayload)?;
+        let mut serialized = Zeroizing::new(Vec::with_capacity(counter.0));
+        serde_json::to_writer(&mut *serialized, &message.0)
+            .map_err(|_| AuthError::InvalidPayload)?;
+
+        let key = derive_auth_s2c_key(inner_key, client_nonce, server_nonce);
+        let mut aad = [0u8; 4 + 2 * INNER_NONCE_SIZE];
+        aad[..4].copy_from_slice(&AUTH_ENVELOPE_MAGIC);
+        aad[4..4 + INNER_NONCE_SIZE].copy_from_slice(client_nonce);
+        aad[4 + INNER_NONCE_SIZE..].copy_from_slice(server_nonce);
+
+        let ciphertext = encrypt_auth_payload(&key, &aad, serialized.as_slice())
+            .map_err(|_| AuthError::InvalidPayload)?;
+        let len = u32::try_from(ciphertext.len()).map_err(|_| AuthError::InvalidPayload)?;
+
+        self.writer
+            .write_all(&AUTH_ENVELOPE_MAGIC)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(server_nonce)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .write_all(&ciphertext)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        Ok(())
+    }
+
+    /// Receives, authenticates, and decrypts a server `AuthMessage` reply bound
+    /// to `inner_key` and the `client_nonce` sent by this client.
+    pub async fn recv_encrypted_server_message(
+        &mut self,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+    ) -> Result<(AuthMessage, crate::transport::crypto::InnerNonce)> {
+        use crate::transport::crypto::{
+            decrypt_auth_payload, derive_auth_s2c_key, AUTH_ENVELOPE_MAGIC, INNER_NONCE_SIZE,
+            TAG_SIZE,
+        };
+
+        let mut header = [0u8; 4 + INNER_NONCE_SIZE + 4];
+        self.reader
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        if header[..4] != AUTH_ENVELOPE_MAGIC {
+            return Err(AuthError::InvalidPayload.into());
+        }
+
+        let mut server_nonce = [0u8; INNER_NONCE_SIZE];
+        server_nonce.copy_from_slice(&header[4..4 + INNER_NONCE_SIZE]);
+        let len = u32::from_be_bytes([
+            header[4 + INNER_NONCE_SIZE],
+            header[5 + INNER_NONCE_SIZE],
+            header[6 + INNER_NONCE_SIZE],
+            header[7 + INNER_NONCE_SIZE],
+        ]) as usize;
+
+        if !(TAG_SIZE..=AUTH_MESSAGE_BUFFER_SIZE + TAG_SIZE + 64).contains(&len) {
+            return Err(AuthError::InvalidPayload.into());
+        }
+
+        let mut raw = BytesMut::with_capacity(len);
+        raw.resize(len, 0);
+        let mut buf = ZeroizingBytesMut(raw);
+        self.reader
+            .read_exact(&mut buf.0)
+            .await
+            .map_err(|_| AuthError::StreamError)?;
+
+        let key = derive_auth_s2c_key(inner_key, client_nonce, &server_nonce);
+        let mut aad = [0u8; 4 + 2 * INNER_NONCE_SIZE];
+        aad[..4].copy_from_slice(&AUTH_ENVELOPE_MAGIC);
+        aad[4..4 + INNER_NONCE_SIZE].copy_from_slice(client_nonce);
+        aad[4 + INNER_NONCE_SIZE..].copy_from_slice(&server_nonce);
+
+        let plaintext =
+            decrypt_auth_payload(&key, &aad, &buf.0).map_err(|_| AuthError::InvalidCredentials)?;
+
+        let mut tree: Value =
+            serde_json::from_slice(plaintext.as_slice()).map_err(|_| AuthError::InvalidPayload)?;
+        let parsed = AuthMessage::deserialize(&tree);
+        scrub_value(&mut tree);
+        let msg = parsed.map_err(|_| AuthError::InvalidPayload)?;
+        Ok((msg, server_nonce))
+    }
+
+    pub async fn send_encrypted_client_message_timeout(
+        &mut self,
+        message: AuthMessage,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+        connection_timeout: Duration,
+    ) -> Result<()> {
+        let mut message = ScrubbedMessage(message);
+        let msg = std::mem::replace(&mut message.0, AuthMessage::Failed);
+        match timeout(
+            connection_timeout,
+            self.send_encrypted_client_message(msg, inner_key, client_nonce),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(AuthError::Timeout.into()),
+        }
+    }
+
+    pub async fn recv_encrypted_client_message_timeout(
+        &mut self,
+        inner_key: &str,
+        replay_cache: &crate::transport::crypto::AuthReplayCache,
+        connection_timeout: Duration,
+    ) -> Result<(AuthMessage, crate::transport::crypto::InnerNonce)> {
+        match timeout(
+            connection_timeout,
+            self.recv_encrypted_client_message(inner_key, replay_cache),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(AuthError::Timeout.into()),
+        }
+    }
+
+    pub async fn send_encrypted_server_message_timeout(
+        &mut self,
+        message: AuthMessage,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+        server_nonce: &crate::transport::crypto::InnerNonce,
+        connection_timeout: Duration,
+    ) -> Result<()> {
+        let mut message = ScrubbedMessage(message);
+        let msg = std::mem::replace(&mut message.0, AuthMessage::Failed);
+        match timeout(
+            connection_timeout,
+            self.send_encrypted_server_message(msg, inner_key, client_nonce, server_nonce),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(AuthError::Timeout.into()),
+        }
+    }
+
+    pub async fn recv_encrypted_server_message_timeout(
+        &mut self,
+        inner_key: &str,
+        client_nonce: &crate::transport::crypto::InnerNonce,
+        connection_timeout: Duration,
+    ) -> Result<(AuthMessage, crate::transport::crypto::InnerNonce)> {
+        match timeout(
+            connection_timeout,
+            self.recv_encrypted_server_message(inner_key, client_nonce),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(AuthError::Timeout.into()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EncryptedAuthEnvelope<'a> {
+    ts: u64,
+    msg: &'a AuthMessage,
+}
+
+#[derive(Deserialize)]
+struct OwnedEncryptedAuthEnvelope {
+    ts: u64,
+    msg: AuthMessage,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Helper to create an AuthStream from a split TLS stream

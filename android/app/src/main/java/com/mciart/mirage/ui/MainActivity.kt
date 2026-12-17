@@ -182,6 +182,8 @@ private fun MirageScreen() {
             val validationError = withContext(Dispatchers.IO) {
                 try {
                     RealNativeBridge().validateConfig(profile.toToml())
+                } catch (e: LinkageError) {
+                    e.message ?: "native library failed to load"
                 } catch (e: Exception) {
                     e.message ?: "validation failed"
                 }
@@ -190,8 +192,17 @@ private fun MirageScreen() {
                 errorText = validationError
                 return@launch
             }
-            withContext(Dispatchers.IO) {
-                ProfileStore(context.filesDir).save(profile)
+            val saveError = withContext(Dispatchers.IO) {
+                try {
+                    ProfileStore(context.filesDir).save(profile)
+                    null
+                } catch (e: Exception) {
+                    e.message ?: "failed to save profile"
+                }
+            }
+            if (saveError != null) {
+                errorText = saveError
+                return@launch
             }
             startVpnWithConsent {
                 // minSdk is 26, so startForegroundService always exists.

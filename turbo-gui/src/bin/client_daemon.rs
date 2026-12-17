@@ -208,18 +208,29 @@ impl InterfaceIO for ReportingTun {
     }
 }
 
+struct ActiveClient {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
 struct ClientDaemon {
     state: Arc<Mutex<ConnectionState>>,
+    active_client: Arc<Mutex<Option<ActiveClient>>>,
     instance_name: String,
+    env_prefix: String,
+    expected_owner_uid: Option<u32>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
 impl ClientDaemon {
-    fn new(instance_name: String) -> Self {
+    fn new(instance_name: String, env_prefix: String, expected_owner_uid: Option<u32>) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         Self {
             state: Arc::new(Mutex::new(ConnectionState::default())),
+            active_client: Arc::new(Mutex::new(None)),
             instance_name,
+            env_prefix,
+            expected_owner_uid,
             shutdown_tx,
         }
     }
@@ -243,6 +254,11 @@ impl ClientDaemon {
             *assigned = None;
         }
 
+        // CRIT-10: Validate that the config file is a real regular file
+        // (never a symlink, FIFO, or device node) owned by the expected user
+        // before opening it as root/Administrator.
+        validate_config_file_path(&config_path, self.expected_owner_uid)?;
+
         // Config errors are rendered without source text (a secret pasted
         // into a broken line must not reach the IPC client or the log).
         let config = ClientConfig::from_path(&config_path, env_prefix).map_err(|e| {
@@ -254,13 +270,15 @@ impl ClientDaemon {
         let mut client = TurboClient::new(config);
 
         let (tx, rx) = oneshot::channel();
+        let (client_shutdown_tx, client_shutdown_rx) = oneshot::channel::<()>();
         let state_clone = state.clone();
 
-        let client_task = tokio::spawn(async move {
-            // [修复] 传入 None 作为 shutdown_signal, Some(tx) 作为 connection_event_tx
-            // 这里使用 std::future::Pending<()> 显式指定泛型 F
+        let mut client_task = tokio::spawn(async move {
+            let shutdown_future = async move {
+                let _ = client_shutdown_rx.await;
+            };
             let result = client
-                .start::<ReportingTun, std::future::Pending<()>>(None, Some(tx))
+                .start::<ReportingTun, _>(Some(shutdown_future), Some(tx))
                 .await;
 
             let mut state_guard = state_clone.lock().await;
@@ -274,28 +292,57 @@ impl ClientDaemon {
             result
         });
 
+        let mut client_shutdown_tx = Some(client_shutdown_tx);
+
         tokio::select! {
-            _ = rx => {
-                info!("Connection established successfully!");
-                let mut state_guard = state.lock().await;
-                // Addresses captured by ReportingTun::create_interface and
-                // configure_routes.
-                let assigned = ASSIGNED_TUNNEL
-                    .lock()
-                    .ok()
-                    .and_then(|assigned| *assigned);
-                if let Some(assigned) = assigned {
-                    state_guard.client_address = assigned.client_address;
-                    state_guard.client_address_v6 = assigned.client_address_v6;
-                    let (server, server_v6) = assigned.server_addresses();
-                    state_guard.server_address = server;
-                    state_guard.server_address_v6 = server_v6;
+            ready = rx => {
+                match ready {
+                    Ok(()) => {
+                        info!("Connection established successfully!");
+                        let mut state_guard = state.lock().await;
+                        // Addresses captured by ReportingTun::create_interface and
+                        // configure_routes.
+                        let assigned = ASSIGNED_TUNNEL
+                            .lock()
+                            .ok()
+                            .and_then(|assigned| *assigned);
+                        if let Some(assigned) = assigned {
+                            state_guard.client_address = assigned.client_address;
+                            state_guard.client_address_v6 = assigned.client_address_v6;
+                            let (server, server_v6) = assigned.server_addresses();
+                            state_guard.server_address = server;
+                            state_guard.server_address_v6 = server_v6;
+                        }
+                        state_guard.is_running = true;
+                        state_guard.start_time = Some(Instant::now());
+                        drop(state_guard);
+
+                        *self.active_client.lock().await = Some(ActiveClient {
+                            shutdown_tx: client_shutdown_tx.take(),
+                            task: client_task,
+                        });
+                        Ok(true)
+                    }
+                    Err(_) => {
+                        // CRIT-12: Fail closed — `tx` dropped without signaling
+                        // readiness means startup failed; await the real error.
+                        match client_task.await {
+                            Ok(Ok(())) => Err(TurboError::system(
+                                "Client exited before establishing connection",
+                            )),
+                            Ok(Err(e)) => {
+                                error!("Client failed: {}", e);
+                                Err(e)
+                            }
+                            Err(e) => {
+                                error!("Client task panicked: {}", e);
+                                Err(TurboError::system("Client task panicked"))
+                            }
+                        }
+                    }
                 }
-                state_guard.is_running = true;
-                state_guard.start_time = Some(Instant::now());
-                Ok(true)
             }
-            task_res = client_task => {
+            task_res = &mut client_task => {
                 match task_res {
                     Ok(Ok(())) => {
                         info!("Client finished normally");
@@ -313,12 +360,37 @@ impl ClientDaemon {
             }
             _ = &mut cancel_rx => {
                 info!("Client start cancelled");
+                if let Some(stop_tx) = client_shutdown_tx.take() {
+                    let _ = stop_tx.send(());
+                }
+                if tokio::time::timeout(Duration::from_secs(5), &mut client_task)
+                    .await
+                    .is_err()
+                {
+                    client_task.abort();
+                    let _ = client_task.await;
+                }
                 Ok(false)
             }
         }
     }
 
     async fn stop_client(&self) -> Result<()> {
+        let active = self.active_client.lock().await.take();
+        if let Some(mut active) = active {
+            if let Some(tx) = active.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if tokio::time::timeout(Duration::from_secs(5), &mut active.task)
+                .await
+                .is_err()
+            {
+                warn!("Timed out waiting for VPN client shutdown; aborting task");
+                active.task.abort();
+                let _ = active.task.await;
+            }
+        }
+
         let mut state_guard = self.state.lock().await;
 
         if state_guard.is_running {
@@ -370,6 +442,9 @@ impl ClientDaemon {
     }
 
     async fn run_ipc_client(&self, socket_path: &Path, config_path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        turbo_gui::ipc::verify_socket_expected_owner(socket_path, self.expected_owner_uid)?;
+
         let mut ipc_client = self.connect_to_gui_server(socket_path).await?;
         info!("Connected to GUI IPC server");
 
@@ -402,6 +477,9 @@ impl ClientDaemon {
             }
         }
 
+        // Always stop the running VPN client cleanly before exiting.
+        let _ = self.stop_client().await;
+
         info!("IPC client shutdown complete");
         Ok(())
     }
@@ -416,11 +494,16 @@ impl ClientDaemon {
             IpcMessage::StartClient {
                 config_path: cfg_path,
             } => {
-                let path = if cfg_path.as_os_str().is_empty() {
-                    config_path.to_path_buf()
-                } else {
-                    cfg_path
-                };
+                // CRIT-10: Never allow an IPC message to redirect the elevated
+                // daemon to an arbitrary filesystem path; always use the
+                // `--config-path` supplied at elevation time.
+                if !cfg_path.as_os_str().is_empty() && cfg_path != config_path {
+                    warn!(
+                        "Ignoring IPC config_path override ({}); using elevated CLI --config-path",
+                        cfg_path.display()
+                    );
+                }
+                let path = config_path.to_path_buf();
 
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 let cancel_tx = Arc::new(Mutex::new(Some(cancel_tx)));
@@ -429,10 +512,11 @@ impl ClientDaemon {
 
                 let daemon = self.clone();
                 let path_clone = path.clone();
+                let env_prefix = self.env_prefix.clone();
 
                 let mut connect_handle = tokio::spawn(async move {
                     daemon
-                        .start_client_cancellable(path_clone, "TURBO_", cancel_rx)
+                        .start_client_cancellable(path_clone, &env_prefix, cancel_rx)
                         .await
                 });
 
@@ -480,6 +564,7 @@ impl ClientDaemon {
                                     if let Some(tx) = cancel_tx_clone.lock().await.take() {
                                         let _ = tx.send(());
                                     }
+                                    let _ = connect_handle.await;
                                     let _ = shutdown_tx.send(());
                                     break Ok(true);
                                 }
@@ -500,6 +585,7 @@ impl ClientDaemon {
                                     if let Some(tx) = cancel_tx_clone.lock().await.take() {
                                         let _ = tx.send(());
                                     }
+                                    let _ = connect_handle.await;
                                     break Ok(true);
                                 }
                             }
@@ -592,7 +678,10 @@ impl Clone for ClientDaemon {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            active_client: self.active_client.clone(),
             instance_name: self.instance_name.clone(),
+            env_prefix: self.env_prefix.clone(),
+            expected_owner_uid: self.expected_owner_uid,
             shutdown_tx: self.shutdown_tx.clone(),
         }
     }
@@ -601,14 +690,27 @@ impl Clone for ClientDaemon {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    initialize_logging(&args.log_level, &args.log_path, args.log_owner_uid);
 
+    // Validate instance_name BEFORE opening log files so log filename checks
+    // rely on a strict validated identifier.
     use turbo_gui::validation;
     validation::validate_instance_name(&args.instance_name)?;
 
+    let effective_owner_uid = resolve_expected_owner_uid(args.log_owner_uid);
+    initialize_logging(
+        &args.log_level,
+        &args.log_path,
+        &args.instance_name,
+        effective_owner_uid,
+    );
+
     info!("Starting Turbo client daemon: {}", args.instance_name);
 
-    let daemon = ClientDaemon::new(args.instance_name.clone());
+    let daemon = ClientDaemon::new(
+        args.instance_name.clone(),
+        args.env_prefix.clone(),
+        effective_owner_uid,
+    );
 
     daemon
         .run_ipc_client(&args.socket_path, &args.config_path)
@@ -618,19 +720,121 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn initialize_logging(log_level: &str, log_path: &Path, log_owner_uid: Option<u32>) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
-
+/// Resolves the trusted invoking user UID on Unix (`PKEXEC_UID` / `SUDO_UID`
+/// take precedence over the CLI `--log-owner-uid` argument when elevated).
+fn resolve_expected_owner_uid(cli_uid: Option<u32>) -> Option<u32> {
     #[cfg(unix)]
-    let opened = turbo_gui::ipc::open_log_file_safely_for(log_path, log_owner_uid);
+    {
+        for var in ["PKEXEC_UID", "SUDO_UID"] {
+            if let Ok(val) = std::env::var(var) {
+                if let Ok(uid) = val.parse::<u32>() {
+                    if uid != 0 {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        // Refuse `--log-owner-uid 0` so an unprivileged caller cannot target
+        // root-owned system directories via the CLI flag.
+        cli_uid.filter(|&uid| uid != 0)
+    }
     #[cfg(not(unix))]
-    let opened = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path);
+    {
+        let _ = cli_uid;
+        None
+    }
+}
 
+/// Validates that `config_path` is a real regular file (not a symlink, FIFO,
+/// or device node) owned by the expected user before the elevated daemon opens
+/// and parses it.
+fn validate_config_file_path(config_path: &Path, expected_owner_uid: Option<u32>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(config_path).map_err(|e| {
+        TurboError::config_error(format!(
+            "cannot inspect config file {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(TurboError::config_error(format!(
+            "refusing config path {}: must be a regular file (not a symlink or special file)",
+            config_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ancestor in config_path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(ameta) = std::fs::symlink_metadata(ancestor) {
+                if ameta.file_type().is_symlink() {
+                    return Err(TurboError::config_error(format!(
+                        "refusing config path {}: parent contains a symlink",
+                        config_path.display()
+                    )));
+                }
+            }
+        }
+        if let Some(expected) = expected_owner_uid {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != expected && meta.uid() != euid {
+                return Err(TurboError::config_error(format!(
+                    "refusing config file {}: owner uid {} does not match invoking user {expected}",
+                    config_path.display(),
+                    meta.uid()
+                )));
+            }
+        }
+    }
     #[cfg(not(unix))]
-    let _ = log_owner_uid;
+    {
+        let _ = expected_owner_uid;
+    }
+    Ok(())
+}
+
+fn initialize_logging(
+    log_level: &str,
+    log_path: &Path,
+    instance_name: &str,
+    log_owner_uid: Option<u32>,
+) {
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(log_level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
+    // CRIT-09: Enforce strict log filename `turbo-<instance_name>.log` so the
+    // elevated daemon can never be directed to create/append/chmod arbitrary
+    // system files.
+    let expected_name = format!("turbo-{instance_name}.log");
+    let name_ok = log_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == expected_name)
+        .unwrap_or(false);
+
+    let opened = if !name_ok {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing log path {}: filename must be {expected_name}",
+                log_path.display()
+            ),
+        ))
+    } else {
+        #[cfg(unix)]
+        {
+            turbo_gui::ipc::open_log_file_safely_for(log_path, log_owner_uid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = log_owner_uid;
+            open_windows_log_safely(log_path)
+        }
+    };
 
     match opened {
         Ok(log_file) => tracing_subscriber::fmt()
@@ -650,6 +854,31 @@ fn initialize_logging(log_level: &str, log_path: &Path, log_owner_uid: Option<u3
                 .init();
         }
     }
+}
+
+#[cfg(not(unix))]
+fn open_windows_log_safely(log_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = log_path.parent() {
+        let pmeta = std::fs::symlink_metadata(parent)?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlinked or non-directory log parent",
+            ));
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(log_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlinked or non-regular log file",
+            ));
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
 }
 
 #[cfg(test)]

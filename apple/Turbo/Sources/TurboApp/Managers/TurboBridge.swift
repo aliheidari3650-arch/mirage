@@ -4,7 +4,8 @@ import Foundation
 /// Swift wrapper for the Turbo VPN FFI layer.
 /// Provides a safe, idiomatic Swift interface over the C functions.
 final class TurboBridge {
-    private(set) var handle: OpaquePointer?
+    private let handleLock = NSLock()
+    private var handle: OpaquePointer?
 
     /// The `Unmanaged.passRetained` +1 reference handed to Rust as the
     /// callback context in `start()`. Released exactly once, in `deinit`
@@ -17,6 +18,8 @@ final class TurboBridge {
 
     /// Current connection status
     var status: TurboVPNStatus {
+        handleLock.lock()
+        defer { handleLock.unlock() }
         guard let handle else { return .disconnected }
         let raw = turbo_get_status(handle)
         return TurboVPNStatus(raw)
@@ -24,6 +27,8 @@ final class TurboBridge {
 
     /// Current connection metrics
     var metrics: TurboVPNMetrics {
+        handleLock.lock()
+        defer { handleLock.unlock() }
         guard let handle else { return .zero }
         let raw = turbo_get_metrics(handle)
         return TurboVPNMetrics(raw)
@@ -45,7 +50,9 @@ final class TurboBridge {
                 }
             )
         }
+        handleLock.lock()
         self.handle = ptr
+        handleLock.unlock()
     }
 
     /// Starts the VPN connection asynchronously.
@@ -64,6 +71,8 @@ final class TurboBridge {
         onStatusChange: @escaping (TurboVPNStatus, String?) -> Void,
         onTunnelConfig: @escaping (TurboTunnelNetworkConfig) -> Void
     ) {
+        handleLock.lock()
+        defer { handleLock.unlock() }
         guard let handle else { return }
         guard callbackContextPtr == nil else { return }
 
@@ -107,8 +116,10 @@ final class TurboBridge {
         )
     }
 
-    /// Sends a packet from Swift into the Rust VPN tunnel.
+    /// Sends a single packet from Swift into the Rust VPN tunnel.
     func sendPacket(_ data: Data) -> Bool {
+        handleLock.lock()
+        defer { handleLock.unlock() }
         guard let handle else { return false }
         return data.withUnsafeBytes { buffer in
             guard let ptr = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
@@ -118,22 +129,47 @@ final class TurboBridge {
         }
     }
 
+    /// Sends a batch of packets from Swift into the Rust VPN tunnel in one
+    /// FFI call, keeping all bridged `NSData` backing buffers alive across
+    /// the call under Swift ARC release optimization (`withExtendedLifetime`).
+    func sendPackets(_ packets: [Data]) -> Int {
+        guard !packets.isEmpty else { return 0 }
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        guard let handle else { return 0 }
+
+        let nsPackets = packets.map { $0 as NSData }
+        return withExtendedLifetime(nsPackets) {
+            var ptrs: [UnsafePointer<UInt8>?] = nsPackets.map { nsd in
+                nsd.length > 0 ? nsd.bytes.assumingMemoryBound(to: UInt8.self) : nil
+            }
+            var lens = nsPackets.map { UInt($0.length) }
+            return ptrs.withUnsafeMutableBufferPointer { ptrsBuf in
+                lens.withUnsafeMutableBufferPointer { lensBuf in
+                    Int(turbo_send_packets(
+                        handle,
+                        ptrsBuf.baseAddress,
+                        lensBuf.baseAddress,
+                        UInt(nsPackets.count)
+                    ))
+                }
+            }
+        }
+    }
+
     /// Stops the VPN connection gracefully.
-    ///
-    /// The callback context is *invalidated* here (under its lock, so an
-    /// in-flight callback on a Rust worker thread finishes or is dropped
-    /// safely) and `turbo_stop` signals Rust to shut down. The retained
-    /// context reference is deliberately not released in `stop()`: Rust
-    /// may still deliver its terminal status callback after `turbo_stop`
-    /// returns, and releasing here could free the context underneath that
-    /// callback. The release happens exactly once in `deinit`, after
-    /// `turbo_destroy(handle)` has dropped the Tokio runtime — in
-    /// practice immediately after `stop()`, because callers (e.g.
-    /// `PacketTunnelProvider.stopTunnel`) nil out the bridge right away.
     func stop() {
-        callbackContext?.invalidate()
-        guard let handle else { return }
-        turbo_stop(handle)
+        handleLock.lock()
+        let ctx = callbackContext
+        let currentHandle = handle
+        handleLock.unlock()
+
+        ctx?.invalidate()
+
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        guard let h = currentHandle, handle == h else { return }
+        turbo_stop(h)
     }
 
     /// Releases the `passRetained` callback-context reference exactly once.
@@ -150,10 +186,13 @@ final class TurboBridge {
 
     deinit {
         callbackContext?.invalidate()
-        if let handle {
-            turbo_stop(handle)
-            turbo_destroy(handle)
-            self.handle = nil
+        handleLock.lock()
+        let h = handle
+        handle = nil
+        handleLock.unlock()
+        if let h {
+            turbo_stop(h)
+            turbo_destroy(h)
         }
         releaseCallbackContextOnce()
     }

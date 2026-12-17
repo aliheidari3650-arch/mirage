@@ -94,6 +94,7 @@ private final class PacketWriteBuffer {
 class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let log = Logger(subsystem: "com.mciart.turbo.tunnel", category: "tunnel")
     private static let memLog = Logger(subsystem: "com.mciart.turbo.tunnel", category: "memory")
+    private let stateLock = NSLock()
     private var bridge: TurboBridge?
     /// Batched packet writer for downlink (Rust → TUN)
     private var writeBuffer: PacketWriteBuffer?
@@ -123,6 +124,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Guard against double network-change restarts
     private var networkChangeRestarting = false
 
+    private func currentBridge() -> TurboBridge? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return bridge
+    }
+
+    private func currentWriteBuffer() -> PacketWriteBuffer? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return writeBuffer
+    }
+
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
@@ -131,14 +144,34 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         #if os(iOS)
         let availMB = Double(os_proc_available_memory()) / 1_048_576.0
         let footprintMB = Double(Self.physicalFootprint()) / 1_048_576.0
-        Self.memLog.fault("📊 INIT footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+        Self.memLog.debug("📊 INIT footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
         #endif
 
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
-              let config = proto.providerConfiguration,
-              let toml = config["config_toml"] as? String
+              let config = proto.providerConfiguration
         else {
             Self.log.error("Missing tunnel configuration")
+            completionHandler(NSError(
+                domain: "com.mciart.turbo.tunnel",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Missing tunnel configuration"]
+            ))
+            return
+        }
+
+        // Prefer Keychain-backed TOML via `tunnel_id`; fall back to legacy
+        // `config_toml` only during upgrade before the user reconnects.
+        let toml: String?
+        if let tunnelId = config["tunnel_id"] as? String,
+           let keychainToml = TurboKeychain.loadToml(for: tunnelId)
+        {
+            toml = keychainToml
+        } else {
+            toml = config["config_toml"] as? String
+        }
+
+        guard let toml, !toml.isEmpty else {
+            Self.log.error("Missing tunnel configuration in Keychain")
             completionHandler(NSError(
                 domain: "com.mciart.turbo.tunnel",
                 code: 1,
@@ -162,16 +195,19 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // 2. Wait for onTunnelConfig → apply NE settings with SERVER-ASSIGNED address
         // 3. Then onStatusChange(Connected) → call completionHandler
 
-
-
         let bridge = TurboBridge()
+        stateLock.lock()
         self.bridge = bridge
+        stateLock.unlock()
 
         do {
             try bridge.create(configToml: toml)
             Self.log.info("TurboBridge created successfully")
         } catch {
             Self.log.error("Failed to create bridge: \(error.localizedDescription, privacy: .public)")
+            stateLock.lock()
+            self.bridge = nil
+            stateLock.unlock()
             completionHandler(NSError(
                 domain: "com.mciart.turbo.tunnel",
                 code: 2,
@@ -186,9 +222,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         func completeOnce(_ error: Error?) {
             lock.lock()
-            defer { lock.unlock() }
-            guard !completed else { return }
+            let shouldComplete = !completed
             completed = true
+            lock.unlock()
+            guard shouldComplete else { return }
+            if error != nil {
+                stateLock.lock()
+                let staleBridge = self.bridge
+                let staleBuf = self.writeBuffer
+                self.bridge = nil
+                self.writeBuffer = nil
+                stateLock.unlock()
+                staleBuf?.flush()
+                staleBridge?.stop()
+            }
             completionHandler(error)
         }
 
@@ -209,7 +256,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
         bridge.start(
             onPacketWrite: { [weak self] data in
-                self?.writeBuffer?.append(data)
+                self?.currentWriteBuffer()?.append(data)
             },
             onStatusChange: { [weak self] status, message in
                 let msg = message ?? ""
@@ -328,7 +375,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             Self.log.info("✅ Network settings applied — tunnel is UP")
             guard let self else { completeOnce(nil); return }
-            self.writeBuffer = PacketWriteBuffer(provider: self)
+            let buf = PacketWriteBuffer(provider: self)
+            self.stateLock.lock()
+            self.writeBuffer = buf
+            self.stateLock.unlock()
             self.startReadingPackets()
             self.startMemoryMonitoring()
             self.startDefaultPathObservation()
@@ -349,10 +399,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         memoryTimer = nil
         pathObservation?.invalidate()
         pathObservation = nil
-        writeBuffer?.flush()
+        stateLock.lock()
+        let buf = writeBuffer
+        let activeBridge = bridge
         writeBuffer = nil
-        bridge?.stop()
         bridge = nil
+        stateLock.unlock()
+        buf?.flush()
+        activeBridge?.stop()
         completionHandler()
     }
 
@@ -409,7 +463,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         // The main app sends messages to request metrics
-        guard let bridge else {
+        guard let bridge = currentBridge() else {
             completionHandler?(nil)
             return
         }
@@ -438,26 +492,23 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Packet Forwarding
 
     /// Continuously reads packets from the TUN interface and sends them to Rust.
-    /// Uses batch FFI call to reduce per-packet overhead.
+    /// Uses ARC-safe batch FFI call (`TurboBridge.sendPackets`) under lock.
     private func startReadingPackets() {
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self, let bridge = self.bridge, let handle = bridge.handle else { return }
+            guard let self, let bridge = self.currentBridge() else { return }
 
             var packetsToSend: [Data] = []
-            var protocolsToSend: [NSNumber] = []
             // A family the tunnel does not carry is routed here only to be
             // blackholed: drop it before it reaches the Rust core, which
             // would otherwise forward it through the tunnel. With both
             // families carried (the common case) nothing is filtered.
             if self.carriesIPv4 && self.carriesIPv6 {
                 packetsToSend = packets
-                protocolsToSend = protocols
             } else {
                 for (index, packet) in packets.enumerated() {
                     let isIPv6 = protocols[index].int32Value == AF_INET6
                     if isIPv6 == self.carriesIPv6 {
                         packetsToSend.append(packet)
-                        protocolsToSend.append(protocols[index])
                     }
                 }
             }
@@ -466,22 +517,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 // Fast path for single packet — avoid array allocation
                 _ = bridge.sendPacket(packetsToSend[0])
             } else if !packetsToSend.isEmpty {
-                // Batch path: send all packets in one FFI call
-                let nsPackets = packetsToSend.map { $0 as NSData }
-                var ptrs: [UnsafePointer<UInt8>?] = nsPackets.map { nsd in
-                    nsd.length > 0 ? nsd.bytes.assumingMemoryBound(to: UInt8.self) : nil
-                }
-                var lens = nsPackets.map { UInt($0.length) }
-                ptrs.withUnsafeMutableBufferPointer { ptrsBuf in
-                    lens.withUnsafeMutableBufferPointer { lensBuf in
-                        _ = turbo_send_packets(
-                            handle,
-                            ptrsBuf.baseAddress,
-                            lensBuf.baseAddress,
-                            UInt(packetsToSend.count)
-                        )
-                    }
-                }
+                _ = bridge.sendPackets(packetsToSend)
             }
             self.startReadingPackets()
         }
@@ -758,7 +794,11 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 dns.append(contentsOf: ["2606:4700:4700::1111", "2001:4860:4860::8888"])
             }
         }
-        settings.dnsSettings = NEDNSSettings(servers: dns)
+        let dnsSettings = NEDNSSettings(servers: dns)
+        // Route ALL DNS queries through the tunnel rather than treating tunnel
+        // DNS as supplemental split-DNS (prevents plaintext ISP/LAN DNS leaks).
+        dnsSettings.matchDomains = [""]
+        settings.dnsSettings = dnsSettings
     }
 
     /// Resolves a hostname to an IP address string (prefers IPv6 if available, falls back to IPv4).

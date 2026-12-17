@@ -161,16 +161,29 @@ impl<I: InterfaceIO> Interface<I> {
     }
 
     pub fn configure(&self) -> Result<()> {
+        let mut installed_routes = false;
         if let Some(routes) = self.routes.as_deref() {
             if !routes.is_empty() {
                 self.inner
                     .configure_routes(routes, self.gateway_v4, self.gateway_v6)?;
+                installed_routes = true;
             }
         }
 
         if let Some(dns_servers) = self.dns_servers.as_deref() {
             if !dns_servers.is_empty() {
-                self.inner.configure_dns(dns_servers)?;
+                if let Err(e) = self.inner.configure_dns(dns_servers) {
+                    if installed_routes {
+                        if let Some(routes) = self.routes.as_deref() {
+                            if let Err(cleanup_err) = self.inner.cleanup_routes(routes) {
+                                error!(
+                                    "Failed to roll back routes after DNS configuration error: {cleanup_err}"
+                                );
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
 
@@ -222,14 +235,18 @@ impl<I: InterfaceIO> Interface<I> {
 impl<I: InterfaceIO> Drop for Interface<I> {
     fn drop(&mut self) {
         if let Some(routes) = self.routes.as_deref() {
-            if let Err(e) = self.inner.cleanup_routes(routes) {
-                error!("Failed to cleanup TUN interface: {e}");
+            if !routes.is_empty() {
+                if let Err(e) = self.inner.cleanup_routes(routes) {
+                    error!("Failed to cleanup TUN interface: {e}");
+                }
             }
         }
 
         if let Some(dns_servers) = self.dns_servers.as_deref() {
-            if let Err(e) = self.inner.cleanup_dns(dns_servers) {
-                error!("Failed to cleanup DNS servers: {e}");
+            if !dns_servers.is_empty() {
+                if let Err(e) = self.inner.cleanup_dns(dns_servers) {
+                    error!("Failed to cleanup DNS servers: {e}");
+                }
             }
         }
 

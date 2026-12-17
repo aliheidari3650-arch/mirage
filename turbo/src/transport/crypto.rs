@@ -53,6 +53,18 @@ const HKDF_SALT: &[u8] = b"mirage-inner-v2";
 const HKDF_INFO_C2S: &[u8] = b"mirage-c2s";
 const HKDF_INFO_S2C: &[u8] = b"mirage-s2c";
 
+/// 4-byte wire magic prefix for authenticated/encrypted `AuthStream` envelopes
+/// when `obfuscation.inner_encryption = true`.
+pub const AUTH_ENVELOPE_MAGIC: [u8; 4] = *b"TAE1";
+
+/// Maximum accepted clock skew (in seconds) for encrypted auth envelopes.
+pub const AUTH_ENVELOPE_MAX_SKEW_SECS: u64 = 120;
+
+const HKDF_AUTH_SALT: &[u8] = b"mirage-auth-v1";
+const HKDF_AUTH_INFO_C2S: &[u8] = b"mirage-auth-c2s-v1";
+const HKDF_AUTH_INFO_S2C: &[u8] = b"mirage-auth-s2c-v1";
+const AUTH_REPLAY_CACHE_MAX_ENTRIES: usize = 65_536;
+
 /// A pair of derived directional keys: `(c2s_key, s2c_key)`.
 ///
 /// Both keys are wrapped in [`Zeroizing`] so their key material is wiped from
@@ -130,7 +142,7 @@ pub fn derive_connection_keys(
     client_nonce: &InnerNonce,
     server_nonce: &InnerNonce,
 ) -> KeyPair {
-    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), inner_key.as_bytes());
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(HKDF_SALT), inner_key.as_bytes());
 
     let mut c2s_key = Zeroizing::new([0u8; 32]);
     hk.expand(
@@ -146,7 +158,131 @@ pub fn derive_connection_keys(
     )
     .expect("HKDF expand should not fail for 32 bytes");
 
+    prk.zeroize();
     (c2s_key, s2c_key)
+}
+
+/// Derives a one-time AEAD key for the client→server encrypted authentication
+/// request envelope (`inner_encryption = true`).
+pub fn derive_auth_c2s_key(inner_key: &str, client_nonce: &InnerNonce) -> Zeroizing<[u8; 32]> {
+    let mut salt = Vec::with_capacity(HKDF_AUTH_SALT.len() + INNER_NONCE_SIZE);
+    salt.extend_from_slice(HKDF_AUTH_SALT);
+    salt.extend_from_slice(client_nonce);
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(&salt), inner_key.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(HKDF_AUTH_INFO_C2S, &mut key[..])
+        .expect("HKDF expand should not fail for 32 bytes");
+    prk.zeroize();
+    key
+}
+
+/// Derives a one-time AEAD key for the server→client encrypted authentication
+/// response envelope (`inner_encryption = true`), bound to both nonces.
+pub fn derive_auth_s2c_key(
+    inner_key: &str,
+    client_nonce: &InnerNonce,
+    server_nonce: &InnerNonce,
+) -> Zeroizing<[u8; 32]> {
+    let mut salt = Vec::with_capacity(HKDF_AUTH_SALT.len() + 2 * INNER_NONCE_SIZE);
+    salt.extend_from_slice(HKDF_AUTH_SALT);
+    salt.extend_from_slice(client_nonce);
+    salt.extend_from_slice(server_nonce);
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(&salt), inner_key.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(HKDF_AUTH_INFO_S2C, &mut key[..])
+        .expect("HKDF expand should not fail for 32 bytes");
+    prk.zeroize();
+    key
+}
+
+/// Encrypts a one-time authentication envelope payload under a single-use key
+/// derived from fresh nonces (zero nonce is safe because each key is unique per
+/// handshake message).
+pub fn encrypt_auth_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, EncryptionError> {
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).expect("ChaCha20Poly1305 key should be 32 bytes");
+    let nonce = Nonce::from_slice(&[0u8; 12]);
+    cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| EncryptionError::EncryptFailed)
+}
+
+/// Decrypts and authenticates a one-time authentication envelope payload.
+pub fn decrypt_auth_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, EncryptionError> {
+    if ciphertext.len() < TAG_SIZE {
+        return Err(EncryptionError::CiphertextTooShort);
+    }
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(key).expect("ChaCha20Poly1305 key should be 32 bytes");
+    let nonce = Nonce::from_slice(&[0u8; 12]);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| EncryptionError::DecryptFailed)
+}
+
+/// Bounded replay cache for client nonces in encrypted authentication envelopes.
+///
+/// Prevents a TLS-terminating CDN or active network attacker from replaying a
+/// captured encrypted `Authenticate` envelope within the `±120s` clock-skew
+/// window to open duplicate sessions or exhaust `AddressPool`.
+#[derive(Debug, Default)]
+pub struct AuthReplayCache {
+    seen: std::sync::Mutex<std::collections::HashMap<InnerNonce, u64>>,
+}
+
+impl AuthReplayCache {
+    pub fn new() -> Self {
+        Self {
+            seen: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Validates `timestamp` against `now` (`±AUTH_ENVELOPE_MAX_SKEW_SECS`) and
+    /// records `nonce` if not previously seen. Returns `false` if stale, too
+    /// far in the future, or replayed.
+    pub fn check_and_insert(&self, nonce: InnerNonce, timestamp: u64, now: u64) -> bool {
+        if timestamp.abs_diff(now) > AUTH_ENVELOPE_MAX_SKEW_SECS {
+            return false;
+        }
+        let mut guard = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cutoff = now.saturating_sub(AUTH_ENVELOPE_MAX_SKEW_SECS);
+        if guard.len() >= AUTH_REPLAY_CACHE_MAX_ENTRIES {
+            guard.retain(|_, ts| *ts >= cutoff);
+        }
+        if guard.contains_key(&nonce) {
+            return false;
+        }
+        if guard.len() >= AUTH_REPLAY_CACHE_MAX_ENTRIES {
+            // Fail closed rather than evicting unexpired nonces.
+            return false;
+        }
+        guard.insert(nonce, timestamp);
+        true
+    }
 }
 
 /// Derives the per-connection directional keys when inner encryption is

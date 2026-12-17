@@ -418,8 +418,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
             }));
         }
 
-        interface.configure()?;
-
         // Spawn periodic stats reporter (every 30 seconds)
         let stats_for_reporter = self.stats.clone();
         let quality_for_reporter = conn_quality.clone();
@@ -474,6 +472,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxController<S> {
         };
 
         let _ = crate::utils::tasks::abort_all(tasks).await;
+        let mut handles = reader_handles.lock().await;
+        for slot in handles.iter_mut() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
 
         result
     }

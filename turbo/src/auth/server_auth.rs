@@ -20,10 +20,12 @@ use crate::{
     },
     error::AuthError,
     transport::crypto::{
-        decode_inner_nonce, encode_inner_nonce, generate_inner_nonce, ConnectionNonces,
+        decode_inner_nonce, encode_inner_nonce, generate_inner_nonce, AuthReplayCache,
+        ConnectionNonces, InnerNonce,
     },
     Result, TurboError,
 };
+use zeroize::Zeroizing;
 
 /// Represents an authentication server handling initial authentication and session management.
 pub struct AuthServer {
@@ -32,10 +34,11 @@ pub struct AuthServer {
     server_address_v6: Option<IpNet>,
     auth_timeout: Duration,
     /// Whether application-layer (inner) encryption is enabled. When true,
-    /// every connection must present a fresh per-connection nonce and the
-    /// server replies with its own; a missing client nonce is a hard error
-    /// (fail closed).
+    /// every auth exchange is encrypted and authenticated under `inner_key`
+    /// with fresh per-connection nonces and replay protection (fail closed).
     inner_encryption: bool,
+    inner_key: Option<Zeroizing<String>>,
+    replay_cache: Arc<AuthReplayCache>,
 }
 
 impl AuthServer {
@@ -49,13 +52,15 @@ impl AuthServer {
     ///   the opposite family to the primary (if dual-stack)
     /// * `auth_timeout` - Timeout for each auth message exchange
     /// * `inner_encryption` - Whether inner (application-layer) encryption is
-    ///   enabled; controls the per-connection nonce exchange
+    ///   enabled; controls encrypted auth envelope & per-connection nonce exchange
+    /// * `inner_key` - Shared inner encryption key (required when `inner_encryption` is true)
     pub fn new(
         authenticator: Box<dyn ServerAuthenticator>,
         server_address: IpNet,
         server_address_v6: Option<IpNet>,
         auth_timeout: Duration,
         inner_encryption: bool,
+        inner_key: Option<String>,
     ) -> Self {
         Self {
             authenticator,
@@ -63,6 +68,49 @@ impl AuthServer {
             server_address_v6,
             auth_timeout,
             inner_encryption,
+            inner_key: inner_key.map(Zeroizing::new),
+            replay_cache: Arc::new(AuthReplayCache::new()),
+        }
+    }
+
+    fn require_inner_key(&self) -> Result<&str> {
+        self.inner_key
+            .as_deref()
+            .map(String::as_str)
+            .ok_or_else(|| {
+                TurboError::config_error("inner_encryption is enabled but inner_key is not set")
+            })
+    }
+
+    async fn send_reply<R, W>(
+        &self,
+        auth_stream: &mut AuthStream<R, W>,
+        message: AuthMessage,
+        client_nonce: Option<InnerNonce>,
+        server_nonce: Option<InnerNonce>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if self.inner_encryption {
+            let key = self.require_inner_key()?;
+            let c_nonce = client_nonce
+                .ok_or_else(|| TurboError::system("missing client nonce for encrypted reply"))?;
+            let s_nonce = server_nonce.unwrap_or_else(generate_inner_nonce);
+            auth_stream
+                .send_encrypted_server_message_timeout(
+                    message,
+                    key,
+                    &c_nonce,
+                    &s_nonce,
+                    self.auth_timeout,
+                )
+                .await
+        } else {
+            auth_stream
+                .send_message_timeout(message, self.auth_timeout)
+                .await
         }
     }
 
@@ -193,7 +241,16 @@ impl AuthServer {
     {
         let mut auth_stream = AuthStream::new(reader, writer);
 
-        let message = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+        let (message, wire_client_nonce) = if self.inner_encryption {
+            let key = self.require_inner_key()?;
+            let (msg, nonce) = auth_stream
+                .recv_encrypted_client_message_timeout(key, &self.replay_cache, self.auth_timeout)
+                .await?;
+            (msg, Some(nonce))
+        } else {
+            let msg = auth_stream.recv_message_timeout(self.auth_timeout).await?;
+            (msg, None)
+        };
 
         let (username, client_address, client_address_v6, session_id, nonces, reservation, is_join) =
             match message {
@@ -208,20 +265,29 @@ impl AuthServer {
                     let mut payload = ScrubbedPayload(payload);
 
                     // Fail closed: with inner encryption enabled the client MUST
-                    // send a fresh per-connection nonce. A missing or malformed
-                    // nonce (an old client without per-connection keys) is a hard
-                    // error — never a silent plaintext fallback.
+                    // send a fresh per-connection nonce matching the encrypted
+                    // envelope header.
                     let client_nonce = if self.inner_encryption {
-                        match inner_nonce.as_deref().and_then(decode_inner_nonce) {
+                        let expected = wire_client_nonce.expect("set when inner_encryption");
+                        match inner_nonce
+                            .as_deref()
+                            .and_then(decode_inner_nonce)
+                            .filter(|n| *n == expected)
+                        {
                             Some(nonce) => Some(nonce),
                             None => {
-                                let _ = auth_stream
-                                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                                let _ = self
+                                    .send_reply(
+                                        &mut auth_stream,
+                                        AuthMessage::Failed,
+                                        Some(expected),
+                                        None,
+                                    )
                                     .await;
                                 return Err(TurboError::system(
                                     "inner encryption is enabled but the client did not send a \
-                                 valid per-connection nonce (the client may be an older Turbo \
-                                 version); refusing the connection",
+                                     valid per-connection nonce (the client may be an older Turbo \
+                                     version); refusing the connection",
                                 ));
                             }
                         }
@@ -240,11 +306,11 @@ impl AuthServer {
                     let v4_primary_fallback = primary_is_v6 && !supports_v6_primary;
                     if v4_primary_fallback && self.server_address_v6.is_none() {
                         debug!(
-                        "Rejecting client without the IPv6-primary capability: the server has an \
-                         IPv6 primary tunnel network but no IPv4 secondary network to assign"
-                    );
-                        let _ = auth_stream
-                            .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                            "Rejecting client without the IPv6-primary capability: the server has an \
+                             IPv6 primary tunnel network but no IPv4 secondary network to assign"
+                        );
+                        let _ = self
+                            .send_reply(&mut auth_stream, AuthMessage::Failed, client_nonce, None)
                             .await;
                         return Err(AuthError::InvalidCredentials.into());
                     }
@@ -254,8 +320,8 @@ impl AuthServer {
                     // before spending any hashing work.
                     if existing_session.is_some() && session_lookup.is_none() {
                         debug!("Rejecting session join: no session lookup available");
-                        let _ = auth_stream
-                            .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                        let _ = self
+                            .send_reply(&mut auth_stream, AuthMessage::Failed, client_nonce, None)
                             .await;
                         return Err(AuthError::InvalidCredentials.into());
                     }
@@ -290,9 +356,9 @@ impl AuthServer {
                     // peers agree on a single-stack V4 session).
                     let (server_address, server_address_v6) = if v4_primary_fallback {
                         debug!(
-                        "Client lacks the IPv6-primary capability; assigning the IPv4 secondary \
-                         network as its primary tunnel network"
-                    );
+                            "Client lacks the IPv6-primary capability; assigning the IPv4 secondary \
+                             network as its primary tunnel network"
+                        );
                         (
                             self.server_address_v6
                                 .expect("checked above: V4 secondary is configured"),
@@ -307,14 +373,6 @@ impl AuthServer {
 
                     // Done as late as possible (immediately before the reply) to keep the
                     // window for the session vanishing as small as we can.
-                    // A join must target a live session owned by this same user.
-                    // This check necessarily runs AFTER the credential check:
-                    // the owner comparison needs the authenticated username,
-                    // which only a successful (Argon2) verification yields.
-                    // A wrong-owner or unknown-session join therefore still
-                    // costs one hash before the generic rejection; checking
-                    // ownership first is impossible without trusting the
-                    // unauthenticated claimed username.
                     if let (Some(id), Some(lookup)) = (existing_session, session_lookup) {
                         match lookup(&id, &username) {
                             Some((v4, v6)) => {
@@ -323,37 +381,38 @@ impl AuthServer {
                             }
                             None => {
                                 debug!("Rejecting session join: unknown session or owner mismatch");
-                                let _ = auth_stream
-                                    .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                                let _ = self
+                                    .send_reply(
+                                        &mut auth_stream,
+                                        AuthMessage::Failed,
+                                        client_nonce,
+                                        server_nonce,
+                                    )
                                     .await;
                                 return Err(AuthError::InvalidCredentials.into());
                             }
                         }
                     }
-                    // The session can still vanish between this lookup and the
-                    // handler's own re-check after the reply (a tiny window: only
-                    // the reply write sits in between); the handler then drops
-                    // the connection, so the client sees `Authenticated` followed
-                    // by a close and simply retries.
 
                     // Every check passed: publish "authenticated" before the
                     // client can see the reply (closes the reply/flag window).
                     if let Some(hook) = before_reply {
                         hook();
                     }
-                    auth_stream
-                        .send_message_timeout(
-                            AuthMessage::Authenticated {
-                                client_address: client_address_v4,
-                                client_address_v6,
-                                server_address,
-                                server_address_v6,
-                                session_id,
-                                inner_nonce: server_nonce.map(|n| encode_inner_nonce(&n)),
-                            },
-                            self.auth_timeout,
-                        )
-                        .await?;
+                    self.send_reply(
+                        &mut auth_stream,
+                        AuthMessage::Authenticated {
+                            client_address: client_address_v4,
+                            client_address_v6,
+                            server_address,
+                            server_address_v6,
+                            session_id,
+                            inner_nonce: server_nonce.map(|n| encode_inner_nonce(&n)),
+                        },
+                        client_nonce,
+                        server_nonce,
+                    )
+                    .await?;
 
                     let nonces = match (client_nonce, server_nonce) {
                         (Some(client), Some(server)) => Some(ConnectionNonces { client, server }),
@@ -375,8 +434,13 @@ impl AuthServer {
                 }
                 _ => {
                     // Send failure message to client if authentication format is invalid
-                    let _ = auth_stream
-                        .send_message_timeout(AuthMessage::Failed, self.auth_timeout)
+                    let _ = self
+                        .send_reply(
+                            &mut auth_stream,
+                            AuthMessage::Failed,
+                            wire_client_nonce,
+                            None,
+                        )
                         .await;
                     return Err(AuthError::InvalidPayload.into());
                 }
@@ -586,6 +650,8 @@ mod tests {
         Duration::from_secs(5)
     }
 
+    const TEST_INNER_KEY: &str = "shared-inner-key-for-tests-0123456789abcdef";
+
     fn make_server(inner_encryption: bool) -> AuthServer {
         AuthServer::new(
             Box::new(AcceptingServerAuthenticator),
@@ -593,6 +659,7 @@ mod tests {
             None,
             auth_timeout(),
             inner_encryption,
+            inner_encryption.then(|| TEST_INNER_KEY.to_string()),
         )
     }
 
@@ -602,7 +669,12 @@ mod tests {
     #[tokio::test]
     async fn inner_encryption_nonce_exchange_yields_equal_keys() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), true);
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            true,
+            Some(TEST_INNER_KEY.to_string()),
+        );
         let server = make_server(true);
 
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -627,11 +699,10 @@ mod tests {
         assert_eq!(client_nonces, server_nonces);
 
         // ... and therefore derive equal directional keys.
-        let inner_key = "shared-inner-key-for-tests";
         let (client_c2s, client_s2c) =
-            derive_connection_keys(inner_key, &client_nonces.client, &client_nonces.server);
+            derive_connection_keys(TEST_INNER_KEY, &client_nonces.client, &client_nonces.server);
         let (server_c2s, server_s2c) =
-            derive_connection_keys(inner_key, &server_nonces.client, &server_nonces.server);
+            derive_connection_keys(TEST_INNER_KEY, &server_nonces.client, &server_nonces.server);
         assert_eq!(&client_c2s[..], &server_c2s[..]);
         assert_eq!(&client_s2c[..], &server_s2c[..]);
 
@@ -639,14 +710,83 @@ mod tests {
         assert_ne!(&client_c2s[..], &client_s2c[..]);
     }
 
-    /// A "legacy" server (inner encryption off) never replies with a nonce:
-    /// a client with inner encryption enabled must FAIL CLOSED instead of
-    /// continuing in plaintext.
+    /// CRIT-01 regression: with inner encryption enabled, credentials must NOT
+    /// appear in cleartext on the wire and a captured encrypted Authenticate
+    /// envelope must be rejected if replayed by a CDN.
+    #[tokio::test]
+    async fn inner_encryption_hides_credentials_and_blocks_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct SecretAuthenticator;
+        #[async_trait]
+        impl ClientAuthenticator for SecretAuthenticator {
+            async fn generate_payload(&self) -> crate::Result<Value> {
+                Ok(serde_json::json!({
+                    "username": "alice-secret-user",
+                    "password": "SuperSecretCdnPassword!99"
+                }))
+            }
+        }
+
+        let (client_stream, mut tap_stream) = tokio::io::duplex(4096);
+        let client = AuthClient::new(
+            Box::new(SecretAuthenticator),
+            auth_timeout(),
+            true,
+            Some(TEST_INNER_KEY.to_string()),
+        );
+        let (cr, cw) = tokio::io::split(client_stream);
+        let client_handle = tokio::spawn(async move { client.authenticate(cr, cw).await });
+
+        // Capture the raw client->server bytes as a CDN would observe them.
+        let mut captured = vec![0u8; 4096];
+        let n = tap_stream.read(&mut captured).await.unwrap();
+        captured.truncate(n);
+        assert!(
+            captured.starts_with(&crate::transport::crypto::AUTH_ENVELOPE_MAGIC),
+            "wire bytes must start with encrypted envelope magic"
+        );
+        let wire_lossy = String::from_utf8_lossy(&captured);
+        assert!(
+            !wire_lossy.contains("alice-secret-user")
+                && !wire_lossy.contains("SuperSecretCdnPassword"),
+            "plaintext credentials must never appear on the wire"
+        );
+        drop(tap_stream);
+        let _ = client_handle.await;
+
+        // First submission to the server succeeds.
+        let server = make_server(true);
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let (sr1, sw1) = tokio::io::split(s1);
+        c1.write_all(&captured).await.unwrap();
+        let ok1 = server.handle_authentication(sr1, sw1).await;
+        assert!(
+            ok1.is_ok(),
+            "first submission must succeed: {:?}",
+            ok1.err()
+        );
+
+        // Replaying the exact same captured bytes must be rejected by AuthReplayCache.
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let (sr2, sw2) = tokio::io::split(s2);
+        c2.write_all(&captured).await.unwrap();
+        let replay = server.handle_authentication(sr2, sw2).await;
+        assert!(replay.is_err(), "replayed encrypted auth must fail closed");
+    }
+
+    /// A "legacy" server (inner encryption off) rejects encrypted auth envelopes
+    /// and a client with inner encryption enabled fails closed.
     #[tokio::test]
     async fn missing_server_nonce_fails_closed_on_client() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), true);
-        // Server with inner_encryption = false: replies without a nonce.
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            true,
+            Some(TEST_INNER_KEY.to_string()),
+        );
+        // Server with inner_encryption = false: cannot accept encrypted envelope.
         let server = make_server(false);
 
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -657,29 +797,30 @@ mod tests {
             .handle_authentication(server_read, server_write)
             .await;
 
-        // The legacy server itself succeeds (it does not require a nonce).
-        assert!(server_result.is_ok());
-
-        // The client must refuse the nonce-less reply.
-        let client_result = client_handle.await.expect("client task joinable");
-        let err = match client_result {
-            Ok(_) => panic!("client must fail closed when the server nonce is missing"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
         assert!(
-            message.contains("nonce"),
-            "error must explain the missing nonce: {message}"
+            server_result.is_err(),
+            "plaintext server must reject encrypted auth envelope"
+        );
+
+        let client_result = client_handle.await.expect("client task joinable");
+        assert!(
+            client_result.is_err(),
+            "client with inner_encryption=true must fail closed against plaintext server"
         );
     }
 
     /// Symmetric fail-closed on the server: with inner encryption enabled,
-    /// a client that does not send a nonce is rejected outright.
+    /// a plaintext client is rejected outright before running Argon2.
     #[tokio::test]
     async fn missing_client_nonce_fails_closed_on_server() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        // Client with inner encryption off: sends no nonce.
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), false);
+        // Client with inner encryption off: sends plaintext JSON frame.
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            false,
+            None,
+        );
         let server = make_server(true);
 
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -690,21 +831,15 @@ mod tests {
             .handle_authentication(server_read, server_write)
             .await;
 
-        let err = server_result.expect_err("server must fail closed without a client nonce");
-        let message = err.to_string();
         assert!(
-            message.contains("nonce"),
-            "error must explain the missing nonce: {message}"
+            server_result.is_err(),
+            "server must fail closed on plaintext client when inner encryption is enabled"
         );
 
-        // The client observes the Failed reply as invalid credentials.
-        let client_err = match client_handle.await.expect("client task joinable") {
-            Ok(_) => panic!("client must not authenticate against the refusing server"),
-            Err(err) => err,
-        };
+        let client_result = client_handle.await.expect("client task joinable");
         assert!(
-            client_err.to_string().contains("Invalid credentials"),
-            "client should see a failure reply: {client_err}"
+            client_result.is_err(),
+            "client must not authenticate against the refusing server"
         );
     }
 
@@ -713,7 +848,12 @@ mod tests {
     #[tokio::test]
     async fn disabled_inner_encryption_negotiates_no_nonces() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), false);
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            false,
+            None,
+        );
         let server = make_server(false);
 
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -739,7 +879,12 @@ mod tests {
     #[tokio::test]
     async fn secondary_auth_uses_fresh_nonces() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), true);
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            true,
+            Some(TEST_INNER_KEY.to_string()),
+        );
         let server = make_server(true);
 
         let session_id = [0x42u8; 8];
@@ -772,7 +917,12 @@ mod tests {
     #[tokio::test]
     async fn join_without_session_lookup_fails_closed() {
         let (client_stream, server_stream) = tokio::io::duplex(4096);
-        let client = AuthClient::new(Box::new(StaticClientAuthenticator), auth_timeout(), false);
+        let client = AuthClient::new(
+            Box::new(StaticClientAuthenticator),
+            auth_timeout(),
+            false,
+            None,
+        );
         let calls = Arc::new(AtomicUsize::new(0));
         let server = AuthServer::new(
             Box::new(CountingAuthenticator(calls.clone())),
@@ -780,6 +930,7 @@ mod tests {
             None,
             auth_timeout(),
             false,
+            None,
         );
 
         let (client_read, client_write) = tokio::io::split(client_stream);
@@ -812,6 +963,7 @@ mod tests {
             secondary.map(|net| net.parse().unwrap()),
             auth_timeout(),
             false,
+            None,
         )
     }
 
@@ -1010,6 +1162,7 @@ mod tests {
             None,
             timeout,
             false,
+            None,
         );
         (server, pool)
     }
@@ -1218,6 +1371,7 @@ mod tests {
             None,
             auth_timeout(),
             false,
+            None,
         );
         let (ok, hits, reply) =
             run_with_hook(&rejecting, &pool, authenticate_msg(None), None).await;
@@ -1236,6 +1390,7 @@ mod tests {
                 None,
                 t,
                 false,
+                None,
             )
             .authentication_deadline()
         };

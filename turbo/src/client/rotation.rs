@@ -117,6 +117,7 @@ impl TurboClient {
                         )),
                         Duration::from_secs(self.config.connection.timeout_s),
                         inner_encryption,
+                        inner_key.clone(),
                     );
 
                     match secondary_auth
@@ -193,7 +194,7 @@ impl TurboClient {
         let factory_inner_encryption = inner_encryption;
         let factory_inner_key = inner_key;
 
-        tokio::spawn(async move {
+        let factory_task = tokio::spawn(async move {
             while let Some((slot_idx, response_tx)) = conn_request_rx.recv().await {
                 let target_addr = slot_addrs[slot_idx % slot_addrs.len()];
 
@@ -268,6 +269,7 @@ impl TurboClient {
                         )),
                         Duration::from_secs(conn_config.timeout_s),
                         factory_inner_encryption,
+                        factory_inner_key.clone(),
                     );
                     match secondary_auth
                         .authenticate_secondary(r, w, session_id)
@@ -316,7 +318,12 @@ impl TurboClient {
             inner_encryption,
         )?;
 
-        ClientRelayer::start_mux(interface, mux, self.config.obfuscation.clone())
+        ClientRelayer::start_mux(
+            interface,
+            mux,
+            self.config.obfuscation.clone(),
+            Some(factory_task),
+        )
     }
 
     /// Builds the pool of addresses for parallel connections.

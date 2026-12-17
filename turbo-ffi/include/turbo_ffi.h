@@ -162,15 +162,12 @@ struct TurboHandle *turbo_create(const char *config_toml, struct TurboError *err
 /**
  * Starts the VPN connection asynchronously.
  *
- * This function is non-blocking. Connection progress is reported via callbacks:
- * - `write_cb`: called when Rust has a packet to send to the TUN (→ Swift packetFlow)
- * - `status_cb`: called on status transitions (Connecting → Connected / Error)
- * - `tunnel_config_cb`: called after auth with tunnel parameters (addresses, DNS, routes)
- * - `context`: opaque pointer passed to all callbacks
+ * The connection runs on an internal Tokio runtime. Status updates,
+ * received packets, and tunnel configuration are delivered via the provided callbacks.
  *
  * # Safety
  * - `handle` must be a valid pointer from `turbo_create()`.
- * - `context` must remain valid for the duration of the connection.
+ * - `context` must remain valid until `turbo_destroy()` is called.
  * - Callbacks will be invoked from a Tokio worker thread.
  */
 void turbo_start(struct TurboHandle *handle,

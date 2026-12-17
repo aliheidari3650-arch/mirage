@@ -244,9 +244,6 @@ class MirageVpnService : VpnService() {
             Log.w(TAG, "establish skipped: attempt abandoned or service destroyed")
             return -1
         }
-        // Previous tunnel's handle is already destroyed by the controller
-        // before a new start (§5.2 order), so closing its PFD now is safe.
-        closeTunPfd()
         val builder = Builder()
         val ops = TunnelBuilder.build(params)
         Log.i(
@@ -267,13 +264,24 @@ class MirageVpnService : VpnService() {
         }
         // Re-check AFTER establish(): the latch may have timed out (or the
         // service been destroyed) while the binder call was in flight.
+        // Swap atomically and close any previous PFD AFTER the new tunnel is
+        // established so traffic never leaks during reconnect/network handover.
+        var previousPfd: ParcelFileDescriptor? = null
         val store = synchronized(pfdLock) {
             if (!destroyed && establishTracker.isCurrent(generation)) {
+                previousPfd = tunPfd
                 tunPfd = pfd
                 tunPfdGeneration = generation
                 true
             } else {
                 false
+            }
+        }
+        if (previousPfd != null) {
+            try {
+                previousPfd?.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "closing previous PFD after handover failed: ${e.message}")
             }
         }
         if (!store) {
