@@ -4,7 +4,6 @@
 //! establishment, DNS resolution, and endpoint caching.
 
 use crate::config::{ClientConfig, TransportProtocol};
-#[cfg(not(target_os = "ios"))]
 use crate::network::socket_protect;
 use crate::transport::udp::QuicStream;
 use crate::{Result, TurboError};

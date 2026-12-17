@@ -4,6 +4,8 @@ yanked = "warn"
 ignore = [
     # Upstream unmaintained notice (PEM loading moved into rustls-pki-types); no vulnerability.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is unmaintained upstream with no security vulnerability" },
+    # Unsoundness only triggers when rand's `log` feature is enabled with a custom logger calling rand::rng(); `log` feature is disabled here.
+    { id = "RUSTSEC-2026-0097", reason = "rand 0.8.5 `log` feature is disabled across the workspace" },
 ]
 
 [licenses]
