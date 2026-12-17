@@ -898,7 +898,7 @@ impl TurboServer {
             address_pool,
             obfuscation,
             inner_key,
-            pre_auth_permit,
+            pre_auth_permit.map(handler::PreAuthPermit::single),
             None,
         )
         .await

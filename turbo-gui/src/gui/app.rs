@@ -311,7 +311,19 @@ impl TurboGui {
                     config_dir.display(),
                     e
                 ))
-            })?
+            })?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700)) {
+                tracing::warn!(
+                    "Failed to tighten permissions on config directory {}: {}",
+                    config_dir.display(),
+                    e
+                );
+            }
         }
 
         Ok(())

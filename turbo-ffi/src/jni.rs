@@ -165,19 +165,31 @@ impl AndroidCallbacks {
         let Some(mut env) = self.attach() else {
             return;
         };
-        let message_string = message.and_then(|message| env.new_string(message).ok());
-        let null = JObject::null();
-        let message_value = match &message_string {
-            Some(string) => JValue::Object(string),
-            None => JValue::Object(&null),
-        };
-        let _ = env.call_method(
-            self.callbacks.as_obj(),
-            "onStatus",
-            "(ILjava/lang/String;)V",
-            &[JValue::Int(status as i32), message_value],
-        );
-        clear_pending_exception(&mut env);
+        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+            let message_string = match message {
+                Some(m) => match env.new_string(m) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        clear_pending_exception(env);
+                        None
+                    }
+                },
+                None => None,
+            };
+            let null = JObject::null();
+            let message_value = match &message_string {
+                Some(string) => JValue::Object(string),
+                None => JValue::Object(&null),
+            };
+            let _ = env.call_method(
+                self.callbacks.as_obj(),
+                "onStatus",
+                "(ILjava/lang/String;)V",
+                &[JValue::Int(status as i32), message_value],
+            );
+            clear_pending_exception(env);
+            Ok(())
+        });
     }
 
     /// `MirageCallbacks.onTunnelConfig(...)` with the carried families.
@@ -185,109 +197,102 @@ impl AndroidCallbacks {
         let Some(mut env) = self.attach() else {
             return;
         };
-        let Ok(primary) = env.new_string(&info.client_address) else {
-            return;
-        };
-        let Ok(secondary) = env.new_string(&info.client_address_v6) else {
-            return;
-        };
-        let Ok(dns) = env.new_string(info.dns_csv()) else {
-            return;
-        };
-        let Ok(routes) = env.new_string(info.routes_csv()) else {
-            return;
-        };
-        let Ok(excluded) = env.new_string(info.excluded_csv()) else {
-            return;
-        };
-        let _ = env.call_method(
-            self.callbacks.as_obj(),
-            "onTunnelConfig",
-            "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
-            &[
-                JValue::Object(&primary),
-                JValue::Object(&secondary),
-                JValue::Int(info.mtu as i32),
-                JValue::Object(&dns),
-                JValue::Object(&routes),
-                JValue::Object(&excluded),
-                JValue::Bool(info.carries_v4 as u8),
-                JValue::Bool(info.carries_v6 as u8),
-            ],
-        );
-        clear_pending_exception(&mut env);
+        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+            let _ = (|| -> jni::errors::Result<()> {
+                let primary = env.new_string(&info.client_address)?;
+                let secondary = env.new_string(&info.client_address_v6)?;
+                let dns = env.new_string(info.dns_csv())?;
+                let routes = env.new_string(info.routes_csv())?;
+                let excluded = env.new_string(info.excluded_csv())?;
+                env.call_method(
+                    self.callbacks.as_obj(),
+                    "onTunnelConfig",
+                    "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
+                    &[
+                        JValue::Object(&primary),
+                        JValue::Object(&secondary),
+                        JValue::Int(info.mtu as i32),
+                        JValue::Object(&dns),
+                        JValue::Object(&routes),
+                        JValue::Object(&excluded),
+                        JValue::Bool(info.carries_v4 as u8),
+                        JValue::Bool(info.carries_v6 as u8),
+                    ],
+                )?;
+                Ok(())
+            })();
+            clear_pending_exception(env);
+            Ok(())
+        });
     }
 
     /// Blocks in `MirageCallbacks.establishTunnel(...)`, returns the TUN fd
     /// (or a negative value on denial). `None` means the JNI call failed.
     fn establish_tunnel(&self, params: &TunnelParams) -> Option<jint> {
         let mut env = self.attach()?;
-        let primary = env.new_string(params.primary.to_string()).ok()?;
-        let secondary = env
-            .new_string(
-                params
-                    .secondary
-                    .map(|network| network.to_string())
-                    .unwrap_or_default(),
-            )
-            .ok()?;
-        let dns = env
-            .new_string(
-                params
-                    .dns_servers
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-            .ok()?;
-        let routes = env
-            .new_string(
-                params
-                    .routes
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-            .ok()?;
-        let excluded = env
-            .new_string(
-                params
-                    .excluded_routes
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-            .ok()?;
-
-        let value = match env.call_method(
-            self.callbacks.as_obj(),
-            "establishTunnel",
-            "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)I",
-            &[
-                JValue::Int(params.mtu as i32),
-                JValue::Object(&primary),
-                JValue::Object(&secondary),
-                JValue::Object(&dns),
-                JValue::Object(&routes),
-                JValue::Object(&excluded),
-                JValue::Bool(params.carries_v4 as u8),
-                JValue::Bool(params.carries_v6 as u8),
-            ],
-        ) {
-            Ok(value) => value,
-            Err(_) => {
-                clear_pending_exception(&mut env);
-                return None;
+        let res = env.with_local_frame(16, |env| -> jni::errors::Result<Option<jint>> {
+            let inner = (|| -> jni::errors::Result<jint> {
+                let primary = env.new_string(params.primary.to_string())?;
+                let secondary = env.new_string(
+                    params
+                        .secondary
+                        .map(|network| network.to_string())
+                        .unwrap_or_default(),
+                )?;
+                let dns = env.new_string(
+                    params
+                        .dns_servers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )?;
+                let routes = env.new_string(
+                    params
+                        .routes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )?;
+                let excluded = env.new_string(
+                    params
+                        .excluded_routes
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )?;
+                let value = env.call_method(
+                    self.callbacks.as_obj(),
+                    "establishTunnel",
+                    "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)I",
+                    &[
+                        JValue::Int(params.mtu as i32),
+                        JValue::Object(&primary),
+                        JValue::Object(&secondary),
+                        JValue::Object(&dns),
+                        JValue::Object(&routes),
+                        JValue::Object(&excluded),
+                        JValue::Bool(params.carries_v4 as u8),
+                        JValue::Bool(params.carries_v6 as u8),
+                    ],
+                )?;
+                if env.exception_check().unwrap_or(false) {
+                    clear_pending_exception(env);
+                    return Err(jni::errors::Error::JavaException);
+                }
+                value.i()
+            })();
+            match inner {
+                Ok(fd) => Ok(Some(fd)),
+                Err(_) => {
+                    clear_pending_exception(env);
+                    Ok(None)
+                }
             }
-        };
-        if env.exception_check().unwrap_or(false) {
-            clear_pending_exception(&mut env);
-            return None;
-        }
-        value.i().ok()
+        });
+        res.ok().flatten()
     }
 }
 
@@ -295,28 +300,45 @@ impl AndroidCallbacks {
 //  Logging (Rust tracing → Kotlin ring buffer)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// RAII reset guard so `IN_LOG_UPCALL` is always cleared even on panic/unwind.
+struct LogUpcallGuard;
+
+impl Drop for LogUpcallGuard {
+    fn drop(&mut self) {
+        IN_LOG_UPCALL.with(|flag| flag.store(false, Ordering::Relaxed));
+    }
+}
+
 /// Emits one log line to Kotlin's `onLog(level, message)`.
 pub(crate) fn emit_log(level: &str, message: &str) {
     if IN_LOG_UPCALL.with(|flag| flag.swap(true, Ordering::Relaxed)) {
         return;
     }
-    let result = (|| {
-        let vm = JAVA_VM.get()?;
-        let callbacks = LOG_CALLBACK.lock().ok()?.clone()?;
-        let mut env = vm.attach_current_thread().ok()?;
-        let level = env.new_string(level).ok()?;
-        let message = env.new_string(message).ok()?;
-        let _ = env.call_method(
-            callbacks.as_obj(),
-            "onLog",
-            "(Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(&level), JValue::Object(&message)],
-        );
-        clear_pending_exception(&mut env);
-        Some(())
-    })();
-    let _ = result;
-    IN_LOG_UPCALL.with(|flag| flag.store(false, Ordering::Relaxed));
+    let _guard = LogUpcallGuard;
+    let Some(vm) = JAVA_VM.get() else {
+        return;
+    };
+    let Some(callbacks) = LOG_CALLBACK.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        let _ = (|| -> jni::errors::Result<()> {
+            let level = env.new_string(level)?;
+            let message = env.new_string(message)?;
+            env.call_method(
+                callbacks.as_obj(),
+                "onLog",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&level), JValue::Object(&message)],
+            )?;
+            Ok(())
+        })();
+        clear_pending_exception(env);
+        Ok(())
+    });
 }
 
 /// `tracing` layer forwarding formatted events to [`emit_log`].
@@ -397,18 +419,21 @@ fn protect_fd(vm: &JavaVM, target: &GlobalRef, fd: i32) -> bool {
     let Ok(mut env) = vm.attach_current_thread() else {
         return false;
     };
-    let value = match env.call_method(target.as_obj(), "protect", "(I)Z", &[JValue::Int(fd)]) {
-        Ok(value) => value,
-        Err(_) => {
-            clear_pending_exception(&mut env);
-            return false;
+    let res = env.with_local_frame(8, |env| -> jni::errors::Result<bool> {
+        let value = match env.call_method(target.as_obj(), "protect", "(I)Z", &[JValue::Int(fd)]) {
+            Ok(value) => value,
+            Err(_) => {
+                clear_pending_exception(env);
+                return Ok(false);
+            }
+        };
+        if env.exception_check().unwrap_or(false) {
+            clear_pending_exception(env);
+            return Ok(false);
         }
-    };
-    if env.exception_check().unwrap_or(false) {
-        clear_pending_exception(&mut env);
-        return false;
-    }
-    value.z().unwrap_or(false)
+        Ok(value.z().unwrap_or(false))
+    });
+    res.unwrap_or(false)
 }
 
 /// Registers `target` as the process-wide protect hook (or clears it).
@@ -760,8 +785,19 @@ pub extern "system" fn Java_com_mciart_mirage_MirageNative_nativeSetProtectHook(
     protector: JObject,
 ) {
     guard(&mut env, (), |env| {
-        // Validate the handle even though the hook registry is process-wide.
-        let _ = handle_entry(handle)?;
+        let entry = handle_entry(handle)?;
+        // Never allow a spare/inactive handle to clear or replace the active
+        // tunnel's process-wide protect hook while a tunnel is already running.
+        if android_instance_active() {
+            let runtime = lock_runtime(&entry)?;
+            if runtime.status() == TurboStatus::Disconnected {
+                return Err((
+                    ERR_PROTECT,
+                    "cannot modify protect hook from an inactive handle while a tunnel is active"
+                        .to_string(),
+                ));
+            }
+        }
         let vm = java_vm(env)?;
         let target = if protector.is_null() {
             None

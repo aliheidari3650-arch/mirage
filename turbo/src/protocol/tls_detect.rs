@@ -47,20 +47,28 @@ pub fn parse_client_hello(
     }
 
     // Limit scope to the record body
-    let mut reader = Cursor::new(&buf[5..5 + length]);
+    let record_body = &buf[5..5 + length];
+    let mut hs_header = Cursor::new(record_body);
 
     // 2. Handshake Header (4 bytes)
-    if reader.remaining() < 4 {
+    if hs_header.remaining() < 4 {
         return Err(TlsParseError::ProtocolError);
     }
 
-    let handshake_type = reader.get_u8();
-    let _handshake_len = read_u24(&mut reader);
+    let handshake_type = hs_header.get_u8();
+    let handshake_len = read_u24(&mut hs_header) as usize;
 
     // HandshakeType::ClientHello is 1
     if handshake_type != 1 {
         return Err(TlsParseError::NotClientHello);
     }
+
+    if handshake_len != hs_header.remaining() {
+        return Err(TlsParseError::ProtocolError);
+    }
+
+    // Bound ClientHello body strictly to `handshake_len`
+    let mut reader = Cursor::new(&record_body[4..4 + handshake_len]);
 
     // 3. ClientHello Body
     if reader.remaining() < 2 {
@@ -74,12 +82,12 @@ pub fn parse_client_hello(
     }
     reader.advance(32);
 
-    // Session ID (1 byte length + 0..32 bytes header)
+    // Session ID (1 byte length + 0..32 bytes)
     if reader.remaining() < 1 {
         return Err(TlsParseError::ProtocolError);
     }
     let session_id_len = reader.get_u8() as usize;
-    if reader.remaining() < session_id_len {
+    if session_id_len > 32 || reader.remaining() < session_id_len {
         return Err(TlsParseError::ProtocolError);
     }
 
@@ -96,7 +104,10 @@ pub fn parse_client_hello(
         return Err(TlsParseError::ProtocolError);
     }
     let cipher_suites_len = reader.get_u16() as usize;
-    if reader.remaining() < cipher_suites_len {
+    if cipher_suites_len == 0
+        || cipher_suites_len % 2 != 0
+        || reader.remaining() < cipher_suites_len
+    {
         return Err(TlsParseError::ProtocolError);
     }
     reader.advance(cipher_suites_len);
@@ -106,121 +117,121 @@ pub fn parse_client_hello(
         return Err(TlsParseError::ProtocolError);
     }
     let compression_methods_len = reader.get_u8() as usize;
-    if reader.remaining() < compression_methods_len {
+    if compression_methods_len == 0 || reader.remaining() < compression_methods_len {
         return Err(TlsParseError::ProtocolError);
     }
     reader.advance(compression_methods_len);
 
-    // Extensions (2 bytes len + bytes)
-    if reader.remaining() < 2 {
-        // Extensions are optional in TLS 1.0 but mandatory in 1.2+ practically.
-        // If no extensions, we are done.
+    // Extensions (optional in TLS 1.0/1.1 if no bytes remain)
+    if !reader.has_remaining() {
         return Ok(Some(ClientHelloInfo {
             sni: None,
             session_id,
             alpn: None,
         }));
     }
-
-    let extensions_len = reader.get_u16() as usize;
-    if reader.remaining() < extensions_len {
+    if reader.remaining() < 2 {
         return Err(TlsParseError::ProtocolError);
     }
 
-    let mut ext_reader = Cursor::new(
-        &reader.get_ref()[reader.position() as usize..reader.position() as usize + extensions_len],
-    );
+    let extensions_len = reader.get_u16() as usize;
+    if reader.remaining() != extensions_len {
+        return Err(TlsParseError::ProtocolError);
+    }
+
+    let ext_start = reader.position() as usize;
+    let mut ext_reader = Cursor::new(&reader.get_ref()[ext_start..ext_start + extensions_len]);
 
     let mut sni = None;
+    let mut sni_seen = false;
     let mut alpn = None;
+    let mut alpn_seen = false;
 
-    while ext_reader.remaining() >= 4 {
+    while ext_reader.has_remaining() {
+        if ext_reader.remaining() < 4 {
+            return Err(TlsParseError::ProtocolError);
+        }
         let ext_type = ext_reader.get_u16();
         let ext_len = ext_reader.get_u16() as usize;
 
         if ext_reader.remaining() < ext_len {
-            break;
+            return Err(TlsParseError::ProtocolError);
         }
 
+        // Slice this extension strictly to `ext_len` and advance unconditionally,
+        // eliminating parser-desync / extension-smuggling attacks.
+        let body_pos = ext_reader.position() as usize;
+        let ext_body = &ext_reader.get_ref()[body_pos..body_pos + ext_len];
+        ext_reader.advance(ext_len);
+
         match ext_type {
-            // Extension: Server Name (0x0000)
+            // Extension: Server Name (0x0000) — RFC 6066
             0x0000 => {
-                if ext_len < 2 {
-                    ext_reader.advance(ext_len);
-                    continue;
+                if sni_seen {
+                    return Err(TlsParseError::ProtocolError);
                 }
-                // SNI List Length
-                let _list_len = ext_reader.get_u16();
-                // Name Type (1 byte) + Name Len (2 bytes)
-                if ext_reader.remaining() < 3 {
-                    ext_reader.advance(ext_len - 2);
-                    continue;
-                } // -2 because we read list_len
-                let name_type = ext_reader.get_u8();
-                let name_len = ext_reader.get_u16() as usize;
+                sni_seen = true;
 
-                // name_type 0 is host_name
-                if name_type == 0 && ext_reader.remaining() >= name_len {
-                    let mut name_bytes = vec![0u8; name_len];
-                    ext_reader.copy_to_slice(&mut name_bytes);
-                    sni = String::from_utf8(name_bytes).ok();
+                let mut sni_cur = Cursor::new(ext_body);
+                if sni_cur.remaining() < 2 {
+                    return Err(TlsParseError::ProtocolError);
                 }
-                // Advance remaining if any (unlikely for SNI but technically list)
-                // Just continue loop actually, we consumed what we assumed.
-                // Better to skip the rest of this extension body correctly:
-                // The ext_reader is at start_of_ext + 4 + ...
-                // We should just use a slice reader for specific extensions to be safe.
-            }
-            // Extension: ALPN (0x0010 = 16)
-            0x0010 => {
-                if ext_len < 2 {
-                    ext_reader.advance(ext_len);
-                    continue;
+                let list_len = sni_cur.get_u16() as usize;
+                if list_len == 0 || list_len != sni_cur.remaining() {
+                    return Err(TlsParseError::ProtocolError);
                 }
-                let list_len = ext_reader.get_u16() as usize;
-                if ext_reader.remaining() < list_len {
-                    ext_reader.advance(ext_reader.remaining());
-                    continue;
-                }
-
-                let mut alpn_reader = Cursor::new(
-                    &ext_reader.get_ref()
-                        [ext_reader.position() as usize..ext_reader.position() as usize + list_len],
-                );
-                let mut protocols = Vec::new();
-
-                while alpn_reader.has_remaining() {
-                    if alpn_reader.remaining() < 1 {
-                        break;
+                while sni_cur.has_remaining() {
+                    if sni_cur.remaining() < 3 {
+                        return Err(TlsParseError::ProtocolError);
                     }
-                    let proto_len = alpn_reader.get_u8() as usize;
-                    if alpn_reader.remaining() < proto_len {
-                        break;
+                    let name_type = sni_cur.get_u8();
+                    let name_len = sni_cur.get_u16() as usize;
+                    if name_len == 0 || sni_cur.remaining() < name_len {
+                        return Err(TlsParseError::ProtocolError);
+                    }
+                    let mut name_bytes = vec![0u8; name_len];
+                    sni_cur.copy_to_slice(&mut name_bytes);
+                    if name_type == 0 {
+                        if sni.is_some() {
+                            // RFC 6066 §3: at most one host_name entry
+                            return Err(TlsParseError::ProtocolError);
+                        }
+                        let host = String::from_utf8(name_bytes)
+                            .map_err(|_| TlsParseError::ProtocolError)?;
+                        sni = Some(host);
+                    }
+                }
+            }
+            // Extension: ALPN (0x0010 = 16) — RFC 7301
+            0x0010 => {
+                if alpn_seen {
+                    return Err(TlsParseError::ProtocolError);
+                }
+                alpn_seen = true;
+
+                let mut alpn_cur = Cursor::new(ext_body);
+                if alpn_cur.remaining() < 2 {
+                    return Err(TlsParseError::ProtocolError);
+                }
+                let list_len = alpn_cur.get_u16() as usize;
+                if list_len < 2 || list_len != alpn_cur.remaining() {
+                    return Err(TlsParseError::ProtocolError);
+                }
+                let mut protocols = Vec::new();
+                while alpn_cur.has_remaining() {
+                    let proto_len = alpn_cur.get_u8() as usize;
+                    if proto_len == 0 || alpn_cur.remaining() < proto_len {
+                        return Err(TlsParseError::ProtocolError);
                     }
                     let mut proto_bytes = vec![0u8; proto_len];
-                    alpn_reader.copy_to_slice(&mut proto_bytes);
-                    if let Ok(proto_str) = String::from_utf8(proto_bytes) {
-                        protocols.push(proto_str);
-                    }
+                    alpn_cur.copy_to_slice(&mut proto_bytes);
+                    let proto_str =
+                        String::from_utf8(proto_bytes).map_err(|_| TlsParseError::ProtocolError)?;
+                    protocols.push(proto_str);
                 }
                 alpn = Some(protocols);
-
-                // Advance main reader past this extension
-                ext_reader.advance(list_len);
-                // We manually advanced list_len, so we don't need to advance ext_len again?
-                // Wait, ext_len includes the list_len bytes (2 bytes)?
-                // RFC 7301:
-                // Extension data:
-                // opaque protocol_name_list<2..2^16-1>;
-                // So ext_len == list_len + 2 bytes (for list length field).
-                // I read list_len (2 bytes). So I advanced 2 bytes.
-                // Then I need to advance list_len bytes.
-                // So total advanced = list_len + 2 = ext_len. Correct.
-                continue; // We already advanced.
             }
-            _ => {
-                ext_reader.advance(ext_len);
-            }
+            _ => {}
         }
     }
 

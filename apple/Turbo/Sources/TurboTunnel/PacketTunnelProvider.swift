@@ -14,79 +14,98 @@ import os.log
 /// This gives near-zero downlink latency while still coalescing bursts naturally
 /// (multiple packets arrive within the same lock window → single writePackets call).
 private final class PacketWriteBuffer {
+    private static let afInet = NSNumber(value: AF_INET)
+    private static let afInet6 = NSNumber(value: AF_INET6)
+    /// Hard queue cap to prevent unbounded memory growth under iOS's 50 MB jetsam limit.
+    private static let maxQueuedPackets = 256
+
     private let lock = NSLock()
     private var packets: [Data] = []
     private var protocols: [NSNumber] = []
     private let maxBatch = 64
     private weak var provider: PacketTunnelProvider?
-    private var flushTimer: DispatchSourceTimer?
     private let flushQueue = DispatchQueue(label: "com.mciart.turbo.flush", qos: .userInteractive)
+    private var flushScheduled = false
 
     init(provider: PacketTunnelProvider) {
         self.provider = provider
         packets.reserveCapacity(maxBatch)
         protocols.reserveCapacity(maxBatch)
-
-        // 50ms fallback timer — catches edge cases where append() flush races with lock.
-        // 20 wakes/sec is well under the iOS ~150/sec kill threshold.
-        // Latency is unaffected: append() flushes immediately on every call.
-        let timer = DispatchSource.makeTimerSource(queue: flushQueue)
-        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
-        timer.setEventHandler { [weak self] in
-            self?.flush()
-        }
-        timer.resume()
-        self.flushTimer = timer
     }
 
-    deinit {
-        flushTimer?.cancel()
-    }
-
-    /// Adds a packet to the buffer and flushes immediately.
-    /// During bursts, multiple packets accumulate between lock acquisitions,
-    /// so a single flush() call naturally coalesces them.
+    /// Adds a packet to the buffer (dropping oldest if at cap) and schedules a
+    /// serialized flush on `flushQueue` so `writePackets` never reorders TCP segments
+    /// and no idle background timer wakes the extension when quiet.
     func append(_ data: Data) {
         let proto: NSNumber
         if let firstByte = data.first {
             let version = (firstByte >> 4) & 0x0F
-            proto = (version == 6) ? NSNumber(value: AF_INET6) : NSNumber(value: AF_INET)
+            proto = (version == 6) ? Self.afInet6 : Self.afInet
         } else {
-            proto = NSNumber(value: AF_INET)
+            proto = Self.afInet
         }
 
+        let shouldSchedule: Bool
         lock.lock()
+        if packets.count >= Self.maxQueuedPackets {
+            packets.removeFirst()
+            protocols.removeFirst()
+        }
         packets.append(data)
         protocols.append(proto)
+        if !flushScheduled {
+            flushScheduled = true
+            shouldSchedule = true
+        } else {
+            shouldSchedule = false
+        }
         lock.unlock()
 
-        // Flush immediately — this is the key latency optimization.
-        // If another thread is already flushing, this is a no-op (lock + empty check).
-        flush()
+        if shouldSchedule {
+            flushQueue.async { [weak self] in
+                self?.drainOnFlushQueue()
+            }
+        }
     }
 
-    /// Flushes buffered packets to packetFlow.
-    /// CRITICAL: wrapped in autoreleasepool because this is called from a Rust/tokio thread
-    /// that has NO Objective-C autorelease pool. The writePackets() call bridges Swift
-    /// [Data] → NSArray<NSData> and [NSNumber] → NSArray<NSNumber>, creating autoreleased
-    /// objects. Without the pool, these objects accumulate ~13 MB/s at high throughput,
-    /// causing jetsam kill at 50 MB within seconds.
+    /// Triggers an immediate serialized drain on `flushQueue`.
     func flush() {
-        lock.lock()
-        guard !packets.isEmpty else {
-            lock.unlock()
-            return
+        flushQueue.async { [weak self] in
+            self?.drainOnFlushQueue()
         }
-        let batch = packets
-        let protos = protocols
-        packets = []
-        protocols = []
-        packets.reserveCapacity(maxBatch)
-        protocols.reserveCapacity(maxBatch)
-        lock.unlock()
+    }
 
-        _ = autoreleasepool {
-            provider?.packetFlow.writePackets(batch, withProtocols: protos)
+    /// Drains all queued packets strictly serially on `flushQueue`.
+    /// Wrapped in `autoreleasepool` so bridged ObjC arrays are released immediately.
+    private func drainOnFlushQueue() {
+        while true {
+            lock.lock()
+            if packets.isEmpty {
+                flushScheduled = false
+                lock.unlock()
+                return
+            }
+            let take = min(packets.count, maxBatch)
+            let batch: [Data]
+            let protos: [NSNumber]
+            if take == packets.count {
+                batch = packets
+                protos = protocols
+                packets = []
+                protocols = []
+                packets.reserveCapacity(maxBatch)
+                protocols.reserveCapacity(maxBatch)
+            } else {
+                batch = Array(packets.prefix(take))
+                protos = Array(protocols.prefix(take))
+                packets.removeFirst(take)
+                protocols.removeFirst(take)
+            }
+            lock.unlock()
+
+            _ = autoreleasepool {
+                provider?.packetFlow.writePackets(batch, withProtocols: protos)
+            }
         }
     }
 }
@@ -536,14 +555,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let availMB = Double(available) / 1_048_576.0
             let footprint = Self.physicalFootprint()
             let footprintMB = Double(footprint) / 1_048_576.0
-            // fault level + privacy: .public = ALWAYS visible, NEVER redacted
-            Self.memLog.fault("📊 MEM footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+            Self.memLog.debug("MEM footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
             if availMB < 3.0 {
-                Self.memLog.fault("🚨 CRITICAL footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
-                self?.writeBuffer?.flush()
+                Self.memLog.error("CRITICAL footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+                self?.currentWriteBuffer()?.flush()
             } else if availMB < 5.0 {
-                Self.memLog.fault("⚠️ LOW footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
-                self?.writeBuffer?.flush()
+                Self.memLog.warning("LOW footprint=\(footprintMB, privacy: .public) MB avail=\(availMB, privacy: .public) MB")
+                self?.currentWriteBuffer()?.flush()
             }
         }
         timer.resume()

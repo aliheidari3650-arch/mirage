@@ -5345,11 +5345,13 @@ dependencies = [
  "clap",
  "dashmap",
  "embed-resource",
+ "hex",
  "iced",
  "ipnet",
  "libc",
  "nu-ansi-term",
  "privesc",
+ "rand_core 0.6.4",
  "regex",
  "serde",
  "serde_json",
@@ -5361,6 +5363,7 @@ dependencies = [
  "turbo-vpn",
  "windows 0.52.0",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

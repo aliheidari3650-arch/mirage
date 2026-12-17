@@ -262,8 +262,14 @@ private fun MirageScreen() {
             }
             OutlinedButton(
                 onClick = {
-                    MirageApp.controller.disconnect()
-                    context.stopService(Intent(context, MirageVpnService::class.java))
+                    val stopIntent = Intent(context, MirageVpnService::class.java).apply {
+                        action = MirageVpnService.ACTION_DISCONNECT
+                    }
+                    try {
+                        context.startService(stopIntent)
+                    } catch (_: Exception) {
+                        MirageApp.controller.disconnect()
+                    }
                 },
                 enabled = state !is VpnState.Disconnected
             ) {

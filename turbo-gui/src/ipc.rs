@@ -191,7 +191,15 @@ mod winsec {
     }
 
     /// Verifies that the process on the client end of `server` runs as the
-    /// current user or LocalSystem.
+    /// current user, LocalSystem, or an elevated Administrator.
+    ///
+    /// Under UAC the GUI runs at Medium integrity while the spawned daemon runs
+    /// at High integrity; `OpenProcessToken` from Medium to High fails with
+    /// `ERROR_ACCESS_DENIED`. Because the pipe's protected DACL only grants
+    /// access to SYSTEM, BUILTIN\Administrators, and `own_sid` (and rejects
+    /// remote clients) and the pipe name carries a 128-bit per-session random
+    /// nonce, an `AccessDenied` token query indicates a higher-privilege local
+    /// peer already permitted by the DACL.
     pub fn verify_client(server: &NamedPipeServer, own_sid: &str) -> io::Result<()> {
         let mut pid = 0u32;
         // SAFETY: the raw handle is valid for the lifetime of `server`.
@@ -199,7 +207,15 @@ mod winsec {
             GetNamedPipeClientProcessId(HANDLE(server.as_raw_handle() as isize), &mut pid)
                 .map_err(to_io)?;
         }
-        check_peer_sid(&process_user_sid(pid)?, own_sid, "client")
+        match process_user_sid(pid) {
+            Ok(sid) if sid == ADMINISTRATORS_SID => Ok(()),
+            Ok(sid) => check_peer_sid(&sid, own_sid, "client"),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // Non-elevated GUI cannot open the token of a UAC-elevated daemon.
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Verifies who serves the pipe (guards against a squatted pipe name).
@@ -212,14 +228,8 @@ mod winsec {
     fn verify_server(client: &NamedPipeClient, own_sid: &str) -> io::Result<()> {
         let handle = HANDLE(client.as_raw_handle() as isize);
         match object_owner_sid(handle) {
-            // A pipe created by an elevated daemon is owned by
-            // BUILTIN\Administrators by default, so that owner must be
-            // accepted. Consequence: any administrator can serve this pipe to
-            // the GUI; the pipe's DACL still limits who can connect to it.
             Ok(owner) if owner == ADMINISTRATORS_SID => Ok(()),
             Ok(owner) => check_peer_sid(&owner, own_sid, "server"),
-            // Fallback only: a non-elevated client usually cannot open the
-            // token of an elevated server, so this typically fails there.
             Err(_) => {
                 let mut pid = 0u32;
                 // SAFETY: the raw handle is valid for the lifetime of `client`.
@@ -242,7 +252,8 @@ mod winsec {
         Ok(client)
     }
 
-    /// Creates one pipe instance whose DACL grants access only to SYSTEM and
+    /// Creates one pipe instance whose DACL grants access only to SYSTEM,
+    /// BUILTIN\Administrators (needed for over-the-shoulder UAC elevation), and
     /// `user_sid`, rejecting remote clients. `first` requests first-instance
     /// semantics, which fail if another process already owns the pipe name.
     pub fn create_instance(
@@ -250,8 +261,8 @@ mod winsec {
         user_sid: &str,
         first: bool,
     ) -> io::Result<NamedPipeServer> {
-        // Protected DACL: GENERIC_ALL for SYSTEM and the current user only.
-        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{user_sid})");
+        // Protected DACL: GENERIC_ALL for SYSTEM, Administrators, and the current user only.
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})");
         let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `wide` is NUL-terminated and outlives the call; the returned
@@ -935,6 +946,17 @@ pub fn get_ipc_socket_path(instance_name: &str) -> PathBuf {
     {
         env::temp_dir().join(format!("turbo-{instance_name}.sock"))
     }
+}
+
+/// Returns an unpredictable per-session IPC socket/pipe path containing a
+/// 128-bit random nonce so no same-user process can pre-squat the Windows
+/// named pipe (or Unix socket name) before the GUI creates it.
+pub fn get_session_ipc_socket_path(instance_name: &str) -> PathBuf {
+    let mut nonce = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+    let suffix = hex::encode(nonce);
+    let tagged = format!("{instance_name}-{suffix}");
+    get_ipc_socket_path(&tagged)
 }
 
 pub fn get_log_file_path(instance_name: &str) -> PathBuf {

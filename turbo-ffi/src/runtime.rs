@@ -65,8 +65,9 @@ pub(crate) enum AndroidStartOutcome {
 
 /// Internal state managed by the FFI handle.
 pub struct TurboRuntime {
-    /// Tokio runtime (owned, single instance per handle)
-    runtime: Runtime,
+    /// Tokio runtime (owned, single instance per handle; wrapped in Option so
+    /// Drop can safely call `shutdown_background()` if dropped inside a Tokio thread).
+    runtime: Option<Runtime>,
     /// Parsed client configuration
     config: ClientConfig,
     /// Current connection status
@@ -78,6 +79,20 @@ pub struct TurboRuntime {
     packet_tx: std::sync::RwLock<Option<mpsc::Sender<bytes::Bytes>>>,
     /// Metrics counters
     pub(crate) metrics: Arc<TurboMetricsInner>,
+}
+
+impl Drop for TurboRuntime {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(rt) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Dropping a Runtime synchronously inside a Tokio worker panics.
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 /// Atomic metrics counters (lock-free, shared between Rust tasks and FFI reads).
@@ -161,7 +176,7 @@ impl TurboRuntime {
         #[cfg(not(target_os = "ios"))]
         let runtime = Runtime::new().map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
         Ok(Self {
-            runtime,
+            runtime: Some(runtime),
             config,
             status: Arc::new(std::sync::atomic::AtomicU8::new(
                 TurboStatus::Disconnected as u8,
@@ -323,7 +338,10 @@ impl TurboRuntime {
         // Wrap the context in SendPtr so it can cross the spawn boundary
         let ctx = SendPtr(context);
 
-        self.runtime.spawn(async move {
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
+        rt.spawn(async move {
             // Held for the whole connection; dropped (releasing the
             // process-global instance slot) when this task ends or is
             // cancelled with the runtime.
@@ -499,7 +517,10 @@ impl TurboRuntime {
         let metrics_for_proto = self.metrics.clone();
         let metrics_for_uptime_clear = self.metrics.clone();
 
-        self.runtime.spawn(async move {
+        let Some(rt) = self.runtime.as_ref() else {
+            return AndroidStartOutcome::Rejected("Runtime already shut down");
+        };
+        rt.spawn(async move {
             // Held for the whole connection; releases the process-global slot.
             let _android_guard = android_guard;
             // First upcall of the task, so it is ordered before Connected.

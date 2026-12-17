@@ -37,8 +37,10 @@ struct MenuBarView: View {
             }
 
             Button("Quit Turbo") {
-                vpn.disconnect()
-                NSApplication.shared.terminate(nil)
+                Task { @MainActor in
+                    await vpn.disconnectAsync()
+                    NSApplication.shared.terminate(nil)
+                }
             }
             .keyboardShortcut("q")
         }

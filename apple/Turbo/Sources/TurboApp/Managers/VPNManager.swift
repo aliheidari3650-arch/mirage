@@ -3,6 +3,7 @@ import Foundation
 import NetworkExtension
 
 /// Manages the system VPN tunnel via NETunnelProviderManager.
+@MainActor
 @Observable
 class VPNManager {
     var status: NEVPNStatus = .disconnected
@@ -89,13 +90,15 @@ class VPNManager {
             try await manager.saveToPreferences()
             NSLog("[Turbo] Saved. Loading from preferences...")
             try await manager.loadFromPreferences()
-            NSLog("[Turbo] Loaded. Starting VPN tunnel...")
 
-            try manager.connection.startVPNTunnel()
-            NSLog("[Turbo] startVPNTunnel() called successfully")
+            // Register status observer BEFORE starting so fast .connected /
+            // .disconnected / .invalid transitions are never missed.
             self.connectedTunnelID = tunnel.id
             observeStatus(manager)
-            // _connectLock stays true — cleared by observeStatus on .connected or .disconnected
+
+            NSLog("[Turbo] Loaded. Starting VPN tunnel...")
+            try manager.connection.startVPNTunnel()
+            NSLog("[Turbo] startVPNTunnel() called successfully")
         } catch {
             NSLog("[Turbo] Connection error: %@", error.localizedDescription)
             self.statusMessage = error.localizedDescription
@@ -105,13 +108,24 @@ class VPNManager {
     }
 
     func disconnect() {
+        Task { @MainActor in
+            await disconnectAsync()
+        }
+    }
+
+    func disconnectAsync() async {
         _userDisconnecting = true
-        // Disable on-demand so iOS doesn't auto-reconnect after user disconnect
+        _connectLock = false
+        // Disable on-demand so iOS/macOS doesn't auto-reconnect after user disconnect
         if let mgr = manager {
             mgr.isOnDemandEnabled = false
-            mgr.saveToPreferences { _ in
-                mgr.connection.stopVPNTunnel()
+            do {
+                try await mgr.saveToPreferences()
+            } catch {
+                NSLog("[Turbo] Failed to disable On-Demand before disconnect: %@",
+                      error.localizedDescription)
             }
+            mgr.connection.stopVPNTunnel()
         }
     }
 
@@ -122,13 +136,13 @@ class VPNManager {
         }
         if connectedTunnelID == tunnel.id && status != .disconnected {
             // Same tunnel — toggle off
-            disconnect()
+            await disconnectAsync()
         } else if status == .disconnected {
             // Nothing connected — start this one
             try await connect(tunnel: tunnel)
         } else {
             // Different tunnel is connected — switch: disconnect first, then connect new
-            disconnect()
+            await disconnectAsync()
             // Wait until the tunnel is fully disconnected (up to 5 s)
             for _ in 0..<100 {
                 if status == .disconnected { break }
@@ -141,7 +155,7 @@ class VPNManager {
     // MARK: - Manager Loading
 
     private func loadExistingManager() {
-        Task {
+        Task { @MainActor in
             do {
                 let managers = try await NETunnelProviderManager.loadAllFromPreferences()
                 NSLog("[Turbo] Found %d existing VPN managers", managers.count)
@@ -210,50 +224,51 @@ class VPNManager {
             object: manager.connection,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            let newStatus = manager.connection.status
-            NSLog("[Turbo] Status changed: %@ (raw=%d, userDisconnecting=%d)",
-                  newStatus.displayName, newStatus.rawValue, self._userDisconnecting ? 1 : 0)
-            self.status = newStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let newStatus = manager.connection.status
+                NSLog("[Turbo] Status changed: %@ (raw=%d, userDisconnecting=%d)",
+                      newStatus.displayName, newStatus.rawValue, self._userDisconnecting ? 1 : 0)
+                self.status = newStatus
 
-            switch newStatus {
-            case .disconnected:
-                if self._userDisconnecting {
-                    // Explicit user disconnect — clear everything
-                    self.connectedTunnelID = nil
-                    self._userDisconnecting = false
-                    NSLog("[Turbo] User-initiated disconnect complete")
-                } else {
-                    // iOS killed/restarted extension — keep connectedTunnelID
-                    // so UI stays correct when iOS auto-reconnects
-                    NSLog("[Turbo] Extension disconnected (will auto-reconnect), keeping tunnel ID")
+                switch newStatus {
+                case .disconnected, .invalid:
+                    if self._userDisconnecting || newStatus == .invalid {
+                        self.connectedTunnelID = nil
+                        self._userDisconnecting = false
+                        NSLog("[Turbo] Tunnel stopped (%@)", newStatus.displayName)
+                    } else {
+                        // iOS killed/restarted extension — keep connectedTunnelID
+                        // so UI stays correct when iOS auto-reconnects
+                        NSLog("[Turbo] Extension disconnected (will auto-reconnect), keeping tunnel ID")
+                    }
+                    self.stopMetricsPolling()
+                    self._connectLock = false
+
+                case .connected:
+                    // Restore connectedTunnelID from config if we lost it somehow
+                    if self.connectedTunnelID == nil,
+                       let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+                       let idStr = proto.providerConfiguration?["tunnel_id"] as? String {
+                        self.connectedTunnelID = UUID(uuidString: idStr)
+                        NSLog("[Turbo] Restored connectedTunnelID from config: %@", idStr)
+                    }
+                    self.startMetricsPolling()
+                    self._connectLock = false
+
+                case .reasserting:
+                    NSLog("[Turbo] iOS is re-establishing tunnel connection")
+
+                default:
+                    break
                 }
-                self.stopMetricsPolling()
-                self._connectLock = false
-
-            case .connected:
-                // Restore connectedTunnelID from config if we lost it somehow
-                if self.connectedTunnelID == nil,
-                   let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
-                   let idStr = proto.providerConfiguration?["tunnel_id"] as? String {
-                    self.connectedTunnelID = UUID(uuidString: idStr)
-                    NSLog("[Turbo] Restored connectedTunnelID from config: %@", idStr)
-                }
-                self.startMetricsPolling()
-                self._connectLock = false
-
-            case .reasserting:
-                NSLog("[Turbo] iOS is re-establishing tunnel connection")
-
-            default:
-                break
             }
         }
         self.status = manager.connection.status
         if status == .connected {
             startMetricsPolling()
             _connectLock = false
-        } else if status == .disconnected {
+        } else if status == .disconnected || status == .invalid {
             _connectLock = false
         }
     }

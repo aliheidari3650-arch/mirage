@@ -57,6 +57,30 @@ impl ConnAuth {
     }
 }
 
+/// Holds the semaphore permit(s) bounding the pre-authentication phase of a
+/// stream (global pre-auth slot plus an optional per-connection slot for QUIC).
+/// Dropped as soon as authentication completes or fails.
+pub struct PreAuthPermit {
+    _primary: OwnedSemaphorePermit,
+    _secondary: Option<OwnedSemaphorePermit>,
+}
+
+impl PreAuthPermit {
+    pub fn single(primary: OwnedSemaphorePermit) -> Self {
+        Self {
+            _primary: primary,
+            _secondary: None,
+        }
+    }
+
+    pub fn paired(primary: OwnedSemaphorePermit, secondary: OwnedSemaphorePermit) -> Self {
+        Self {
+            _primary: primary,
+            _secondary: Some(secondary),
+        }
+    }
+}
+
 /// Handles a single client connection after the transport layer (TLS/QUIC) is established.
 ///
 /// This unifies the duplicated logic from TCP `handle_client` and QUIC `handle_quic_client`.
@@ -68,10 +92,9 @@ impl ConnAuth {
 /// 3. Bidirectional packet relay
 /// 4. Cleanup on disconnect
 ///
-/// `pre_auth_permit` is the TCP listener's pre-auth slot (F-01): it is held
-/// through authentication and released as soon as it succeeds. QUIC passes
-/// `None`. `on_authenticated` is set (Release) right after successful
-/// authentication, before the relay starts.
+/// `pre_auth_permit` holds the pre-auth slot(s): released as soon as
+/// authentication succeeds or fails. `on_authenticated` is set (Release) right
+/// after successful authentication, before the relay starts.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_authenticated_stream<S>(
     stream: S,
@@ -84,7 +107,7 @@ pub async fn handle_authenticated_stream<S>(
     address_pool: Arc<AddressPool>,
     obfuscation: ObfuscationConfig,
     inner_key: Option<String>,
-    pre_auth_permit: Option<OwnedSemaphorePermit>,
+    pre_auth_permit: Option<PreAuthPermit>,
     on_authenticated: Option<Arc<ConnAuth>>,
 ) -> Result<()>
 where

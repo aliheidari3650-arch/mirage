@@ -262,7 +262,7 @@ fn fallback_content_type_is_valid(content_type: &str) -> bool {
 /// Fails closed (renders nothing) when the configured `content_type`
 /// contains CR/LF or other control characters; the offending value is never
 /// echoed into the error.
-fn render_fallback(cfg: &FallbackConfig) -> Result<Vec<u8>> {
+pub(crate) fn render_fallback(cfg: &FallbackConfig) -> Result<Vec<u8>> {
     if !fallback_content_type_is_valid(&cfg.content_type) {
         return Err(TurboError::system(
             "fallback content_type contains CR/LF or other control characters",

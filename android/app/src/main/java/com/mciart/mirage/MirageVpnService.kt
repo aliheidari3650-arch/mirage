@@ -110,19 +110,35 @@ class MirageVpnService : VpnService() {
     /** Kernel history note: superclass call must not dispatch to an override. */
     private fun protectSocketFromVpn(fd: Int): Boolean = super.protect(fd)
 
+    @Volatile private var stopSelfAfterDisconnect = false
+    private var registeredEstablishHandler: ((TunnelParams) -> Int)? = null
+    private var registeredStoppedHandler: (() -> Unit)? = null
+    private var registeredHostResolver: ((String) -> String?)? = null
+
     override fun onCreate() {
         super.onCreate()
         val controller = MirageApp.controller
-        controller.protector = socketProtector
-        controller.establishHandler = { params -> establishOnMainThread(params) }
-        controller.onTunnelStopped = {
+        val estHandler: (TunnelParams) -> Int = { params -> establishOnMainThread(params) }
+        val stopHandler: () -> Unit = {
             // A completed stop invalidates any in-flight establish (M1):
             // a PFD stored after this point by late main-thread work is
             // closed by its generation check instead of leaking a TUN.
             establishTracker.invalidateAll()
             closeTunPfd()
+            if (stopSelfAfterDisconnect) {
+                stopSelfAfterDisconnect = false
+                mainHandler.post { stopSelf() }
+            }
         }
-        controller.serviceHostResolver = { host -> resolveOnUnderlying(host) }
+        val hostResolver: (String) -> String? = { host -> resolveOnUnderlying(host) }
+        registeredEstablishHandler = estHandler
+        registeredStoppedHandler = stopHandler
+        registeredHostResolver = hostResolver
+
+        controller.protector = socketProtector
+        controller.establishHandler = estHandler
+        controller.onTunnelStopped = stopHandler
+        controller.serviceHostResolver = hostResolver
         observeStateForNotification()
         registerNetworkCallback()
     }
@@ -136,11 +152,15 @@ class MirageVpnService : VpnService() {
         val action = intent?.action
         when {
             action == ACTION_DISCONNECT -> {
+                stopSelfAfterDisconnect = true
                 MirageApp.controller.disconnect()
-                stopSelf()
             }
-            intent == null -> startLastProfile()
+            intent == null -> {
+                stopSelfAfterDisconnect = false
+                startLastProfile()
+            }
             else -> {
+                stopSelfAfterDisconnect = false
                 // Profile id only in the intent (never TOML/secrets, §9.1).
                 startProfile(profileId)
             }
@@ -150,13 +170,14 @@ class MirageVpnService : VpnService() {
 
     override fun onRevoke() {
         // Same §5.2 order as a user disconnect: stop → await → destroy →
-        // close PFD (controller invokes onTunnelStopped after destroy).
+        // close PFD → stopSelf() (driven by onTunnelStopped once native stops).
+        stopSelfAfterDisconnect = true
         MirageApp.controller.onRevoke()
-        stopSelf()
     }
 
     override fun onDestroy() {
         destroyed = true
+        stopSelfAfterDisconnect = false
         // No queued/late establish work may store a PFD after teardown.
         establishTracker.invalidateAll()
         pendingEstablishRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -165,11 +186,37 @@ class MirageVpnService : VpnService() {
         stateObserverJob?.cancel()
         unregisterNetworkCallback()
         mainHandler.removeCallbacks(networkDebounce)
-        MirageApp.controller.serviceHostResolver = null
-        // §5.2 order: the controller stops → awaits → destroys on the native
-        // executor; onTunnelStopped then closes the PFD. Do NOT close it
-        // here (that races Rust's dup()/reader on the still-live handle).
-        MirageApp.controller.disconnect()
+
+        // Detach only our own registered callbacks from the process singleton
+        // so we neither leak this Service instance nor clobber a newer instance.
+        val controller = MirageApp.controller
+        if (controller.protector === socketProtector) {
+            controller.protector = null
+        }
+        if (controller.establishHandler === registeredEstablishHandler) {
+            controller.establishHandler = null
+        }
+        if (controller.serviceHostResolver === registeredHostResolver) {
+            controller.serviceHostResolver = null
+        }
+        val wasActiveService = controller.onTunnelStopped === registeredStoppedHandler
+        if (wasActiveService) {
+            // Keep our PFD-closing callback until disconnect finishes, then clear it.
+            val myClose = {
+                establishTracker.invalidateAll()
+                closeTunPfd()
+                if (controller.onTunnelStopped === registeredStoppedHandler) {
+                    controller.onTunnelStopped = null
+                }
+            }
+            registeredStoppedHandler = myClose
+            controller.onTunnelStopped = myClose
+            controller.disconnect()
+        } else {
+            // Another service instance already took over the singleton; close our
+            // own PFD immediately so this destroyed instance cannot leak it.
+            closeTunPfd()
+        }
         super.onDestroy()
     }
 

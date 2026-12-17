@@ -243,7 +243,7 @@ impl<S> GrpcStream<S> {
                 Poll::Ready(Some(Ok(capacity))) => {
                     let n = capacity.min(remaining);
                     if n == 0 {
-                        return Poll::Pending;
+                        continue;
                     }
                     let chunk = self.outbuf.split_to(n);
                     if let Err(e) = self.send.send_data(chunk, false) {
@@ -253,6 +253,30 @@ impl<S> GrpcStream<S> {
                 }
             }
         }
+    }
+}
+
+/// Validates a gRPC Content-Type header value per the gRPC over HTTP/2 spec:
+/// exact `"application/grpc"`, or prefixed with `"application/grpc+"` or
+/// `"application/grpc;"` (case-insensitive, surrounding OWS trimmed).
+fn is_valid_grpc_content_type(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() < "application/grpc".len() {
+        return false;
+    }
+    let (prefix, rest) = trimmed.split_at("application/grpc".len());
+    if !prefix.eq_ignore_ascii_case("application/grpc") {
+        return false;
+    }
+    rest.is_empty() || rest.starts_with('+') || rest.starts_with(';')
+}
+
+/// Formats a host/authority for an HTTP URI, bracketing bare IPv6 literals.
+fn format_uri_authority(authority: &str) -> std::borrow::Cow<'_, str> {
+    if !authority.starts_with('[') && authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(format!("[{authority}]"))
+    } else {
+        std::borrow::Cow::Borrowed(authority)
     }
 }
 
@@ -299,7 +323,8 @@ where
             .await
             .map_err(|e| TurboError::system(format!("gRPC send request not ready: {e}")))?;
 
-        let uri = format!("https://{authority}{path}");
+        let formatted_authority = format_uri_authority(authority);
+        let uri = format!("https://{formatted_authority}{path}");
         let request = http::Request::builder()
             .method(http::Method::POST)
             .uri(uri)
@@ -321,11 +346,7 @@ where
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        if status != http::StatusCode::OK
-            || !content_type
-                .to_ascii_lowercase()
-                .starts_with("application/grpc")
-        {
+        if status != http::StatusCode::OK || !is_valid_grpc_content_type(content_type) {
             send.send_reset(h2::Reason::CANCEL);
             return Err(TurboError::system(format!(
                 "unexpected gRPC response: status {status}, content-type {content_type}"
@@ -452,15 +473,16 @@ where
         };
         let (request, mut respond) = accepted;
 
+        let method_ok = request.method() == http::Method::POST;
         let path_ok = request.uri().path() == expected_path;
         let content_type_ok = request
             .headers()
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .map(|value| value.to_ascii_lowercase().starts_with("application/grpc"))
+            .map(is_valid_grpc_content_type)
             .unwrap_or(false);
 
-        if path_ok && content_type_ok {
+        if method_ok && path_ok && content_type_ok {
             let response = http::Response::builder()
                 .status(http::StatusCode::OK)
                 .header(http::header::CONTENT_TYPE, "application/grpc")
