@@ -1,4 +1,12 @@
-# Turbo（开发测试中）
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/common/icon@2x.png">
+    <source media="(prefers-color-scheme: light)" srcset="resources/common/icon-light.png">
+    <img src="resources/common/icon@2x.png" alt="Turbo VPN Logo" width="168">
+  </picture>
+</p>
+
+# Turbo VPN（开发测试中）
 
 [English](README.md) | [فارسی](README.fa.md) | **简体中文**
 

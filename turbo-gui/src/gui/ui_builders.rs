@@ -2,12 +2,13 @@ use iced::alignment::Horizontal;
 use iced::highlighter::Theme as HighlighterTheme;
 use iced::widget::container::Style as ContainerStyle;
 use iced::widget::{
-    button as button_widget, container as container_widget, text_input as text_input_widget,
+    button as button_widget, container as container_widget, image as image_widget,
+    text_input as text_input_widget,
 };
 use iced::widget::{column, opaque, row, scrollable, space, stack, text, text_editor};
 use iced::{Alignment, Background, Color, Element, Font, Length};
 
-use super::app::TurboGui;
+use super::app::{TurboGui, APP_ICON_PNG};
 use super::styles::{
     ColorPalette, CustomButtonStyles, CustomContainerStyles, CustomTextInputStyle, Layout, Spacing,
     Typography,
@@ -228,9 +229,14 @@ impl TurboGui {
             )
         };
 
+        let brand_logo = image_widget(image_widget::Handle::from_bytes(APP_ICON_PNG))
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(32.0));
+
         let brand_header = column![
             row![
-                text("MIRAGE")
+                brand_logo,
+                text("TURBO")
                     .size(Typography::TITLE)
                     .color(ColorPalette::TEXT_PRIMARY)
                     .font(Font {
@@ -240,6 +246,7 @@ impl TurboGui {
                 space::horizontal(),
                 brand_badge,
             ]
+            .spacing(Spacing::SM)
             .align_y(Alignment::Center)
             .width(Length::Fill),
             text("Stealth Multi-Transport VPN")
@@ -985,23 +992,17 @@ impl TurboGui {
     /// Builds the modern welcome empty state when no configuration is selected.
     pub fn build_no_selection_content(&self) -> Element<'_, Message> {
         let mut contents: Vec<Element<'_, Message>> = vec![
-            container_widget(
-                text("MIRAGE")
-                    .size(28.0)
-                    .color(ColorPalette::ACCENT_CYAN)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    }),
-            )
-            .padding([Spacing::SM, Spacing::XL])
-            .style(|_theme| {
-                CustomContainerStyles::badge(ColorPalette::ACCENT_TINT, ColorPalette::ACCENT_CYAN)
-            })
-            .into(),
-            text("Select a Tunnel Profile")
+            image_widget(image_widget::Handle::from_bytes(APP_ICON_PNG))
+                .width(Length::Fixed(104.0))
+                .height(Length::Fixed(104.0))
+                .into(),
+            text("Turbo VPN")
                 .size(Typography::TITLE_LARGE)
                 .color(ColorPalette::TEXT_PRIMARY)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
                 .align_x(Horizontal::Center)
                 .width(Length::Fill)
                 .into(),

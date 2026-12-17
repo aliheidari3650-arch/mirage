@@ -91,6 +91,32 @@ async fn main() {
     }
 }
 
+const BANNER_ANSI: &str = include_str!("../../resources/banner.ansi");
+const BANNER_PLAIN: &str = include_str!("../../resources/banner.txt");
+
+/// Prints the Turbo Dragon brand banner to stderr on interactive server/client launch.
+fn print_banner(mode: &str) {
+    use std::io::IsTerminal;
+    if std::env::var_os("TURBO_NO_BANNER").is_some() {
+        return;
+    }
+    let use_color = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true);
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(if use_color {
+        BANNER_ANSI.as_bytes()
+    } else {
+        BANNER_PLAIN.as_bytes()
+    });
+    let _ = writeln!(
+        stderr,
+        "  Starting Turbo VPN v{} ({} mode)\n",
+        env!("CARGO_PKG_VERSION"),
+        mode
+    );
+}
+
 // ─── Client ──────────────────────────────────────────────────────────────────
 
 async fn run_client(
@@ -98,6 +124,7 @@ async fn run_client(
     env_prefix: String,
     default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
 ) -> Result<()> {
+    print_banner("client");
     let config = ClientConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;
@@ -148,6 +175,7 @@ async fn run_server(
     env_prefix: String,
     default_logger: &mut Option<tracing::subscriber::DefaultGuard>,
 ) -> Result<()> {
+    print_banner("server");
     let config = ServerConfig::from_path(&config_path, &env_prefix).map_err(|e| {
         turbo::TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
     })?;

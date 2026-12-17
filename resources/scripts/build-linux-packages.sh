@@ -9,6 +9,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ -t 1 && -z "${NO_COLOR:-}" && -f "resources/common/banner.ansi" ]]; then
+    cat "resources/common/banner.ansi"
+elif [[ -f "resources/common/banner.txt" ]]; then
+    cat "resources/common/banner.txt"
+fi
+
 SKIP_BUILD="${SKIP_BUILD:-0}"
 OUT_DIR="dist"
 VERSION=""

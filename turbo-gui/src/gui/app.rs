@@ -3,9 +3,8 @@ use iced::widget::container::Style as ContainerStyle;
 use iced::widget::{row, stack, text};
 use iced::{time, window, Background, Element, Length, Size, Subscription, Task, Theme};
 
-/// Application icon embedded at compile time (Windows only)
-#[cfg(target_os = "windows")]
-const APP_ICON: &[u8] = include_bytes!("../../resources/icon.ico");
+/// Application brand icon embedded at compile time (all desktop platforms)
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../resources/icon.png");
 
 use super::styles::{ColorPalette, Layout, Spacing};
 use std::collections::BTreeMap;
@@ -99,16 +98,13 @@ impl TurboGui {
         let default_size = Size::new(Layout::WINDOW_WIDTH, Layout::WINDOW_HEIGHT);
         let min_size = Size::new(Layout::MIN_WINDOW_WIDTH, Layout::MIN_WINDOW_HEIGHT);
 
-        #[cfg(target_os = "windows")]
-        let icon = match window::icon::from_file_data(APP_ICON, None) {
+        let icon = match window::icon::from_file_data(APP_ICON_PNG, None) {
             Ok(icon) => Some(icon),
             Err(e) => {
                 error!("Failed to load application icon: {:?}", e);
                 None
             }
         };
-        #[cfg(not(target_os = "windows"))]
-        let icon = None;
 
         window::Settings {
             min_size: Some(min_size),

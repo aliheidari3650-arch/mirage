@@ -114,34 +114,25 @@ struct ContentView: View {
                     Circle()
                         .fill(
                             RadialGradient(
-                                colors: [MiragePalette.accentCyan.opacity(0.25), .clear],
+                                colors: [Color(red: 0.85, green: 0.14, blue: 0.18).opacity(0.28), .clear],
                                 center: .center,
-                                startRadius: 8,
-                                endRadius: 68
+                                startRadius: 10,
+                                endRadius: 84
                             )
                         )
-                        .frame(width: 136, height: 136)
+                        .frame(width: 168, height: 168)
 
-                    Circle()
-                        .fill(MiragePalette.card)
-                        .frame(width: 84, height: 84)
-                        .overlay(
-                            Circle().stroke(MiragePalette.accentCyan.opacity(0.45), lineWidth: 1.5)
-                        )
-
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 36, weight: .semibold))
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [MiragePalette.accentCyan, MiragePalette.accentBlue],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                    Image("TurboLogo")
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 108, height: 108)
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
                 }
 
                 VStack(spacing: 8) {
-                    Text("Mirage VPN")
+                    Text("Turbo VPN")
                         .font(.title.bold())
                         .foregroundStyle(.white)
 
