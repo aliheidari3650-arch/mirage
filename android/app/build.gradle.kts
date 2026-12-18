@@ -43,10 +43,10 @@ android {
         applicationId = "com.mciart.mirage"
         minSdk = 26
         targetSdk = 34
-        // Workspace Cargo version is 0.1.0 (root Cargo.toml). CI may inject
+        // Workspace Cargo version is 0.1.1 (root Cargo.toml). CI may inject
         // -PmirageVersionCode=<run_number>.
-        versionCode = (project.findProperty("mirageVersionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("mirageVersionCode") as String?)?.toIntOrNull() ?: 2
+        versionName = "0.1.1"
 
         // Owner Q3: universal APK for GitHub sideload. All three ABIs are
         // built by cargo-ndk into src/main/jniLibs (gitignored .so files);
@@ -157,8 +157,17 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Offline QR code scanner (CameraX + ZXing core; zero Google Play Services dependency)
+    val cameraXVersion = "1.3.4"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

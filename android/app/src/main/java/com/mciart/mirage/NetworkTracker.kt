@@ -66,9 +66,10 @@ class UnderlyingNetworkTracker {
             current == key -> false
             else -> {
                 val currentValidated = validatedByKey[current] == true
-                // Only switch away from an already-validated network if the new
-                // network is itself validated (or if the current one isn't).
-                if (!validated && currentValidated) {
+                // During the initial registration burst, prefer an already-validated
+                // network over an unvalidated one. After initialisation, switching to
+                // a newly available underlying network restarts the tunnel.
+                if (!initialised && !validated && currentValidated) {
                     false
                 } else {
                     underlyingKey = key

@@ -57,8 +57,8 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         CODE_SIGN_ENTITLEMENTS: TurboApp.entitlements
         PRODUCT_NAME: Turbo
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "0.1.1"
+        CURRENT_PROJECT_VERSION: 2
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
         SDKROOT: auto
@@ -96,8 +96,8 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: TurboTunnel
         CODE_SIGN_ENTITLEMENTS: TurboTunnel.entitlements
         PRODUCT_NAME: TurboTunnel
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "0.1.1"
+        CURRENT_PROJECT_VERSION: 2
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
         SDKROOT: auto

@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 OUT_DIR="${OUT_DIR:-dist}"
 BUILD_TYPE="${BUILD_TYPE:-release}" # release or debug
 ANDROID_API="${ANDROID_API:-26}"
@@ -53,6 +53,8 @@ rm -f android/app/src/main/jniLibs/*/libtun_rs.so
 
 mkdir -p "$OUT_DIR"
 pushd android >/dev/null
+echo "==> Running Android JVM unit tests..."
+./gradlew --no-daemon testDebugUnitTest
 if [[ "$BUILD_TYPE" == "release" && ( -n "${ANDROID_KEYSTORE_PATH:-}" || -f keystore.properties ) ]]; then
     echo "==> Building signed Android Release APK + AAB..."
     ./gradlew --no-daemon assembleRelease bundleRelease

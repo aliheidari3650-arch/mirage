@@ -1,28 +1,25 @@
 package com.mciart.mirage.model
 
+import java.util.UUID
+
 /**
- * Structured profile ⇄ TOML generation (design §8.2).
+ * Structured profile ⇄ TOML generation for the Turbo Android client.
  *
- * This is the 7B minimal field set (name/host/port/username/password/secret/
- * pins/target SNI) with the data model already ready for the deferred 7C
- * sections and for per-app split tunnelling (owner Q8: [allowedApps] /
- * [disallowedApps] package lists, reserved here, applied by TunnelBuilder
- * behind API 29 for the allow-list; no UI yet).
+ * `toToml()` is a pure function unit-tested by snapshot. When optional advanced
+ * settings stay at their defaults, the generated TOML stays minimal and
+ * snapshot-identical. Rust `ClientConfig::validate` remains the final authority.
  *
- * `toToml()` is a pure function unit-tested by snapshot. The generated TOML
- * is handed to Rust `nativeCreate`, which is the single source of truth for
- * validity (`ClientConfig::validate`); Kotlin-side checks are UX fast-fail
- * mirrors only. The TOML contains raw secrets: it must never be logged,
- * stringified into errors/logs, or persisted in plaintext (see
- * [ProfileStore], Keystore-encrypted).
+ * Security: `toString()` redacts every secret (`password`, `secret`, `innerKey`,
+ * `jlsPassword`). Raw TOML must never be logged or persisted in plaintext.
  */
 data class ProfileFields(
+    val id: String = DEFAULT_ID,
     val name: String = "",
     val host: String = "",
     val port: Int = 443,
     val username: String = "",
     val password: String = "",
-    /** Camouflage secret (≥ 32 bytes when mirage mode + TLS transports). */
+    /** Camouflage secret (≥ 32 bytes when turbo/mirage mode + non-CDN TLS). */
     val secret: String = "",
     /** Server pins, public material (`sha256/<base64>` each). */
     val serverPins: List<String> = emptyList(),
@@ -30,19 +27,54 @@ data class ProfileFields(
     val mode: String = "mirage",
     /** Transport protocols in priority order, Rust spellings. */
     val protocols: List<String> = listOf("tcp"),
-    // Reserved for split tunnelling (owner Q8, deferred UI in 7C).
+    // Split tunnelling (owner Q8, applied by TunnelBuilder).
     val allowedApps: List<String> = emptyList(),
     val disallowedApps: List<String> = emptyList(),
+    // Advanced transport settings
+    val customSni: String = "",
+    val dualStack: Boolean = false,
+    val parallelConnections: Int = 1,
+    val tcpNodelay: Boolean = true,
+    val insecure: Boolean = false,
+    val portHoppingIntervalS: Int = 0,
+    val wsPath: String = "/ws",
+    val wsHost: String = "",
+    val wsCdn: Boolean = false,
+    val grpcPath: String = "/mirage.MirageTunnel/Stream",
+    val grpcAuthority: String = "",
+    val grpcCdn: Boolean = false,
+    // Camouflage QUIC/JLS & Inner Encryption
+    val jlsPassword: String = "",
+    val jlsIv: String = "",
+    val innerEncryption: Boolean = false,
+    val innerKey: String = "",
+    // Connection & multiplexing settings
+    val mtu: Int = 1280,
+    val maxLifetimeS: Int = 300,
+    val muxMode: String = "round_robin",
+    // Traffic obfuscation & shaping
+    val obfuscationEnabled: Boolean = true,
+    val tlsRecordPadding: Boolean = false,
+    val paddingMin: Int = 40,
+    val paddingMax: Int = 1200,
+    val paddingProbability: Double = 0.15,
+    val jitterMinMs: Int = 0,
+    val jitterMaxMs: Int = 0,
+    // Custom network routes & DNS (empty = full tunnel / Rust defaults)
+    val routes: List<String> = emptyList(),
+    val excludedRoutes: List<String> = emptyList(),
+    val dnsServers: List<String> = emptyList(),
+    // Log verbosity ("error", "warn", "info", "debug")
+    val logLevel: String = "info",
 ) {
     /**
-     * Redacted `toString` (gate note N8): the data-class default would
-     * print password/secret. Pins are public; secrets never appear.
+     * Redacted `toString`: never prints passwords, camouflage secrets, inner keys,
+     * or JLS passwords.
      */
     override fun toString(): String =
-        "ProfileFields(name=$name, host=$host, port=$port, username=$username, " +
-            "password=<redacted>, secret=<redacted>, serverPins=$serverPins, " +
-            "targetSni=$targetSni, mode=$mode, protocols=$protocols)"
-
+        "ProfileFields(id=$id, name=$name, host=$host, port=$port, username=$username, " +
+            "password=<redacted>, secret=<redacted>, innerKey=<redacted>, jlsPassword=<redacted>, " +
+            "serverPins=$serverPins, targetSni=$targetSni, mode=$mode, protocols=$protocols)"
 
     /** Kotlin fast-fail mirror of the Rust rules; returns an error or null. */
     fun fastFailError(): String? {
@@ -51,15 +83,49 @@ data class ProfileFields(
         if (username.isBlank()) return "Username is required"
         if (password.isEmpty()) return "Password is required"
         if (protocols.isEmpty()) return "At least one transport protocol is required"
-        val pinned = protocols.any { it.lowercase() in setOf("tcp", "websocket", "grpc") }
+        if (parallelConnections !in 1..4) return "Parallel connections must be between 1 and 4"
+        if (mtu !in 1280..65535) return "MTU must be between 1280 and 65535"
+        if (portHoppingIntervalS < 0) return "Port hopping interval cannot be negative"
+        if (maxLifetimeS < 0) return "Connection max lifetime cannot be negative"
+        if (paddingMin < 0 || paddingMax < paddingMin) {
+            return "Padding max must be greater than or equal to padding min"
+        }
+        if (jitterMinMs < 0 || jitterMaxMs < jitterMinMs) {
+            return "Jitter max must be greater than or equal to jitter min"
+        }
+
+        val lowerProtos = protocols.map { it.lowercase() }
+        if ("websocket" in lowerProtos && wsCdn && wsHost.isBlank()) {
+            return "WebSocket CDN mode requires a CDN Host header"
+        }
+        if ("grpc" in lowerProtos && grpcCdn && grpcAuthority.isBlank()) {
+            return "gRPC CDN mode requires a CDN Authority"
+        }
+
+        val needsPinnedCamouflage = lowerProtos.any { proto ->
+            when (proto) {
+                "tcp" -> true
+                "websocket" -> !wsCdn
+                "grpc" -> !grpcCdn
+                else -> false
+            }
+        }
         val isCamouflageActive =
             mode.equals("turbo", ignoreCase = true) || mode.equals("mirage", ignoreCase = true)
-        if (pinned && isCamouflageActive) {
+        if (needsPinnedCamouflage && isCamouflageActive && !insecure) {
             if (secret.isEmpty()) return "Camouflage secret is required"
             if (secret.toByteArray(Charsets.UTF_8).size < 32) {
                 return "Camouflage secret must be at least 32 bytes"
             }
             if (serverPins.isEmpty()) return "At least one server pin is required"
+        } else if (needsPinnedCamouflage && isCamouflageActive && insecure) {
+            if (secret.isEmpty()) return "Camouflage secret is required"
+            if (secret.toByteArray(Charsets.UTF_8).size < 32) {
+                return "Camouflage secret must be at least 32 bytes"
+            }
+        }
+        if (innerEncryption && innerKey.toByteArray(Charsets.UTF_8).size < 32) {
+            return "Inner encryption key must be at least 32 bytes"
         }
         for (pin in serverPins) {
             if (!isValidPin(pin)) return "A server pin has an invalid format"
@@ -68,6 +134,10 @@ data class ProfileFields(
     }
 
     companion object {
+        const val DEFAULT_ID = "primary"
+
+        fun newId(): String = UUID.randomUUID().toString()
+
         /**
          * Mirror of Rust `parse_pin`: `sha256/` + 44-char standard base64
          * decoding to 32 bytes. Never echoes the entry in errors.
@@ -85,6 +155,19 @@ data class ProfileFields(
     }
 }
 
+/** Multi-profile collection persisted encrypted inside `profiles.enc`. */
+data class ProfileCollection(
+    val activeId: String = ProfileFields.DEFAULT_ID,
+    val profiles: List<ProfileFields> = emptyList(),
+) {
+    fun activeProfile(): ProfileFields? =
+        profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
+
+    fun findById(id: String?): ProfileFields? =
+        if (id.isNullOrBlank()) activeProfile()
+        else profiles.firstOrNull { it.id == id } ?: activeProfile()
+}
+
 /** Escapes a string for a TOML basic string (`"..."`). */
 internal fun tomlBasicString(value: String): String {
     val out = StringBuilder(value.length + 2)
@@ -96,7 +179,7 @@ internal fun tomlBasicString(value: String): String {
             '\b' -> out.append("\\b")
             '\t' -> out.append("\\t")
             '\n' -> out.append("\\n")
-            '' -> out.append("\\f")
+            '\u000C' -> out.append("\\f")
             '\r' -> out.append("\\r")
             else -> {
                 if (ch.code < 0x20 || ch.code == 0x7F) {
@@ -113,9 +196,6 @@ internal fun tomlBasicString(value: String): String {
 
 /**
  * True when [value] (brackets optional) is an IPv4 or IPv6 literal.
- * IPv6 groups must be 1–4 hex chars, with a dotted-quad IPv4 tail allowed
- * only as the final group — so a `host:port` made of hex-ish labels
- * (`dead.beef.cafe:443`) is NOT misclassified (gate note M7).
  */
 internal fun isIpLiteral(value: String): Boolean {
     val bare = value.trim().removeSurrounding("[", "]")
@@ -160,24 +240,16 @@ internal fun bracketIfV6(host: String): String =
 internal fun bareHost(host: String): String = host.trim().removeSurrounding("[", "]")
 
 /**
- * Generates the exact TOML `nativeCreate` consumes for [fields].
- * Output order is fixed (snapshot-tested). Secrets appear only inside the
- * quoted string values, exactly as Rust expects.
- *
- * [resolvedHost] (gate fix item 6): when the server hostname was already
- * resolved through the underlying physical network (bypassing any
- * established TUN, so backoff/reconnect never needs DNS through a dead
- * tunnel), pass the resulting IP literal here. The TOML then carries
- * the literal as `server.host` (IPv6 bracketed) plus
- * `transport.sni = <original hostname>` so TLS/SNI and WS/gRPC authority
- * stay correct; camouflage mode keeps using `target_sni` (Rust
- * `resolve_sni` prefers `transport.sni`, camouflage trust overrides
- * with the target). With no [resolvedHost] the TOML is unchanged.
+ * Generates the exact TOML `nativeCreate` consumes for [ProfileFields].
+ * Default values are omitted so minimal configs stay compact and snapshot-compatible.
  */
 fun ProfileFields.toToml(resolvedHost: String? = null): String {
     val useResolved = !resolvedHost.isNullOrBlank() && !isIpLiteral(host) &&
         resolvedHost.trim() != bareHost(host)
     val effectiveHost = if (useResolved) bracketIfV6(resolvedHost!!.trim()) else host
+    val effectiveSni = customSni.trim().ifEmpty { if (useResolved) bareHost(host) else "" }
+    val lowerProtos = protocols.map { it.lowercase() }
+
     val lines = mutableListOf<String>()
     lines += "[server]"
     lines += "host = ${tomlBasicString(effectiveHost)}"
@@ -189,8 +261,45 @@ fun ProfileFields.toToml(resolvedHost: String? = null): String {
     lines += ""
     lines += "[transport]"
     lines += "protocols = [${protocols.joinToString(", ") { tomlBasicString(it) }}]"
-    if (useResolved) {
-        lines += "sni = ${tomlBasicString(bareHost(host))}"
+    if (effectiveSni.isNotEmpty()) {
+        lines += "sni = ${tomlBasicString(effectiveSni)}"
+    }
+    if (parallelConnections != 1) {
+        lines += "parallel_connections = $parallelConnections"
+    }
+    if (dualStack) {
+        lines += "dual_stack = true"
+    }
+    if (insecure) {
+        lines += "insecure = true"
+    }
+    if (!tcpNodelay) {
+        lines += "tcp_nodelay = false"
+    }
+    if (portHoppingIntervalS > 0) {
+        lines += "port_hopping_interval_s = $portHoppingIntervalS"
+    }
+    if ("websocket" in lowerProtos && (wsPath != "/ws" || wsHost.isNotBlank() || wsCdn)) {
+        lines += ""
+        lines += "[transport.websocket]"
+        lines += "path = ${tomlBasicString(wsPath.ifBlank { "/ws" })}"
+        if (wsHost.isNotBlank()) {
+            lines += "host = ${tomlBasicString(wsHost.trim())}"
+        }
+        if (wsCdn) {
+            lines += "cdn = true"
+        }
+    }
+    if ("grpc" in lowerProtos && (grpcPath != "/mirage.MirageTunnel/Stream" || grpcAuthority.isNotBlank() || grpcCdn)) {
+        lines += ""
+        lines += "[transport.grpc]"
+        lines += "path = ${tomlBasicString(grpcPath.ifBlank { "/mirage.MirageTunnel/Stream" })}"
+        if (grpcAuthority.isNotBlank()) {
+            lines += "authority = ${tomlBasicString(grpcAuthority.trim())}"
+        }
+        if (grpcCdn) {
+            lines += "cdn = true"
+        }
     }
     lines += ""
     lines += "[camouflage]"
@@ -202,12 +311,65 @@ fun ProfileFields.toToml(resolvedHost: String? = null): String {
     if (serverPins.isNotEmpty()) {
         lines += "server_pins = [${serverPins.joinToString(", ") { tomlBasicString(it) }}]"
     }
+    if (jlsPassword.isNotEmpty()) {
+        lines += "jls_password = ${tomlBasicString(jlsPassword)}"
+    }
+    if (jlsIv.isNotEmpty()) {
+        lines += "jls_iv = ${tomlBasicString(jlsIv)}"
+    }
+    if (innerKey.isNotEmpty()) {
+        lines += "inner_key = ${tomlBasicString(innerKey)}"
+    }
+
+    val hasCustomConnection = mtu != 1280 || maxLifetimeS != 300 || muxMode != "round_robin"
+    if (hasCustomConnection) {
+        lines += ""
+        lines += "[connection]"
+        if (mtu != 1280) lines += "mtu = $mtu"
+        if (maxLifetimeS != 300) lines += "max_lifetime_s = $maxLifetimeS"
+        if (muxMode != "round_robin") lines += "mux_mode = ${tomlBasicString(muxMode)}"
+    }
+
+    val hasCustomObfuscation = !obfuscationEnabled || tlsRecordPadding || innerEncryption ||
+        paddingMin != 40 || paddingMax != 1200 || kotlin.math.abs(paddingProbability - 0.15) > 1e-6 ||
+        jitterMinMs != 0 || jitterMaxMs != 0
+    if (hasCustomObfuscation) {
+        lines += ""
+        lines += "[obfuscation]"
+        lines += "enabled = $obfuscationEnabled"
+        if (kotlin.math.abs(paddingProbability - 0.15) > 1e-6) {
+            lines += "padding_probability = $paddingProbability"
+        }
+        if (paddingMin != 40) lines += "padding_min = $paddingMin"
+        if (paddingMax != 1200) lines += "padding_max = $paddingMax"
+        if (jitterMinMs != 0) lines += "jitter_min_ms = $jitterMinMs"
+        if (jitterMaxMs != 0) lines += "jitter_max_ms = $jitterMaxMs"
+        if (tlsRecordPadding) lines += "tls_record_padding = true"
+        if (innerEncryption) lines += "inner_encryption = true"
+    }
+
+    val hasCustomNetwork = routes.isNotEmpty() || excludedRoutes.isNotEmpty() || dnsServers.isNotEmpty()
+    if (hasCustomNetwork) {
+        lines += ""
+        lines += "[network]"
+        if (routes.isNotEmpty()) {
+            lines += "routes = [${routes.joinToString(", ") { tomlBasicString(it) }}]"
+        }
+        if (excludedRoutes.isNotEmpty()) {
+            lines += "excluded_routes = [${excludedRoutes.joinToString(", ") { tomlBasicString(it) }}]"
+        }
+        if (dnsServers.isNotEmpty()) {
+            lines += "dns_servers = [${dnsServers.joinToString(", ") { tomlBasicString(it) }}]"
+        }
+    }
+
     lines += ""
     lines += "[log]"
-    lines += "level = \"info\""
+    val effectiveLog = logLevel.lowercase().takeIf { it in setOf("error", "warn", "info", "debug") } ?: "info"
+    lines += "level = ${tomlBasicString(effectiveLog)}"
     lines += ""
     return lines.joinToString("\n")
 }
 
 /** Profile name used for the session/notification (non-secret). */
-fun ProfileFields.displayName(): String = name.ifBlank { host.ifBlank { "Mirage" } }
+fun ProfileFields.displayName(): String = name.ifBlank { host.ifBlank { "Turbo" } }
