@@ -214,4 +214,150 @@ class ProfileTomlTest {
         }
         assertTrue(failed)
     }
+
+    @Test
+    fun `config importer parses panel turbo uri including ipv6 inner_key and paths`() {
+        val pin = "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="
+        val sec = "a".repeat(64)
+        val inner = "b".repeat(64)
+        val uri = "turbo://alice:p%40ss%20word@[2001:db8::1]:8443" +
+            "?mode=turbo&sni=www.microsoft.com&proto=udp,websocket,grpc,tcp" +
+            "&pin=sha256%2FXmvsYiZOv%2Bw4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA%3D" +
+            "&secret=$sec&inner_key=$inner&ws_path=%2Fcustom-ws&grpc_path=%2Fmy.Svc%2FStream#Home%20Node"
+        val parsed = com.mciart.mirage.model.ConfigImporter.importText(uri)
+        assertEquals("Home Node", parsed.name)
+        assertEquals("2001:db8::1", parsed.host)
+        assertEquals(8443, parsed.port)
+        assertEquals("alice", parsed.username)
+        assertEquals("p@ss word", parsed.password)
+        assertEquals("turbo", parsed.mode)
+        assertEquals("www.microsoft.com", parsed.targetSni)
+        assertEquals(listOf("udp", "websocket", "grpc", "tcp"), parsed.protocols)
+        assertEquals(listOf(pin), parsed.serverPins)
+        assertEquals(sec, parsed.secret)
+        assertTrue(parsed.innerEncryption)
+        assertEquals(inner, parsed.innerKey)
+        assertEquals("/custom-ws", parsed.wsPath)
+        assertEquals("/my.Svc/Stream", parsed.grpcPath)
+
+        // Round-trip back to turbo:// URI and re-parse
+        val reEncoded = com.mciart.mirage.model.ConfigImporter.toTurboUri(parsed)
+        val reparsed = com.mciart.mirage.model.ConfigImporter.parseTurboUri(reEncoded)
+        assertEquals(parsed.host, reparsed.host)
+        assertEquals(parsed.port, reparsed.port)
+        assertEquals(parsed.username, reparsed.username)
+        assertEquals(parsed.password, reparsed.password)
+        assertEquals(parsed.serverPins, reparsed.serverPins)
+        assertEquals(parsed.innerKey, reparsed.innerKey)
+    }
+
+    @Test
+    fun `config importer parses full multi-section client toml and round-trips switches`() {
+        val rawToml = """
+            [server]
+            host = "edge.example.org"
+            port = 443
+
+            [authentication]
+            username = "bob"
+            password = "secret-password"
+
+            [transport]
+            protocols = ["websocket", "tcp"]
+            parallel_connections = 3
+            dual_stack = true
+            tcp_nodelay = false
+            port_hopping_interval_s = 45
+
+            [transport.websocket]
+            path = "/cdn-ws"
+            host = "cdn.example.org"
+            cdn = true
+
+            [camouflage]
+            mode = "turbo"
+            target_sni = "www.apple.com"
+            secret = "${"k".repeat(64)}"
+            server_pins = [
+                "sha256/XmvsYiZOv+w4BAaoyjjjrldVOdWlJwiO5LW5JbKvXGA="
+            ]
+            inner_key = "${"i".repeat(64)}"
+
+            [connection]
+            mtu = 1400
+            max_lifetime_s = 600
+            mux_mode = "active_standby"
+
+            [obfuscation]
+            enabled = true
+            tls_record_padding = true
+            padding_min = 64
+            padding_max = 900
+            jitter_min_ms = 5
+            jitter_max_ms = 20
+            inner_encryption = true
+
+            [network]
+            routes = ["0.0.0.0/0", "::/0"]
+            excluded_routes = ["192.168.0.0/16"]
+            dns_servers = ["1.1.1.1", "8.8.8.8"]
+
+            [log]
+            level = "debug"
+        """.trimIndent()
+
+        val parsed = com.mciart.mirage.model.ConfigImporter.importText(rawToml, fallbackName = "Edge")
+        assertEquals("Edge", parsed.name)
+        assertEquals("edge.example.org", parsed.host)
+        assertEquals(3, parsed.parallelConnections)
+        assertTrue(parsed.dualStack)
+        assertFalse(parsed.tcpNodelay)
+        assertEquals(45, parsed.portHoppingIntervalS)
+        assertTrue(parsed.wsCdn)
+        assertEquals("cdn.example.org", parsed.wsHost)
+        assertEquals("/cdn-ws", parsed.wsPath)
+        assertTrue(parsed.innerEncryption)
+        assertEquals(1400, parsed.mtu)
+        assertEquals(600, parsed.maxLifetimeS)
+        assertEquals("active_standby", parsed.muxMode)
+        assertTrue(parsed.tlsRecordPadding)
+        assertEquals(listOf("192.168.0.0/16"), parsed.excludedRoutes)
+        assertEquals(listOf("1.1.1.1", "8.8.8.8"), parsed.dnsServers)
+        assertEquals("debug", parsed.logLevel)
+        assertEquals(null, parsed.fastFailError())
+
+        val generated = parsed.toToml()
+        assertTrue(generated.contains("dual_stack = true"))
+        assertTrue(generated.contains("parallel_connections = 3"))
+        assertTrue(generated.contains("inner_encryption = true"))
+        assertTrue(generated.contains("tls_record_padding = true"))
+        assertTrue(generated.contains("[transport.websocket]"))
+        assertTrue(generated.contains("cdn = true"))
+        assertTrue(generated.contains("mtu = 1400"))
+    }
+
+    @Test
+    fun `profile collection json upgrades legacy v1 and round-trips multi-profile v2`() {
+        val legacyJson = ProfileJson.encode(sample)
+        val upgraded = ProfileJson.decodeCollection(legacyJson)
+        assertEquals(1, upgraded.profiles.size)
+        assertEquals(sample.id, upgraded.activeId)
+        assertEquals(sample, upgraded.activeProfile())
+
+        val second = sample.copy(
+            id = "node-2",
+            name = "Frankfurt",
+            host = "de.example.com",
+            dualStack = true,
+            innerEncryption = true,
+            innerKey = "z".repeat(64),
+            disallowedApps = listOf("com.bank.app")
+        )
+        val col = com.mciart.mirage.model.ProfileCollection(
+            activeId = "node-2",
+            profiles = listOf(sample, second)
+        )
+        val decoded = ProfileJson.decodeCollection(ProfileJson.encodeCollection(col))
+        assertEquals(col, decoded)
+    }
 }

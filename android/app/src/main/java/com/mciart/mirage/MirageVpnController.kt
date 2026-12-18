@@ -606,6 +606,14 @@ class MirageVpnController(
         metricsTimer = null
     }
 
+    /** Clears the in-memory UI log ring buffer. */
+    fun clearLogs() {
+        synchronized(lock) {
+            logRing.clear()
+            _logs.value = emptyList()
+        }
+    }
+
     private fun appendLog(level: String, message: String) {
         synchronized(lock) {
             while (logRing.size >= LOG_CAPACITY) logRing.pollFirst()

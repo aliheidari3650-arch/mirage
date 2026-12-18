@@ -105,9 +105,10 @@ object KeystoreKeyProvider {
 }
 
 /**
- * Minimal (7B) single-profile store: one encrypted profile in
- * `filesDir/profiles.enc`. The format is ready for the multi-profile 7C
- * store. All methods do file IO — call off the main thread.
+ * Multi-profile encrypted store in `filesDir/profiles.enc`.
+ *
+ * Transparently upgrades legacy v1 single-profile blobs into a [ProfileCollection].
+ * All writes are atomic (temp file + fsync + rename). Call off the main thread.
  */
 class ProfileStore(
     private val file: File,
@@ -115,38 +116,83 @@ class ProfileStore(
 ) {
     constructor(dir: File) : this(File(dir, "profiles.enc"), { KeystoreKeyProvider.getKey() })
 
-    /**
-     * Persists [profile] encrypted. Never logs contents. The write is
-     * atomic (temp file + fsync + rename) so a crash mid-write cannot
-     * truncate the only copy of the profile (gate note N11).
-     */
-    fun save(profile: ProfileFields) {
-        val json = ProfileJson.encode(profile).toByteArray(Charsets.UTF_8)
+    /** Atomically persists the full encrypted [ProfileCollection]. Never logs contents. */
+    fun saveCollection(collection: ProfileCollection) {
+        val json = ProfileJson.encodeCollection(collection).toByteArray(Charsets.UTF_8)
         val encrypted = AesGcm.encrypt(keyProvider(), json)
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeBytes(encrypted)
         java.io.RandomAccessFile(tmp, "rw").channel.use { it.force(true) }
         if (!tmp.renameTo(file)) {
-            // renameTo can fail across filesystems; fall back to a copy so
-            // saving never silently loses the profile, then drop the temp.
             file.writeBytes(encrypted)
             tmp.delete()
         }
     }
 
-    /** Loads the stored profile, or null if none / unreadable. */
-    fun load(): ProfileFields? {
-        if (!file.exists()) return null
+    /** Loads the encrypted multi-profile collection, or an empty collection if absent/unreadable. */
+    fun loadCollection(): ProfileCollection {
+        if (!file.exists()) return ProfileCollection()
         return try {
             val plain = AesGcm.decrypt(keyProvider(), file.readBytes())
-            ProfileJson.decode(String(plain, Charsets.UTF_8))
-        } catch (e: Exception) {
-            // Corrupt blob / key mismatch: behave as "no profile" rather than
-            // crashing; the UI then starts from an empty draft.
-            null
+            ProfileJson.decodeCollection(String(plain, Charsets.UTF_8))
+        } catch (_: Exception) {
+            ProfileCollection()
         }
     }
+
+    /** Inserts or replaces [profile] by `id`, optionally making it active, and persists atomically. */
+    fun upsert(profile: ProfileFields, select: Boolean = true): ProfileCollection {
+        val existing = loadCollection()
+        val idx = existing.profiles.indexOfFirst { it.id == profile.id }
+        val updatedList = if (idx >= 0) {
+            existing.profiles.toMutableList().apply { set(idx, profile) }
+        } else {
+            existing.profiles + profile
+        }
+        val activeId = if (select || existing.profiles.isEmpty()) profile.id else existing.activeId
+        val next = ProfileCollection(activeId = activeId, profiles = updatedList)
+        saveCollection(next)
+        return next
+    }
+
+    /** Deletes profile [id] and selects the first remaining profile if needed. */
+    fun deleteProfile(id: String): ProfileCollection {
+        val existing = loadCollection()
+        val remaining = existing.profiles.filterNot { it.id == id }
+        val nextActive = if (existing.activeId == id) {
+            remaining.firstOrNull()?.id ?: ProfileFields.DEFAULT_ID
+        } else {
+            existing.activeId
+        }
+        val next = ProfileCollection(activeId = nextActive, profiles = remaining)
+        if (remaining.isEmpty()) {
+            delete()
+        } else {
+            saveCollection(next)
+        }
+        return next
+    }
+
+    /** Marks [id] as the active profile for Connect & Always-On VPN restarts. */
+    fun setActive(id: String): ProfileCollection {
+        val existing = loadCollection()
+        if (existing.profiles.none { it.id == id }) return existing
+        val next = existing.copy(activeId = id)
+        saveCollection(next)
+        return next
+    }
+
+    /** Back-compat single-profile upsert & select. */
+    fun save(profile: ProfileFields) {
+        upsert(profile, select = true)
+    }
+
+    /** Loads the active profile, or null if none exist. */
+    fun load(): ProfileFields? = loadCollection().activeProfile()
+
+    /** Loads a specific profile by [id], falling back to the active profile. */
+    fun loadById(id: String?): ProfileFields? = loadCollection().findById(id)
 
     fun delete() {
         if (file.exists()) file.delete()

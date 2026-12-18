@@ -53,6 +53,8 @@ rm -f android/app/src/main/jniLibs/*/libtun_rs.so
 
 mkdir -p "$OUT_DIR"
 pushd android >/dev/null
+echo "==> Running Android JVM unit tests..."
+./gradlew --no-daemon testDebugUnitTest
 if [[ "$BUILD_TYPE" == "release" && ( -n "${ANDROID_KEYSTORE_PATH:-}" || -f keystore.properties ) ]]; then
     echo "==> Building signed Android Release APK + AAB..."
     ./gradlew --no-daemon assembleRelease bundleRelease

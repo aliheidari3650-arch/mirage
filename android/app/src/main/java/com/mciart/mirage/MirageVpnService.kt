@@ -377,11 +377,9 @@ class MirageVpnService : VpnService() {
     }
 
     private fun startProfile(profileId: String?) {
-        // 7B stores a single profile; the id extra is accepted for the 7C
-        // multi-profile store and currently selects that stored profile.
-        if (!startForegroundNotification("Mirage", "Connecting…")) return
+        if (!startForegroundNotification("Turbo", "Connecting…")) return
         serviceScope.launch {
-            val profile = ProfileStore(filesDir).load()
+            val profile = ProfileStore(filesDir).loadById(profileId)
             if (destroyed) return@launch
             if (profile == null) {
                 Log.w(TAG, "start requested (id=$profileId) but no stored profile")
