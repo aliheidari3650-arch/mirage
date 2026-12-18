@@ -43,10 +43,10 @@ android {
         applicationId = "com.mciart.mirage"
         minSdk = 26
         targetSdk = 34
-        // Workspace Cargo version is 0.1.0 (root Cargo.toml). CI may inject
+        // Workspace Cargo version is 0.1.1 (root Cargo.toml). CI may inject
         // -PmirageVersionCode=<run_number>.
-        versionCode = (project.findProperty("mirageVersionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("mirageVersionCode") as String?)?.toIntOrNull() ?: 2
+        versionName = "0.1.1"
 
         // Owner Q3: universal APK for GitHub sideload. All three ABIs are
         // built by cargo-ndk into src/main/jniLibs (gitignored .so files);

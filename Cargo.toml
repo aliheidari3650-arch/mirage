@@ -3,7 +3,7 @@ members = ["turbo", "turbo-gui", "turbo-ffi", "turbo-tests"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 authors = ["mciart"]
 license = "AGPL-3.0-or-later"
 edition = "2021"
@@ -14,7 +14,7 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 # Internal crates
-turbo-vpn = { path = "turbo", version = "0.1.0" }
+turbo-vpn = { path = "turbo", version = "0.1.1" }
 
 
 # BoringSSL TLS (Chrome fingerprint)

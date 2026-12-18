@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 MARKETING_VER="${VERSION#v}"
 MARKETING_VER="${MARKETING_VER%%-*}"
 OUT_DIR="${OUT_DIR:-dist}"

@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 OUT_DIR="${OUT_DIR:-dist}"
 BUILD_TYPE="${BUILD_TYPE:-release}" # release or debug
 ANDROID_API="${ANDROID_API:-26}"
