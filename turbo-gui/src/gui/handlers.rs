@@ -43,7 +43,7 @@ fn safe_load_error(err: turbo::error::TurboError) -> String {
 /// config so the details view can still show its fields next to the exact
 /// error message. All displayed/logged texts are rendered through
 /// `user_safe_config_error` and never echo source text or secret values.
-fn load_entry_config(entry: &mut ConfigEntry, validate: bool) {
+pub(super) fn load_entry_config(entry: &mut ConfigEntry, validate: bool) {
     match load_config(&entry.config.path) {
         Ok(cfg) => {
             let validation_error = if validate { cfg.validate().err() } else { None };
@@ -966,15 +966,31 @@ impl TurboGui {
     /// The daemon is now connected via IPC and starting the VPN connection.
     pub fn handle_connected_instance(
         &mut self,
-        instance: TurboInstance,
+        mut instance: TurboInstance,
         metrics: Option<ConnectionMetrics>,
     ) -> Task<Message> {
         let name = instance.name.clone();
 
         let Some(entry) = self.configs.get_mut(&name) else {
-            warn!("Config {} not found for connected instance", name);
-            return Task::none();
+            warn!("Config {} not found for connected instance; stopping", name);
+            return Task::future(async move {
+                let _ = instance.stop().await;
+                Message::System(SystemMsg::Noop)
+            });
         };
+
+        // If the user already cancelled while the daemon was still spawning,
+        // stop the late-arriving daemon immediately instead of resurrecting it.
+        if !matches!(entry.state, ConfigState::Connecting { .. }) {
+            info!(
+                "Ignoring late connected instance for {} (state is {:?}); stopping daemon",
+                name, entry.state
+            );
+            return Task::future(async move {
+                let _ = instance.stop().await;
+                Message::System(SystemMsg::Noop)
+            });
+        }
 
         // If we have metrics, go straight to Connected
         // Otherwise, update Connecting state with the instance
@@ -983,7 +999,6 @@ impl TurboGui {
             entry.state = ConfigState::Connected { instance, metrics };
         } else {
             info!("Instance {} daemon started, VPN connecting", name);
-            // Preserve the original started_at if we're already in Connecting state
             let started_at = match &entry.state {
                 ConfigState::Connecting { started_at, .. } => *started_at,
                 _ => Instant::now(),
@@ -1070,18 +1085,21 @@ impl TurboGui {
     }
 
     /// Handles a failed connection attempt.
-    /// Transitions: Connecting -> Error
+    /// Transitions: Connecting -> Error (ignored if already cancelled to Idle)
     pub fn handle_connect_failed(&mut self, config_name: String, error: GuiError) -> Task<Message> {
         info!("Connection failed for {}: {}", config_name, error);
         if let Some(entry) = self.configs.get_mut(&config_name) {
-            entry.state = ConfigState::Error { error };
+            if matches!(entry.state, ConfigState::Connecting { .. }) {
+                entry.state = ConfigState::Error { error };
+            }
         }
         Task::none()
     }
 
     // ========== Window Lifecycle Handlers ==========
 
-    /// Handles window closed event - shuts down all connections and exits.
+    /// Handles window closed event - shuts down all connected and connecting
+    /// daemons cleanly before exiting.
     pub fn handle_window_closed(&mut self, _window_id: iced::window::Id) -> Task<Message> {
         info!("Window closed, shutting down application");
 
@@ -1089,18 +1107,24 @@ impl TurboGui {
             .configs
             .iter_mut()
             .filter_map(|(name, entry)| {
-                if let ConfigState::Connected { instance, .. } = &entry.state {
+                let maybe_instance = match &entry.state {
+                    ConfigState::Connected { instance, .. } => Some(instance),
+                    ConfigState::Connecting {
+                        instance: Some(instance),
+                        ..
+                    } => Some(instance),
+                    _ => None,
+                };
+                maybe_instance.map(|instance| {
                     let name = name.clone();
                     let mut instance = instance.clone();
-                    Some(Task::future(async move {
+                    Task::future(async move {
                         if let Err(e) = instance.stop().await {
                             error!("Failed to stop instance {}: {}", name, e);
                         }
                         Message::Instance(InstanceMsg::Disconnected)
-                    }))
-                } else {
-                    None
-                }
+                    })
+                })
             })
             .collect();
 

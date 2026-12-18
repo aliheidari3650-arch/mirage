@@ -4,7 +4,7 @@ import SwiftUI
 struct TunnelListView: View {
     @Environment(TunnelStore.self) private var store
     @Environment(VPNManager.self) private var vpn
-    @Binding var selectedTunnel: TunnelConfig?
+    @Binding var selectedTunnelID: UUID?
     var onImport: () -> Void
 
     @State private var renamingTunnel: TunnelConfig?
@@ -13,75 +13,30 @@ struct TunnelListView: View {
     @State private var tunnelToDelete: TunnelConfig?
 
     var body: some View {
-        List(selection: $selectedTunnel) {
-            Section {
-                ForEach(store.tunnels) { tunnel in
-                    TunnelRow(
-                        tunnel: tunnel,
-                        isConnected: vpn.connectedTunnelID == tunnel.id && vpn.isConnected,
-                        isConnecting: vpn.connectedTunnelID == tunnel.id && vpn.isConnecting
-                    )
-                    .tag(tunnel)
-                    .contextMenu {
-                        Button("Rename…") {
-                            renameText = tunnel.name
-                            renamingTunnel = tunnel
-                        }
-                        Divider()
-                        Button("Delete", role: .destructive) {
-                            tunnelToDelete = tunnel
-                            showDeleteConfirm = true
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            tunnelToDelete = tunnel
-                            showDeleteConfirm = true
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                }
-                .onDelete { offsets in
-                    for i in offsets {
-                        let tunnel = store.tunnels[i]
-                        if tunnel.id == vpn.connectedTunnelID {
-                            vpn.disconnect()
-                        }
-                        vpn.removeVPNProfile(for: tunnel)
-                    }
-                    store.remove(at: offsets)
-                    if !store.tunnels.contains(where: { $0.id == selectedTunnel?.id }) {
-                        selectedTunnel = store.tunnels.first
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("LOCATIONS")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(store.tunnels.count)")
-                        .font(.caption2.monospacedDigit())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(MiragePalette.control, in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
         #if os(macOS)
+        List(selection: $selectedTunnelID) {
+            listSection
+        }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
             bottomBar
         }
+        .navigationTitle("Turbo")
+        .modifier(TunnelListModifiers(
+            showDeleteConfirm: $showDeleteConfirm,
+            tunnelToDelete: $tunnelToDelete,
+            renamingTunnel: $renamingTunnel,
+            renameText: $renameText,
+            selectedTunnelID: $selectedTunnelID
+        ))
         #else
+        List {
+            listSection
+        }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(MiragePalette.canvas)
-        #endif
         .navigationTitle("Turbo")
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -95,50 +50,89 @@ struct TunnelListView: View {
                 EditButton()
             }
         }
+        .modifier(TunnelListModifiers(
+            showDeleteConfirm: $showDeleteConfirm,
+            tunnelToDelete: $tunnelToDelete,
+            renamingTunnel: $renamingTunnel,
+            renameText: $renameText,
+            selectedTunnelID: $selectedTunnelID
+        ))
         #endif
-        .confirmationDialog(
-            "Delete Tunnel",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                if let tunnel = tunnelToDelete {
-                    if tunnel.id == vpn.connectedTunnelID { vpn.disconnect() }
-                    vpn.removeVPNProfile(for: tunnel)
-                    store.remove(tunnel)
-                    if selectedTunnel?.id == tunnel.id {
-                        selectedTunnel = store.tunnels.first
+    }
+
+    private var listSection: some View {
+        Section {
+            ForEach(store.tunnels) { tunnel in
+                #if os(macOS)
+                TunnelRow(
+                    tunnel: tunnel,
+                    isConnected: vpn.connectedTunnelID == tunnel.id && vpn.isConnected,
+                    isConnecting: vpn.connectedTunnelID == tunnel.id && vpn.isConnecting
+                )
+                .tag(tunnel.id)
+                .contextMenu { rowContextMenu(for: tunnel) }
+                #else
+                NavigationLink(value: tunnel.id) {
+                    TunnelRow(
+                        tunnel: tunnel,
+                        isConnected: vpn.connectedTunnelID == tunnel.id && vpn.isConnected,
+                        isConnecting: vpn.connectedTunnelID == tunnel.id && vpn.isConnecting
+                    )
+                }
+                .contextMenu { rowContextMenu(for: tunnel) }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    Button(role: .destructive) {
+                        tunnelToDelete = tunnel
+                        showDeleteConfirm = true
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
                 }
-                tunnelToDelete = nil
+                #endif
             }
-            Button("Cancel", role: .cancel) {
-                tunnelToDelete = nil
+            .onDelete { offsets in
+                for i in offsets {
+                    let tunnel = store.tunnels[i]
+                    if tunnel.id == vpn.connectedTunnelID {
+                        vpn.disconnect()
+                    }
+                    vpn.removeVPNProfile(for: tunnel)
+                }
+                store.remove(at: offsets)
+                if !store.tunnels.contains(where: { $0.id == selectedTunnelID }) {
+                    #if os(macOS)
+                    selectedTunnelID = store.tunnels.first?.id
+                    #else
+                    selectedTunnelID = nil
+                    #endif
+                }
             }
-        } message: {
-            if let tunnel = tunnelToDelete {
-                Text("Are you sure you want to delete \"\(tunnel.name)\"?")
+        } header: {
+            HStack {
+                Text("LOCATIONS")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(store.tunnels.count)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(MiragePalette.control, in: Capsule())
+                    .foregroundStyle(.secondary)
             }
         }
-        .alert("Rename Tunnel", isPresented: Binding(
-            get: { renamingTunnel != nil },
-            set: { if !$0 { renamingTunnel = nil } }
-        )) {
-            TextField("Name", text: $renameText)
-            Button("Cancel", role: .cancel) { renamingTunnel = nil }
-            Button("Rename") {
-                if var tunnel = renamingTunnel, !renameText.isEmpty {
-                    tunnel.name = renameText
-                    store.update(tunnel)
-                    vpn.renameVPNProfile(for: tunnel)
-                    if selectedTunnel?.id == tunnel.id {
-                        selectedTunnel = tunnel
-                    }
-                }
-                renamingTunnel = nil
-            }
-        } message: {
-            Text("Enter a new name for this tunnel.")
+    }
+
+    @ViewBuilder
+    private func rowContextMenu(for tunnel: TunnelConfig) -> some View {
+        Button("Rename…") {
+            renameText = tunnel.name
+            renamingTunnel = tunnel
+        }
+        Divider()
+        Button("Delete", role: .destructive) {
+            tunnelToDelete = tunnel
+            showDeleteConfirm = true
         }
     }
 
@@ -158,20 +152,21 @@ struct TunnelListView: View {
             Spacer()
 
             Button {
-                if let tunnel = selectedTunnel {
+                if let id = selectedTunnelID,
+                   let tunnel = store.tunnels.first(where: { $0.id == id }) {
                     if vpn.connectedTunnelID == tunnel.id {
                         vpn.disconnect()
                     }
                     vpn.removeVPNProfile(for: tunnel)
                     store.remove(tunnel)
-                    selectedTunnel = store.tunnels.first
+                    selectedTunnelID = store.tunnels.first?.id
                 }
             } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
-            .foregroundStyle(selectedTunnel == nil ? Color.secondary : MiragePalette.coral)
-            .disabled(selectedTunnel == nil)
+            .foregroundStyle(selectedTunnelID == nil ? Color.secondary : MiragePalette.coral)
+            .disabled(selectedTunnelID == nil)
             .help("Remove selected tunnel")
         }
         .padding(.horizontal, 12)
@@ -179,6 +174,65 @@ struct TunnelListView: View {
         .background(.bar)
     }
     #endif
+}
+
+private struct TunnelListModifiers: ViewModifier {
+    @Environment(TunnelStore.self) private var store
+    @Environment(VPNManager.self) private var vpn
+    @Binding var showDeleteConfirm: Bool
+    @Binding var tunnelToDelete: TunnelConfig?
+    @Binding var renamingTunnel: TunnelConfig?
+    @Binding var renameText: String
+    @Binding var selectedTunnelID: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                "Delete Tunnel",
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let tunnel = tunnelToDelete {
+                        if tunnel.id == vpn.connectedTunnelID { vpn.disconnect() }
+                        vpn.removeVPNProfile(for: tunnel)
+                        store.remove(tunnel)
+                        if selectedTunnelID == tunnel.id {
+                            #if os(macOS)
+                            selectedTunnelID = store.tunnels.first?.id
+                            #else
+                            selectedTunnelID = nil
+                            #endif
+                        }
+                    }
+                    tunnelToDelete = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    tunnelToDelete = nil
+                }
+            } message: {
+                if let tunnel = tunnelToDelete {
+                    Text("Are you sure you want to delete \"\(tunnel.name)\"?")
+                }
+            }
+            .alert("Rename Tunnel", isPresented: Binding(
+                get: { renamingTunnel != nil },
+                set: { if !$0 { renamingTunnel = nil } }
+            )) {
+                TextField("Name", text: $renameText)
+                Button("Cancel", role: .cancel) { renamingTunnel = nil }
+                Button("Rename") {
+                    if var tunnel = renamingTunnel, !renameText.isEmpty {
+                        tunnel.name = renameText
+                        store.update(tunnel)
+                        vpn.renameVPNProfile(for: tunnel)
+                    }
+                    renamingTunnel = nil
+                }
+            } message: {
+                Text("Enter a new name for this tunnel.")
+            }
+    }
 }
 
 // MARK: - Tunnel Row

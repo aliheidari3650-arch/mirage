@@ -15,7 +15,9 @@ class TunnelStore {
     // MARK: - CRUD
 
     func add(_ tunnel: TunnelConfig) {
-        TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+        if !TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString) {
+            NSLog("[TunnelStore] Warning: Keychain save failed when adding tunnel %@", tunnel.id.uuidString)
+        }
         tunnels.append(tunnel)
         save()
     }
@@ -36,7 +38,9 @@ class TunnelStore {
 
     func update(_ tunnel: TunnelConfig) {
         if let index = tunnels.firstIndex(where: { $0.id == tunnel.id }) {
-            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+            if !TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString) {
+                NSLog("[TunnelStore] Warning: Keychain save failed when updating tunnel %@", tunnel.id.uuidString)
+            }
             tunnels[index] = tunnel
             save()
         }
@@ -60,19 +64,22 @@ class TunnelStore {
     // MARK: - Persistence
 
     private func save() {
-        // Store TOML secrets strictly in Keychain; persist only scrubbed metadata
-        // (empty tomlContent) in App Group UserDefaults so plaintext passwords and
-        // camouflage secrets never touch plist files or iCloud/Finder backups.
-        let scrubbed = tunnels.map { tunnel -> TunnelConfig in
-            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+        // Store TOML secrets strictly in Keychain; persist scrubbed metadata
+        // (empty tomlContent) in App Group UserDefaults ONLY when Keychain write
+        // succeeds, so unsigned/locked-keychain sessions never wipe user configs.
+        let persisted = tunnels.map { tunnel -> TunnelConfig in
+            let savedInKeychain = TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+            if !savedInKeychain {
+                NSLog("[TunnelStore] Keychain save failed for %@; preserving config in storage", tunnel.id.uuidString)
+            }
             return TunnelConfig(
                 id: tunnel.id,
                 name: tunnel.name,
-                tomlContent: "",
+                tomlContent: savedInKeychain ? "" : tunnel.tomlContent,
                 createdAt: tunnel.createdAt
             )
         }
-        guard let data = try? JSONEncoder().encode(scrubbed) else { return }
+        guard let data = try? JSONEncoder().encode(persisted) else { return }
         TurboConstants.sharedDefaults.set(data, forKey: storageKey)
     }
 
@@ -99,9 +106,10 @@ class TunnelStore {
                 )
             } else if !item.tomlContent.isEmpty {
                 // Legacy plaintext record in UserDefaults: migrate to Keychain
-                // and scrub UserDefaults immediately.
-                TurboKeychain.saveToml(item.tomlContent, for: idStr)
-                needsMigrationScrub = true
+                // and scrub UserDefaults only if Keychain write succeeds.
+                if TurboKeychain.saveToml(item.tomlContent, for: idStr) {
+                    needsMigrationScrub = true
+                }
                 return item
             } else {
                 return item

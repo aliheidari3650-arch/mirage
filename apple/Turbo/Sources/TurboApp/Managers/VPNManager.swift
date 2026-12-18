@@ -62,7 +62,16 @@ class VPNManager {
 
             // Store secret TOML strictly in the shared Keychain, never in
             // NETunnelProviderProtocol.providerConfiguration (system prefs).
-            TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString)
+            guard TurboKeychain.saveToml(tunnel.tomlContent, for: tunnel.id.uuidString) else {
+                throw NSError(
+                    domain: "com.mciart.turbo.app",
+                    code: 10,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Unable to store tunnel configuration in the shared Keychain. Ensure the app is properly signed with Keychain Sharing enabled.",
+                    ]
+                )
+            }
 
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = TurboConstants.tunnelBundleID
@@ -101,6 +110,7 @@ class VPNManager {
             NSLog("[Turbo] startVPNTunnel() called successfully")
         } catch {
             NSLog("[Turbo] Connection error: %@", error.localizedDescription)
+            self.connectedTunnelID = nil
             self.statusMessage = error.localizedDescription
             _connectLock = false
             throw error
@@ -148,6 +158,18 @@ class VPNManager {
                 if status == .disconnected { break }
                 try await Task.sleep(nanoseconds: 50_000_000) // 50 ms
             }
+            guard status == .disconnected else {
+                let err = NSError(
+                    domain: "com.mciart.turbo.app",
+                    code: 11,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Previous tunnel did not finish disconnecting in time; please try again.",
+                    ]
+                )
+                self.statusMessage = err.localizedDescription
+                throw err
+            }
             try await connect(tunnel: tunnel)
         }
     }
@@ -167,11 +189,14 @@ class VPNManager {
                     }
                 }
 
-                // Only use managers that belong to us
-                let ours = managers.first { mgr in
+                // Prefer an active manager, then an enabled one, then the first owned by us.
+                let ourManagers = managers.filter { mgr in
                     (mgr.protocolConfiguration as? NETunnelProviderProtocol)?
                         .providerBundleIdentifier == TurboConstants.tunnelBundleID
                 }
+                let ours = ourManagers.first { $0.connection.status != .disconnected }
+                    ?? ourManagers.first { $0.isEnabled }
+                    ?? ourManagers.first
                 if let existing = ours {
                     self.manager = existing
                     self.status = existing.connection.status

@@ -651,13 +651,29 @@ pub extern "system" fn Java_com_mciart_mirage_MirageNative_nativeStart(
         // The upcall reporting the outcome happens after this guard is
         // released: a Kotlin callback may re-enter the handle registry.
         let android_callbacks = AndroidCallbacks::new(vm, callbacks.clone());
+        // Install LOG_CALLBACK before spawning the connection task so early
+        // startup logs aren't dropped; only replace it if no other tunnel is
+        // currently active so a rejected concurrent start can't hijack logs.
+        let installed_log_cb = if !android_instance_active() {
+            set_log_callback(Some(callbacks.clone()));
+            true
+        } else {
+            false
+        };
         let outcome = {
             let mut runtime = lock_runtime(&entry)?;
             runtime.start_android(android_callbacks.clone())
         };
         match outcome {
-            AndroidStartOutcome::Accepted => set_log_callback(Some(callbacks)),
+            AndroidStartOutcome::Accepted => {
+                if !installed_log_cb {
+                    set_log_callback(Some(callbacks));
+                }
+            }
             AndroidStartOutcome::Rejected(message) => {
+                if installed_log_cb && !android_instance_active() {
+                    set_log_callback(None);
+                }
                 android_callbacks.on_status(TurboStatus::Error, Some(message))
             }
         }
@@ -786,11 +802,15 @@ pub extern "system" fn Java_com_mciart_mirage_MirageNative_nativeSetProtectHook(
 ) {
     guard(&mut env, (), |env| {
         let entry = handle_entry(handle)?;
-        // Never allow a spare/inactive handle to clear or replace the active
-        // tunnel's process-wide protect hook while a tunnel is already running.
+        // Never allow a spare/inactive (Disconnected or Error) handle to clear
+        // or replace the active tunnel's process-wide protect hook while a
+        // tunnel is already running.
         if android_instance_active() {
             let runtime = lock_runtime(&entry)?;
-            if runtime.status() == TurboStatus::Disconnected {
+            if !matches!(
+                runtime.status(),
+                TurboStatus::Connecting | TurboStatus::Connected
+            ) {
                 return Err((
                     ERR_PROTECT,
                     "cannot modify protect hook from an inactive handle while a tunnel is active"

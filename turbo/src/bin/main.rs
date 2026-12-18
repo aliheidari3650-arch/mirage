@@ -251,14 +251,22 @@ async fn run_server(
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 
-/// Rejects usernames that would corrupt the `username:hash\n` users file format.
+/// Rejects usernames that would corrupt the `username:hash\n` file or inject
+/// quotes/HTML/shell characters when displayed in the Web Management Panel.
 fn validate_username(username: &str) -> Result<()> {
-    if username.is_empty() {
-        return Err(turbo::TurboError::config_error("Username cannot be empty"));
-    }
-    if username.contains(':') || username.chars().any(char::is_control) {
+    if username.is_empty() || username.len() > 64 {
         return Err(turbo::TurboError::config_error(
-            "Username cannot contain ':' or control characters (including newlines)",
+            "Username must be 1..=64 characters",
+        ));
+    }
+    if username == "."
+        || username == ".."
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(turbo::TurboError::config_error(
+            "Username may only contain ASCII letters, digits, '_', '-', and '.'",
         ));
     }
     Ok(())

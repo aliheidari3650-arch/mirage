@@ -172,6 +172,23 @@ pub trait FromPath<T: DeserializeOwned + ConfigInit<T>> {
 
         T::init(figment, env_prefix)
     }
+
+    /// Creates a configuration object from an already-read TOML string and ENV
+    /// prefix (used by privileged daemons after reading from an `O_NOFOLLOW` fd).
+    fn from_toml_str(toml_str: &str, env_prefix: &str) -> Result<T> {
+        let mut figment = Figment::new().merge(Toml::string(toml_str));
+        if env_prefix == CANONICAL_ENV_PREFIX {
+            if let Some(warning) =
+                legacy_env_warning(env_prefix, std::env::vars().map(|(key, _)| key))
+            {
+                tracing::warn!("{warning}");
+            }
+            figment = figment.merge(Env::prefixed(LEGACY_ENV_PREFIX).split("__"));
+        }
+        figment = figment.merge(Env::prefixed(env_prefix).split("__"));
+
+        T::init(figment, env_prefix)
+    }
 }
 
 /// Sane bounds for `connection.timeout_s` (seconds).

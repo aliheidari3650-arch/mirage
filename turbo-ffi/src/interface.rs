@@ -36,7 +36,46 @@ use turbo::network::packet::Packet;
 use turbo::Result;
 
 use crate::runtime::TurboMetricsInner;
-use crate::types::TurboPacketWriteCallback;
+use crate::types::{TurboContextDropCallback, TurboPacketWriteCallback};
+
+/// Reference-counted ownership guard for the opaque Swift callback context.
+///
+/// Shared across `AppleIOInit`, `AppleInterfaceIO`, the ready-event task, and
+/// the main connection task. When the final `Arc` clone drops, `drop_cb` is
+/// invoked (if supplied), guaranteeing the Swift `CallbackContext` outlives
+/// every Rust callback even if `turbo_destroy` runs from a Tokio thread.
+pub(crate) struct CallbackContextHandle {
+    ptr: *mut c_void,
+    drop_cb: TurboContextDropCallback,
+}
+
+impl CallbackContextHandle {
+    pub(crate) fn new(ptr: *mut c_void, drop_cb: TurboContextDropCallback) -> Self {
+        Self { ptr, drop_cb }
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+}
+
+impl Drop for CallbackContextHandle {
+    fn drop(&mut self) {
+        if let Some(cb) = self.drop_cb {
+            // SAFETY: Caller transferred ownership of `ptr` to Rust via
+            // `turbo_start_with_drop`, and this runs strictly once when the
+            // last Rust reference to `ptr` is dropped.
+            unsafe {
+                cb(self.ptr);
+            }
+        }
+    }
+}
+
+// SAFETY: The opaque Swift CallbackContext is thread-safe (internally locked).
+unsafe impl Send for CallbackContextHandle {}
+unsafe impl Sync for CallbackContextHandle {}
 
 /// Network config from the server, captured during `create_interface()`.
 #[derive(Debug, Clone)]
@@ -107,14 +146,11 @@ pub(crate) fn try_acquire_apple_instance() -> Option<AppleInstanceGuard> {
 /// Initialization parameters consumed by `create_interface()`.
 pub(crate) struct AppleIOInit {
     pub write_cb: TurboPacketWriteCallback,
-    pub context: *mut c_void,
+    pub context: Arc<CallbackContextHandle>,
     pub packet_rx: mpsc::Receiver<bytes::Bytes>,
     pub metrics: Arc<TurboMetricsInner>,
     pub excluded_routes: Vec<String>,
 }
-
-// Safety: The context pointer lifetime is managed by Swift caller.
-unsafe impl Send for AppleIOInit {}
 
 /// Sets the init state before calling `TurboClient::start()`.
 ///
@@ -245,8 +281,8 @@ pub(crate) fn json_string_array_fitting(
 pub struct AppleInterfaceIO {
     /// Callback to write packets out to Swift (Rust → Swift)
     write_cb: TurboPacketWriteCallback,
-    /// Opaque Swift context pointer (passed to callbacks)
-    context: *mut c_void,
+    /// Reference-counted opaque Swift context pointer (passed to callbacks)
+    context: Arc<CallbackContextHandle>,
     /// Receiver for packets from Swift (Swift → Rust)
     /// Uses `tokio::sync::Mutex` because `Receiver::recv()` requires `&mut self`
     /// but `InterfaceIO` trait methods take `&self`.
@@ -256,10 +292,6 @@ pub struct AppleInterfaceIO {
     /// Shared metrics counters
     metrics: Arc<TurboMetricsInner>,
 }
-
-// Safety: The context pointer is managed by the Swift caller who guarantees its lifetime.
-unsafe impl Send for AppleInterfaceIO {}
-unsafe impl Sync for AppleInterfaceIO {}
 
 impl InterfaceIO for AppleInterfaceIO {
     /// The OS VPN API applies routes and excluded routes declaratively.
@@ -448,7 +480,7 @@ impl InterfaceIO for AppleInterfaceIO {
                 .bytes_received
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             unsafe {
-                cb(data.as_ptr(), data.len(), self.context);
+                cb(data.as_ptr(), data.len(), self.context.ptr());
             }
         }
         Ok(())
@@ -471,7 +503,7 @@ impl InterfaceIO for AppleInterfaceIO {
                 .bytes_received
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             unsafe {
-                cb(data.as_ptr(), data.len(), self.context);
+                cb(data.as_ptr(), data.len(), self.context.ptr());
             }
         }
         Ok(())
@@ -496,7 +528,7 @@ impl InterfaceIO for AppleInterfaceIO {
             for packet in &packets {
                 let data = packet.data.as_ref();
                 unsafe {
-                    cb(data.as_ptr(), data.len(), self.context);
+                    cb(data.as_ptr(), data.len(), self.context.ptr());
                 }
             }
         }

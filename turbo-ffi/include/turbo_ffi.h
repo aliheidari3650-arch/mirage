@@ -129,6 +129,12 @@ typedef struct TurboTunnelConfig {
 typedef void (*TurboTunnelConfigCallback)(const struct TurboTunnelConfig *config, void *context);
 
 /**
+ * Optional destructor invoked by Rust once every task and interface holding
+ * `context` has finished, eliminating callback-context UAF on shutdown.
+ */
+typedef void (*TurboContextDropCallback)(void *context);
+
+/**
  * Connection metrics.
  */
 typedef struct TurboMetrics {
@@ -175,6 +181,23 @@ void turbo_start(struct TurboHandle *handle,
                  TurboStatusCallback status_cb,
                  TurboTunnelConfigCallback tunnel_config_cb,
                  void *context);
+
+/**
+ * Starts the VPN connection asynchronously with a reference-counted context
+ * destructor (`drop_cb`) invoked strictly after every Tokio task and interface
+ * holding `context` has exited.
+ *
+ * # Safety
+ * - `handle` must be a valid pointer from `turbo_create()`.
+ * - `drop_cb`, if non-null, will be called at most once with `context` once
+ *   no further callbacks can execute against `context`.
+ */
+void turbo_start_with_drop(struct TurboHandle *handle,
+                           TurboPacketWriteCallback write_cb,
+                           TurboStatusCallback status_cb,
+                           TurboTunnelConfigCallback tunnel_config_cb,
+                           void *context,
+                           TurboContextDropCallback drop_cb);
 
 /**
  * Sends a packet from Swift into the Rust VPN tunnel.

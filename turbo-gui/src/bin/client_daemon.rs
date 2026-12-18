@@ -4,6 +4,7 @@ use clap::Parser;
 use ipnet::IpNet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, Mutex};
@@ -51,6 +52,21 @@ struct ConnectionState {
     client_address_v6: Option<ipnet::IpNet>,
     server_address_v6: Option<ipnet::IpNet>,
     is_running: bool,
+    is_connecting: bool,
+    last_error: Option<GuiError>,
+}
+
+/// Live atomic byte/packet counters updated by [`ReportingTun`].
+static TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static RX_BYTES: AtomicU64 = AtomicU64::new(0);
+static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+fn reset_traffic_counters() {
+    TX_BYTES.store(0, Ordering::Relaxed);
+    RX_BYTES.store(0, Ordering::Relaxed);
+    TX_PACKETS.store(0, Ordering::Relaxed);
+    RX_PACKETS.store(0, Ordering::Relaxed);
 }
 
 /// Tunnel addresses the server assigned when the interface was created.
@@ -112,13 +128,8 @@ impl AssignedTunnel {
 /// Filled by [`ReportingTun::create_interface`] from inside the client task.
 static ASSIGNED_TUNNEL: StdMutex<Option<AssignedTunnel>> = StdMutex::new(None);
 
-/// `TunRsInterface` wrapper that records the addresses the server assigned.
-///
-/// The client owns its `TurboClient` while `start()` runs, so the daemon
-/// cannot read `TurboClient::client_address()` directly; the interface
-/// creation hook is the earliest place the assigned addresses are visible.
-/// Both families are kept as `IpNet`, so an IPv6 primary and an IPv4
-/// secondary survive unchanged.
+/// `TunRsInterface` wrapper that records the addresses the server assigned
+/// and tracks live TX/RX traffic counters for the Desktop GUI.
 struct ReportingTun {
     inner: TunRsInterface,
 }
@@ -145,6 +156,7 @@ impl InterfaceIO for ReportingTun {
             dns_servers,
         )?;
 
+        reset_traffic_counters();
         if let Ok(mut assigned) = ASSIGNED_TUNNEL.lock() {
             *assigned = Some(AssignedTunnel::from_interface(
                 interface_address,
@@ -194,19 +206,35 @@ impl InterfaceIO for ReportingTun {
     }
 
     async fn read_packet(&self) -> Result<Packet> {
-        InterfaceIO::read_packet(&self.inner).await
+        let pkt = InterfaceIO::read_packet(&self.inner).await?;
+        TX_BYTES.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        Ok(pkt)
     }
 
     async fn read_packets(&self) -> Result<Vec<Packet>> {
-        InterfaceIO::read_packets(&self.inner).await
+        let pkts = InterfaceIO::read_packets(&self.inner).await?;
+        let bytes: u64 = pkts.iter().map(|p| p.len() as u64).sum();
+        TX_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        TX_PACKETS.fetch_add(pkts.len() as u64, Ordering::Relaxed);
+        Ok(pkts)
     }
 
     async fn write_packet(&self, packet: Packet) -> Result<()> {
-        InterfaceIO::write_packet(&self.inner, packet).await
+        let len = packet.len() as u64;
+        InterfaceIO::write_packet(&self.inner, packet).await?;
+        RX_BYTES.fetch_add(len, Ordering::Relaxed);
+        RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn write_packets(&self, packets: Vec<Packet>) -> Result<()> {
-        InterfaceIO::write_packets(&self.inner, packets).await
+        let count = packets.len() as u64;
+        let bytes: u64 = packets.iter().map(|p| p.len() as u64).sum();
+        InterfaceIO::write_packets(&self.inner, packets).await?;
+        RX_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        RX_PACKETS.fetch_add(count, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -246,26 +274,22 @@ impl ClientDaemon {
         let state = self.state.clone();
 
         {
-            let state_guard = state.lock().await;
+            let mut state_guard = state.lock().await;
             if state_guard.is_running {
                 return Err(TurboError::system("Client is already running"));
             }
+            state_guard.is_connecting = true;
+            state_guard.last_error = None;
         }
         // A new attempt starts with no reported addresses.
         if let Ok(mut assigned) = ASSIGNED_TUNNEL.lock() {
             *assigned = None;
         }
 
-        // CRIT-10: Validate that the config file is a real regular file
-        // (never a symlink, FIFO, or device node) owned by the expected user
-        // before opening it as root/Administrator.
-        validate_config_file_path(&config_path, self.expected_owner_uid)?;
-
-        // Config errors are rendered without source text (a secret pasted
-        // into a broken line must not reach the IPC client or the log).
-        let config = ClientConfig::from_path(&config_path, env_prefix).map_err(|e| {
-            TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
-        })?;
+        // CRIT-10: Read and validate the config file directly from an O_NOFOLLOW
+        // descriptor (zero TOCTOU, rejects symlinks/FIFOs/root-owned files) before
+        // parsing as root/Administrator.
+        let config = load_client_config_safely(&config_path, env_prefix, self.expected_owner_uid)?;
         config.validate().map_err(|e| {
             TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Validation(e)))
         })?;
@@ -285,11 +309,15 @@ impl ClientDaemon {
 
             let mut state_guard = state_clone.lock().await;
             state_guard.is_running = false;
+            state_guard.is_connecting = false;
             state_guard.start_time = None;
             state_guard.client_address = None;
             state_guard.server_address = None;
             state_guard.client_address_v6 = None;
             state_guard.server_address_v6 = None;
+            if let Err(ref e) = result {
+                state_guard.last_error = Some(GuiError::other(e.to_string()));
+            }
 
             result
         });
@@ -316,6 +344,8 @@ impl ClientDaemon {
                             state_guard.server_address_v6 = server_v6;
                         }
                         state_guard.is_running = true;
+                        state_guard.is_connecting = false;
+                        state_guard.last_error = None;
                         state_guard.start_time = Some(Instant::now());
                         drop(state_guard);
 
@@ -423,10 +453,10 @@ impl ClientDaemon {
             ClientStatus {
                 status: ConnectionStatus::Connected,
                 metrics: Some(ConnectionMetrics {
-                    bytes_sent: 0,
-                    bytes_received: 0,
-                    packets_sent: 0,
-                    packets_received: 0,
+                    bytes_sent: TX_BYTES.load(Ordering::Relaxed),
+                    bytes_received: RX_BYTES.load(Ordering::Relaxed),
+                    packets_sent: TX_PACKETS.load(Ordering::Relaxed),
+                    packets_received: RX_PACKETS.load(Ordering::Relaxed),
                     connection_duration,
                     client_address: state_guard.client_address,
                     server_address: state_guard.server_address,
@@ -434,6 +464,16 @@ impl ClientDaemon {
                     server_address_v6: state_guard.server_address_v6,
                     active_protocol: (!active_protocol.is_empty()).then_some(active_protocol),
                 }),
+            }
+        } else if state_guard.is_connecting {
+            ClientStatus {
+                status: ConnectionStatus::Connecting,
+                metrics: None,
+            }
+        } else if let Some(ref err) = state_guard.last_error {
+            ClientStatus {
+                status: ConnectionStatus::Error(err.clone()),
+                metrics: None,
             }
         } else {
             ClientStatus {
@@ -525,37 +565,31 @@ impl ClientDaemon {
                 loop {
                     tokio::select! {
                         result = &mut connect_handle => {
+                            // Keep IPC strictly 1-request/1-response: record
+                            // terminal state here so the GUI's next `GetStatus`
+                            // reads it without shifting the pipe off-by-one.
                             match result {
                                 Ok(Ok(true)) => {
-                                    let status = self.get_status().await;
-                                    if let Err(e) = ipc_client.send(&IpcMessage::StatusUpdate(status)).await {
-                                        error!("Failed to send status: {}", e);
-                                    }
                                     break Ok(false);
                                 }
                                 Ok(Ok(false)) => {
-                                    if let Err(e) = ipc_client
-                                        .send(&IpcMessage::Error(GuiError::other(
-                                            "Connection cancelled",
-                                        )))
-                                        .await
-                                    {
-                                        error!("Failed to send cancel response: {}", e);
-                                    }
+                                    let mut sg = self.state.lock().await;
+                                    sg.is_connecting = false;
+                                    sg.last_error = Some(GuiError::other("Connection cancelled"));
                                     break Ok(true);
                                 }
                                 Ok(Err(e)) => {
-                                    if let Err(send_err) = ipc_client
-                                        .send(&IpcMessage::Error(e.into()))
-                                        .await
-                                    {
-                                        error!("Failed to send error: {}", send_err);
-                                    }
+                                    let mut sg = self.state.lock().await;
+                                    sg.is_connecting = false;
+                                    sg.last_error = Some(e.into());
                                     break Ok(false);
                                 }
                                 Err(e) => {
                                     error!("Connect task panicked: {}", e);
-                                    break Ok(true);
+                                    let mut sg = self.state.lock().await;
+                                    sg.is_connecting = false;
+                                    sg.last_error = Some(GuiError::other("Connect task panicked"));
+                                    break Ok(false);
                                 }
                             }
                         }
@@ -747,55 +781,85 @@ fn resolve_expected_owner_uid(cli_uid: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Validates that `config_path` is a real regular file (not a symlink, FIFO,
-/// or device node) owned by the expected user before the elevated daemon opens
-/// and parses it.
-fn validate_config_file_path(config_path: &Path, expected_owner_uid: Option<u32>) -> Result<()> {
-    let meta = std::fs::symlink_metadata(config_path).map_err(|e| {
-        TurboError::config_error(format!(
-            "cannot inspect config file {}: {e}",
-            config_path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(TurboError::config_error(format!(
-            "refusing config path {}: must be a regular file (not a symlink or special file)",
-            config_path.display()
-        )));
-    }
+/// Safely reads and parses `config_path` directly from a vetted file descriptor
+/// (zero TOCTOU, rejects symlinks, FIFOs, hardlinks, and root-owned files on Unix,
+/// and rejects symlinks/reparse points and protected OS directories on Windows).
+fn load_client_config_safely(
+    config_path: &Path,
+    env_prefix: &str,
+    expected_owner_uid: Option<u32>,
+) -> Result<ClientConfig> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        for ancestor in config_path.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
-                break;
-            }
-            if let Ok(ameta) = std::fs::symlink_metadata(ancestor) {
-                if ameta.file_type().is_symlink() {
-                    return Err(TurboError::config_error(format!(
-                        "refusing config path {}: parent contains a symlink",
-                        config_path.display()
-                    )));
-                }
-            }
-        }
-        if let Some(expected) = expected_owner_uid {
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if meta.uid() != expected && meta.uid() != euid {
-                return Err(TurboError::config_error(format!(
-                    "refusing config file {}: owner uid {} does not match invoking user {expected}",
-                    config_path.display(),
-                    meta.uid()
-                )));
-            }
-        }
-    }
+    let toml_str = turbo_gui::ipc::read_config_file_safely_for(config_path, expected_owner_uid)
+        .map_err(|e| {
+            TurboError::config_error(format!(
+                "cannot safely read config file {}: {e}",
+                config_path.display()
+            ))
+        })?;
+
     #[cfg(not(unix))]
-    {
+    let toml_str = {
+        use std::io::Read;
         let _ = expected_owner_uid;
-    }
-    Ok(())
+        reject_windows_protected_or_symlinked_path(config_path, "config file").map_err(|e| {
+            TurboError::config_error(format!(
+                "cannot safely read config file {}: {e}",
+                config_path.display()
+            ))
+        })?;
+        let meta = std::fs::symlink_metadata(config_path).map_err(|e| {
+            TurboError::config_error(format!(
+                "cannot inspect config file {}: {e}",
+                config_path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(TurboError::config_error(format!(
+                "refusing config path {}: must be a regular file",
+                config_path.display()
+            )));
+        }
+        let mut file = std::fs::File::open(config_path).map_err(|e| {
+            TurboError::config_error(format!(
+                "cannot open config file {}: {e}",
+                config_path.display()
+            ))
+        })?;
+        let fmeta = file.metadata().map_err(|e| {
+            TurboError::config_error(format!(
+                "cannot stat open config file {}: {e}",
+                config_path.display()
+            ))
+        })?;
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+        if !fmeta.is_file() || fmeta.len() > MAX_CONFIG_BYTES {
+            return Err(TurboError::config_error(format!(
+                "refusing config file {}: not a regular file or exceeds 1 MiB",
+                config_path.display()
+            )));
+        }
+        let mut buf = String::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut buf)
+            .map_err(|e| {
+                TurboError::config_error(format!(
+                    "cannot read config file {}: {e}",
+                    config_path.display()
+                ))
+            })?;
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(TurboError::config_error(format!(
+                "refusing config file {}: exceeds 1 MiB",
+                config_path.display()
+            )));
+        }
+        buf
+    };
+
+    ClientConfig::from_toml_str(&toml_str, env_prefix).map_err(|e| {
+        TurboError::config_error(user_safe_config_error(&ConfigErrorOrigin::Loaded(e)))
+    })
 }
 
 fn initialize_logging(
@@ -859,16 +923,65 @@ fn initialize_logging(
 }
 
 #[cfg(not(unix))]
-fn open_windows_log_safely(log_path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = log_path.parent() {
-        let pmeta = std::fs::symlink_metadata(parent)?;
-        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+fn reject_windows_protected_or_symlinked_path(path: &Path, label: &str) -> std::io::Result<()> {
+    // Reject relative or traversal components so prefix checks cannot be bypassed.
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing non-canonical {label} path"),
+        ));
+    }
+
+    let norm_target = path.to_string_lossy().to_ascii_lowercase();
+    for env_var in [
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Ok(root) = std::env::var(env_var) {
+            let root_norm = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !root_norm.is_empty()
+                && (norm_target == root_norm
+                    || norm_target.starts_with(&format!("{root_norm}\\"))
+                    || norm_target.starts_with(&format!("{root_norm}/")))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing {label} inside protected system directory ({env_var})"),
+                ));
+            }
+        }
+    }
+
+    // Walk every ancestor (not just immediate parent) to reject junctions / symlinks.
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        // Skip bare drive roots like `C:\`.
+        if ancestor.parent().is_none() {
+            continue;
+        }
+        let ameta = std::fs::symlink_metadata(ancestor)?;
+        if ameta.file_type().is_symlink() || !ameta.file_type().is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing symlinked or non-directory log parent",
+                format!("refusing symlinked or non-directory ancestor for {label}"),
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn open_windows_log_safely(log_path: &Path) -> std::io::Result<std::fs::File> {
+    reject_windows_protected_or_symlinked_path(log_path, "log file")?;
     if let Ok(meta) = std::fs::symlink_metadata(log_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(std::io::Error::new(

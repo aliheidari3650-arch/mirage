@@ -397,22 +397,28 @@ fn is_host_route(network: &IpNet) -> bool {
 /// because scoped routes are ignored by unbound sockets. Fails closed (`Err`)
 /// if an explicit interface name cannot be resolved so callers never fall back
 /// to a route on some other interface.
-fn resolve_ifp(target: &RouteTarget) -> std::result::Result<Option<(&str, u16)>, String> {
-    let RouteTarget::GatewayOnInterface(_, iface) = target else {
-        return Ok(None);
+fn resolve_ifp<'a>(
+    target: &'a RouteTarget,
+    interface_name: &'a str,
+) -> std::result::Result<Option<(&'a str, u16)>, String> {
+    let iface = match target {
+        RouteTarget::Gateway(_) | RouteTarget::GatewayOnInterface(_, _) => {
+            match super::wanted_interface(target, interface_name) {
+                Some(name) if !name.is_empty() && name != "auto" => name,
+                _ => return Ok(None),
+            }
+        }
+        RouteTarget::Interface(_) => return Ok(None),
     };
-    if iface.is_empty() || iface == "auto" {
-        return Ok(None);
-    }
-    let c_name = std::ffi::CString::new(iface.as_str())
-        .map_err(|_| format!("invalid interface name '{iface}'"))?;
+    let c_name =
+        std::ffi::CString::new(iface).map_err(|_| format!("invalid interface name '{iface}'"))?;
     let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
     if idx == 0 {
         return Err(format!("interface '{iface}' not found"));
     }
     let idx =
         u16::try_from(idx).map_err(|_| format!("interface '{iface}' index {idx} out of range"))?;
-    Ok(Some((iface.as_str(), idx)))
+    Ok(Some((iface, idx)))
 }
 
 /// Appends the gateway sockaddr `route_add` writes for `target`.
@@ -464,7 +470,7 @@ fn build_route_message(
     ) {
         flags |= libc::RTF_GATEWAY;
     }
-    let ifp = resolve_ifp(target)?;
+    let ifp = resolve_ifp(target, interface_name)?;
 
     // Every RouteTarget arm writes a gateway sockaddr. For an Interface
     // target that sockaddr is a sockaddr_dl naming the TUN, so RTA_GATEWAY

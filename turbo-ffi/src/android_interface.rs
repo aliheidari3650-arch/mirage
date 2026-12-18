@@ -421,6 +421,13 @@ mod android_impl {
         mtu: u16,
     }
 
+    impl Drop for AndroidInterfaceIO {
+        fn drop(&mut self) {
+            self.reader_task.abort();
+            self.writer_task.abort();
+        }
+    }
+
     impl InterfaceIO for AndroidInterfaceIO {
         /// The OS VPN API applies routes and excluded routes declaratively.
         fn manages_os_routes() -> bool {

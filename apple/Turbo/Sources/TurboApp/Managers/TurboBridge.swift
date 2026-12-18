@@ -7,13 +7,11 @@ final class TurboBridge {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
 
-    /// The `Unmanaged.passRetained` +1 reference handed to Rust as the
-    /// callback context in `start()`. Released exactly once, in `deinit`
-    /// after `turbo_destroy(handle)` has returned (see `stop()` for why
-    /// the release does not happen in `stop()` itself).
-    private var callbackContextPtr: UnsafeMutableRawPointer?
-    /// Strong reference keeping the context alive while it is registered
-    /// with Rust; dropped together with the `passRetained` reference.
+    /// Tracks whether `start()` has been invoked on this bridge instance.
+    private var hasStarted = false
+    /// Reference to the callback context so `stop()` / `deinit` can invalidate
+    /// future callback dispatches synchronously while Rust's retained pointer
+    /// keeps the object alive until the final Tokio task exits and runs `drop_cb`.
     private var callbackContext: CallbackContext?
 
     /// Current connection status
@@ -61,11 +59,8 @@ final class TurboBridge {
     ///   - onStatusChange: Called on status transitions
     ///   - onTunnelConfig: Called after auth with tunnel network settings
     ///
-    /// One bridge instance supports one `start()`: a second call while a
-    /// context is still registered is ignored (the extra closures are
-    /// simply dropped, never retained). After `stop()`, create a new
-    /// `TurboBridge` instead of re-starting this one — the retained
-    /// context is only released when the bridge is destroyed.
+    /// One bridge instance supports one `start()`: a second call is ignored.
+    /// After `stop()`, create a new `TurboBridge` instead of re-starting this one.
     func start(
         onPacketWrite: @escaping (Data) -> Void,
         onStatusChange: @escaping (TurboVPNStatus, String?) -> Void,
@@ -74,11 +69,13 @@ final class TurboBridge {
         handleLock.lock()
         defer { handleLock.unlock() }
         guard let handle else { return }
-        guard callbackContextPtr == nil else { return }
+        guard !hasStarted else { return }
+        hasStarted = true
 
         // Store callbacks in a context object that survives across FFI calls.
-        // The +1 from passRetained is balanced exactly once in deinit,
-        // after turbo_destroy(handle) — see releaseCallbackContextOnce().
+        // Ownership of the +1 retained pointer is transferred to Rust via
+        // `turbo_start_with_drop`, which invokes `drop_cb` strictly once after
+        // every Tokio task and AppleInterfaceIO holding it has exited.
         let ctx = CallbackContext(
             onPacketWrite: onPacketWrite,
             onStatusChange: onStatusChange,
@@ -86,9 +83,8 @@ final class TurboBridge {
         )
         callbackContext = ctx
         let ctxPtr = Unmanaged.passRetained(ctx).toOpaque()
-        callbackContextPtr = ctxPtr
 
-        turbo_start(
+        turbo_start_with_drop(
             handle,
             // write_cb: Rust → Swift single-packet delivery
             { dataPtr, len, context in
@@ -112,7 +108,12 @@ final class TurboBridge {
                 let config = TurboTunnelNetworkConfig(configPtr.pointee)
                 ctx.dispatchTunnelConfig(config)
             },
-            ctxPtr
+            ctxPtr,
+            // drop_cb: invoked by Rust after the final Arc<CallbackContextHandle> drops
+            { context in
+                guard let context else { return }
+                Unmanaged<CallbackContext>.fromOpaque(context).release()
+            }
         )
     }
 
@@ -172,20 +173,9 @@ final class TurboBridge {
         turbo_stop(h)
     }
 
-    /// Releases the `passRetained` callback-context reference exactly once.
-    /// Must only be called after `turbo_destroy(handle)` has returned, so
-    /// no Rust callback can still be running against the context.
-    private func releaseCallbackContextOnce() {
-        callbackContext?.invalidate()
-        if let callbackContextPtr {
-            Unmanaged<CallbackContext>.fromOpaque(callbackContextPtr).release()
-            self.callbackContextPtr = nil
-        }
-        callbackContext = nil
-    }
-
     deinit {
         callbackContext?.invalidate()
+        callbackContext = nil
         handleLock.lock()
         let h = handle
         handle = nil
@@ -194,7 +184,6 @@ final class TurboBridge {
             turbo_stop(h)
             turbo_destroy(h)
         }
-        releaseCallbackContextOnce()
     }
 }
 

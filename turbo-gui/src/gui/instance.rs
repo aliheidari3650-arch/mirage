@@ -86,7 +86,7 @@ impl TurboInstance {
         Ok(env::current_exe()?
             .parent()
             .ok_or_else(|| TurboError::system("Could not determine parent directory"))?
-            .join("turbo-client-daemon"))
+            .join(format!("turbo-client-daemon{}", env::consts::EXE_SUFFIX)))
     }
 
     /// Spawns the daemon process with elevated privileges.

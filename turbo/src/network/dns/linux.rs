@@ -105,9 +105,35 @@ pub fn add_dns_servers(dns_servers: &[IpAddr], interface_name: &str) -> Result<(
     }
 }
 
+fn run_resolvconf_with_args(
+    bin: &str,
+    args: &[&str],
+    input: &str,
+) -> std::result::Result<(), String> {
+    let mut process =
+        run_command(bin, args).map_err(|e| format!("failed to execute {bin}: {e}"))?;
+
+    if let Some(mut stdin) = process.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("failed to write to resolvconf stdin: {e}"))?;
+    } else {
+        return Err("failed to open resolvconf stdin".to_string());
+    }
+
+    let output = process
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for resolvconf: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("resolvconf failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
 fn add_dns_via_resolvconf(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
     let bin = find_system_binary(RESOLVCONF_PATHS, "resolvconf")?;
-    let set_args = ["-a", interface_name, "-x"];
     let mut input = dns_servers
         .iter()
         .map(|ip| format!("nameserver {ip}"))
@@ -115,38 +141,49 @@ fn add_dns_via_resolvconf(dns_servers: &[IpAddr], interface_name: &str) -> Resul
         .join("\n");
     input.push('\n');
 
-    let mut process = run_command(bin, set_args).map_err(|e| DnsError::PlatformError {
-        message: format!("failed to execute {bin}: {e}"),
-    })?;
-
-    if let Some(mut stdin) = process.stdin.take() {
-        stdin
-            .write_all(input.as_bytes())
-            .map_err(|e| DnsError::PlatformError {
-                message: format!("failed to write to resolvconf stdin: {e}"),
-            })?;
-    } else {
-        return Err(DnsError::PlatformError {
-            message: "failed to open resolvconf stdin".to_string(),
+    // Prefer openresolv's `-x` exclusive flag; fall back to standard Debian
+    // `resolvconf -a <iface>` when `-x` is unsupported.
+    match run_resolvconf_with_args(bin, &["-a", interface_name, "-x"], &input) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            tracing::debug!(
+                "resolvconf -x failed ({first_err}); retrying without -x for Debian resolvconf"
+            );
+            run_resolvconf_with_args(bin, &["-a", interface_name], &input).map_err(|second_err| {
+                DnsError::PlatformError {
+                    message: format!("{first_err}; fallback: {second_err}"),
+                }
+                .into()
+            })
         }
-        .into());
     }
+}
 
-    let output = process
-        .wait_with_output()
-        .map_err(|e| DnsError::PlatformError {
-            message: format!("failed to wait for resolvconf: {e}"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DnsError::PlatformError {
-            message: format!("resolvconf failed: {}", stderr.trim()),
+/// Returns true only when `/etc/resolv.conf` actually routes libc DNS queries
+/// through `systemd-resolved` (symlink into `/run/systemd/resolve/` or sole
+/// stub nameserver `127.0.0.53`). Otherwise `resolvectl` changes would not
+/// prevent plaintext DNS leaks via `/etc/resolv.conf`.
+fn resolv_conf_uses_systemd_resolved() -> bool {
+    if let Ok(target) = std::fs::read_link("/etc/resolv.conf") {
+        let t = target.to_string_lossy();
+        if t.contains("/systemd/resolve/") {
+            return true;
         }
-        .into());
     }
-
-    Ok(())
+    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+        let servers: Vec<&str> = content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+            .filter_map(|l| l.strip_prefix("nameserver"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !servers.is_empty() && servers.iter().all(|s| *s == "127.0.0.53") {
+            return true;
+        }
+    }
+    false
 }
 
 fn run_resolvectl(bin: &str, args: &[&str]) -> Result<()> {
@@ -170,6 +207,13 @@ fn run_resolvectl(bin: &str, args: &[&str]) -> Result<()> {
 }
 
 fn add_dns_via_resolvectl(dns_servers: &[IpAddr], interface_name: &str) -> Result<()> {
+    if !resolv_conf_uses_systemd_resolved() {
+        return Err(DnsError::PlatformError {
+            message: "/etc/resolv.conf does not point to systemd-resolved stub (127.0.0.53)"
+                .to_string(),
+        }
+        .into());
+    }
     let bin = find_system_binary(RESOLVECTL_PATHS, "resolvectl")?;
 
     // 1. Set DNS servers on the TUN interface.

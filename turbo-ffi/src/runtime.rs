@@ -24,13 +24,13 @@ use crate::jni::AndroidCallbacks;
 #[cfg(not(target_os = "android"))]
 use crate::interface::{
     json_string_array_fitting, set_init_state, try_acquire_apple_instance, AppleIOInit,
-    AppleInterfaceIO,
+    AppleInterfaceIO, CallbackContextHandle,
 };
 #[cfg(not(target_os = "android"))]
 use crate::types::TurboTunnelConfig;
 use crate::types::{
-    copy_str_to_buf, TurboMetrics, TurboPacketWriteCallback, TurboStatus, TurboStatusCallback,
-    TurboTunnelConfigCallback,
+    copy_str_to_buf, TurboContextDropCallback, TurboMetrics, TurboPacketWriteCallback, TurboStatus,
+    TurboStatusCallback, TurboTunnelConfigCallback,
 };
 
 #[cfg(any(all(not(target_os = "ios"), not(target_os = "android")), test))]
@@ -224,12 +224,13 @@ impl TurboRuntime {
     ///
     /// C ABI entry point for the Apple platforms. Android uses the JNI layer
     /// ([`TurboRuntime::start_android`]); the C start is rejected there.
-    pub fn start(
+    pub fn start_with_drop(
         &self,
         write_cb: TurboPacketWriteCallback,
         status_cb: TurboStatusCallback,
         tunnel_config_cb: TurboTunnelConfigCallback,
         context: *mut c_void,
+        drop_cb: TurboContextDropCallback,
     ) {
         #[cfg(target_os = "android")]
         {
@@ -242,9 +243,12 @@ impl TurboRuntime {
                 "The C start API is not supported on Android; use the JNI API",
                 context,
             );
+            if let Some(cb) = drop_cb {
+                unsafe { cb(context) };
+            }
         }
         #[cfg(not(target_os = "android"))]
-        self.start_apple(write_cb, status_cb, tunnel_config_cb, context);
+        self.start_apple(write_cb, status_cb, tunnel_config_cb, context, drop_cb);
     }
 
     /// Starts the VPN connection on the Tokio runtime.
@@ -258,7 +262,12 @@ impl TurboRuntime {
         status_cb: TurboStatusCallback,
         tunnel_config_cb: TurboTunnelConfigCallback,
         context: *mut c_void,
+        drop_cb: TurboContextDropCallback,
     ) {
+        // Wrap `(context, drop_cb)` immediately so every early return or task
+        // exit invokes `drop_cb` strictly once after the last clone drops.
+        let ctx_handle = Arc::new(CallbackContextHandle::new(context, drop_cb));
+
         if self.status() != TurboStatus::Disconnected {
             return;
         }
@@ -278,7 +287,7 @@ impl TurboRuntime {
                 status_cb,
                 TurboStatus::Error,
                 "Another tunnel instance is already active",
-                context,
+                ctx_handle.ptr(),
             );
             return;
         };
@@ -297,8 +306,12 @@ impl TurboRuntime {
         self.status
             .store(TurboStatus::Connecting as u8, Ordering::Relaxed);
 
-        // Safety: context pointer must remain valid for the lifetime of the connection
-        report_status(status_cb, TurboStatus::Connecting, "Connecting...", context);
+        report_status(
+            status_cb,
+            TurboStatus::Connecting,
+            "Connecting...",
+            ctx_handle.ptr(),
+        );
 
         // Set init state for AppleInterfaceIO::create_interface() to consume
         // Must happen BEFORE spawning the async task. If the slot is already
@@ -306,7 +319,7 @@ impl TurboRuntime {
         // instance claim) rather than overwriting a live init state.
         if let Err(_init) = set_init_state(AppleIOInit {
             write_cb,
-            context,
+            context: ctx_handle.clone(),
             packet_rx,
             metrics: self.metrics.clone(),
             excluded_routes: self
@@ -326,7 +339,7 @@ impl TurboRuntime {
                 status_cb,
                 TurboStatus::Error,
                 "Tunnel start already in progress",
-                context,
+                ctx_handle.ptr(),
             );
             return;
         }
@@ -335,8 +348,6 @@ impl TurboRuntime {
         let status = self.status.clone();
         let metrics_for_proto = self.metrics.clone();
         let metrics_for_uptime_clear = self.metrics.clone();
-        // Wrap the context in SendPtr so it can cross the spawn boundary
-        let ctx = SendPtr(context);
 
         let Some(rt) = self.runtime.as_ref() else {
             return;
@@ -346,6 +357,7 @@ impl TurboRuntime {
             // process-global instance slot) when this task ends or is
             // cancelled with the runtime.
             let _apple_guard = apple_guard;
+            let ctx = ctx_handle;
             let mut client = TurboClient::new(config);
 
             let (event_tx, event_rx) = oneshot::channel::<()>();
@@ -358,7 +370,7 @@ impl TurboRuntime {
 
             // Spawn a task to wait for the connection-ready signal
             let status_clone = status.clone();
-            let ctx_clone = SendPtr(ctx.0);
+            let ctx_clone = ctx.clone();
             let event_handle = tokio::spawn(async move {
                 if event_rx.await.is_ok() {
                     // Tunnel is up: start the uptime clock reported via
@@ -412,18 +424,18 @@ impl TurboRuntime {
                                 info.client_address, info.client_address_v6, info.mtu, info.excluded_routes
                             );
                             unsafe {
-                                config_cb(&tc, ctx_clone.0);
+                                config_cb(&tc, ctx_clone.ptr());
                             }
                         }
                     }
 
                     // Then fire status_cb(Connected)
                     status_clone.store(TurboStatus::Connected as u8, Ordering::Relaxed);
-                    report_status_sendptr(
+                    report_status(
                         status_cb,
                         TurboStatus::Connected,
                         "Connected",
-                        &ctx_clone,
+                        ctx_clone.ptr(),
                     );
                     info!("VPN connection established successfully");
                 }
@@ -446,11 +458,11 @@ impl TurboRuntime {
                         *start = None;
                     }
                     status.store(TurboStatus::Disconnected as u8, Ordering::Relaxed);
-                    report_status_sendptr(
+                    report_status(
                         status_cb,
                         TurboStatus::Disconnected,
                         "Disconnected",
-                        &ctx,
+                        ctx.ptr(),
                     );
                 }
                 Err(e) => {
@@ -460,7 +472,7 @@ impl TurboRuntime {
                     }
                     status.store(TurboStatus::Error as u8, Ordering::Relaxed);
                     let msg = format!("Connection error: {e}");
-                    report_status_sendptr(status_cb, TurboStatus::Error, &msg, &ctx);
+                    report_status(status_cb, TurboStatus::Error, &msg, ctx.ptr());
                 }
             }
         });
@@ -697,26 +709,6 @@ fn report_status(
         }
     }
 }
-
-/// Reports status to the Swift callback (for use inside async blocks with SendPtr).
-#[cfg(not(target_os = "android"))]
-fn report_status_sendptr(
-    cb: TurboStatusCallback,
-    status: TurboStatus,
-    message: &str,
-    ctx: &SendPtr,
-) {
-    report_status(cb, status, message, ctx.0);
-}
-
-/// Wrapper to send `*mut c_void` across thread boundaries.
-/// Safety: The caller guarantees the pointer remains valid.
-#[cfg(not(target_os = "android"))]
-struct SendPtr(*mut c_void);
-#[cfg(not(target_os = "android"))]
-unsafe impl Send for SendPtr {}
-#[cfg(not(target_os = "android"))]
-unsafe impl Sync for SendPtr {}
 
 /// Opens the desktop tracing log securely. On Unix the open uses `O_NOFOLLOW` and mode 0600, the
 /// handle must be a regular file owned by the current euid, and permissions are tightened to 0600

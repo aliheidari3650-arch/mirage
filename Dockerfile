@@ -33,6 +33,11 @@ RUN cargo build --release --locked -p turbo-vpn --bin turbo --no-default-feature
 # ---- Runtime stage ---------------------------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runner
 
+LABEL org.opencontainers.image.title="Turbo VPN" \
+      org.opencontainers.image.description="Stealth Layer-3 VPN written in Rust with BoringSSL camouflage" \
+      org.opencontainers.image.source="https://github.com/aliheidari3650-arch/mirage" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libcap2-bin \

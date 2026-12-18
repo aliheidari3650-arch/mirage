@@ -21,7 +21,7 @@ permissions:
 jobs:
   publish-crate:
     name: Publish crate
-    if: github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease
+    if: github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease && vars.ENABLE_CRATES_IO_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -108,6 +108,7 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/* release/
+          install -m 0755 resources/scripts/turbo-ctl.sh release/turbo-ctl
           TAG_NAME="$TAG_INPUT"
           if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
           [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
@@ -123,10 +124,9 @@ jobs:
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           sed -i "s/version = \"0.0.0\"/version = \"$VERSION\"/" packager.linux.toml
-      - name: Package Linux installers (Debian .deb, AppImage)
+      - name: Package Linux AppImage
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
-          cargo packager --release -c packager.linux.toml --formats deb
           if ! cargo packager --release -c packager.linux.toml --formats appimage; then
             echo "==> Fixing AppRun permissions (0744 -> 0755) and building AppImage directly..."
             APPDIR="target/release/.cargo-packager/appimage/turbo-client-gui.AppDir"
@@ -142,7 +142,7 @@ jobs:
           fi
         env:
           SKIP_BUILD: "1"
-      - name: Build Fedora / RHEL RPM package
+      - name: Build Debian (.deb) & Fedora / RHEL (.rpm) packages
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
           ./resources/scripts/build-linux-packages.sh --skip-build --version "$VERSION" --out rpm-out
@@ -153,7 +153,7 @@ jobs:
           if [ -z "$TAG_NAME" ]; then TAG_NAME="$TAG_REF"; fi
           [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid version"; exit 1; }
           mv turbo-*.tar.gz artifacts/
-          mv target/release/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
+          mv rpm-out/*.deb artifacts/turbo-${TAG_NAME}-linux-x86_64.deb
           mv rpm-out/*.rpm artifacts/turbo-${TAG_NAME}-linux-x86_64.rpm
           mv target/release/*.AppImage artifacts/turbo-${TAG_NAME}-linux-x86_64.AppImage
         env:
@@ -231,7 +231,7 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
       - name: Install cargo-packager (pinned)
-        run: cargo install cargo-packager --version 0.11.7 --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Inject version into packager config
         run: |
           VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name=="turbo-vpn-gui") | .version')
@@ -324,7 +324,7 @@ jobs:
           TAG_INPUT: ${{ github.event.inputs.version_tag }}
           TAG_REF: ${{ github.ref_name }}
       - name: Install cargo-packager (pinned)
-        run: cargo install cargo-packager --version 0.11.7 --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Inject version into packager config
         run: |
           $VERSION = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object { $_.name -eq "turbo-vpn-gui" } | Select-Object -ExpandProperty version
@@ -442,7 +442,9 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
 
       - uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2
         name: Attest build provenance
@@ -453,6 +455,7 @@ jobs:
         name: Upload release assets and SHA256SUMS
         with:
           files: release-assets/*
+          fail_on_unmatched_files: true
 
   build-docker-image:
     name: Build Docker image
@@ -465,8 +468,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-        name: Set up QEMU
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         name: Set up Docker Buildx
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -478,10 +479,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Compute Docker tags
         id: docker_tags
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_REF: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            TAGS="ghcr.io/aliheidari3650-arch/turbo-vpn:${{ github.ref_name }}"
-            if [ "${{ github.event.release.prerelease }}" != "true" ]; then
+          if [ "$EVENT_NAME" = "release" ]; then
+            [[ "$TAG_REF" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] || { echo "invalid release tag: $TAG_REF"; exit 1; }
+            TAGS="ghcr.io/aliheidari3650-arch/turbo-vpn:${TAG_REF}"
+            if [ "$IS_PRERELEASE" != "true" ]; then
               TAGS="${TAGS}"$'\n'"ghcr.io/aliheidari3650-arch/turbo-vpn:latest"
             fi
           else
@@ -498,7 +504,7 @@ jobs:
           push: ${{ github.event_name == 'release' }}
           provenance: mode=max
           sbom: true
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           build-args: |
             FEATURES=jemalloc,offload
           tags: ${{ steps.docker_tags.outputs.tags }}

@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -43,6 +42,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.mciart.mirage.MirageApp
+import com.mciart.mirage.MirageNative
 import com.mciart.mirage.MirageVpnService
 import com.mciart.mirage.RealNativeBridge
 import com.mciart.mirage.VpnState
@@ -136,7 +138,8 @@ private val MirageDarkColorScheme = darkColorScheme(
  * Security invariants preserved:
  * - `FLAG_SECURE` prevents credential leakage into recent-apps screenshots.
  * - Rust `validateConfig` runs off the main thread before persisting or connecting.
- * - Profile secrets are stored AES-256-GCM encrypted in Android Keystore (`ProfileStore`).
+ * - Profile secrets are stored AES-256-GCM encrypted in Android Keystore (`ProfileStore`)
+ *   and are never persisted in Activity saved-instance Bundles.
  * - Secrets are never logged.
  */
 class MainActivity : ComponentActivity() {
@@ -146,7 +149,6 @@ class MainActivity : ComponentActivity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         window.statusBarColor = android.graphics.Color.parseColor("#0B0B0D")
         window.navigationBarColor = android.graphics.Color.parseColor("#161618")
-        handleDeepLink(intent)
         setContent {
             MaterialTheme(colorScheme = MirageDarkColorScheme) {
                 Surface(
@@ -158,22 +160,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleDeepLink(intent)
-    }
-
-    private fun handleDeepLink(intent: Intent?) {
-        if (intent?.data?.scheme == "mirage") {
-            Toast.makeText(
-                this,
-                "Import via link arrives in a later update",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
 }
 
 @Composable
@@ -183,26 +169,32 @@ private fun MirageScreen() {
     val state by MirageApp.controller.state.collectAsState()
     val logs by MirageApp.controller.logs.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    // Non-secret UI state survives configuration changes (rotation / fold) via rememberSaveable.
+    // Secret credentials stay exclusively in encrypted ProfileStore + in-memory state.
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var fields by remember { mutableStateOf(ProfileFields()) }
-    var portText by remember { mutableStateOf("443") }
+    var portText by rememberSaveable { mutableStateOf("443") }
     var loaded by remember { mutableStateOf(false) }
     var validating by remember { mutableStateOf(false) }
+    var fetchingPin by remember { mutableStateOf(false) }
+    var pendingPinTofu by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
-    var pinsText by remember { mutableStateOf("") }
+    var pinsText by rememberSaveable { mutableStateOf("") }
+    var pinsDirty by rememberSaveable { mutableStateOf(false) }
+    var portDirty by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val stored = withContext(Dispatchers.IO) { ProfileStore(context.filesDir).load() }
         if (stored != null) {
             fields = stored
-            portText = stored.port.toString()
-            pinsText = stored.serverPins.joinToString("\n")
+            if (!portDirty) portText = stored.port.toString()
+            if (!pinsDirty) pinsText = stored.serverPins.joinToString("\n")
         }
         loaded = true
     }
 
-    var notifPermissionAsked by remember { mutableStateOf(false) }
+    var notifPermissionAsked by rememberSaveable { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { notifPermissionAsked = true }
@@ -227,25 +219,33 @@ private fun MirageScreen() {
         serverPins = pinsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
     )
 
-    var pendingStart by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun launchVpnService() {
+        val intent = MirageVpnService.startIntent(
+            context, MirageVpnService.PRIMARY_PROFILE_ID
+        )
+        context.startForegroundService(intent)
+    }
+
+    // Survives Activity recreation while the Android system VPN consent dialog is on screen.
+    var pendingConnectAfterConsent by rememberSaveable { mutableStateOf(false) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val start = pendingStart
-        pendingStart = null
+        val shouldConnect = pendingConnectAfterConsent
+        pendingConnectAfterConsent = false
         if (result.resultCode == android.app.Activity.RESULT_OK) {
-            start?.invoke()
+            if (shouldConnect) launchVpnService()
         } else {
             errorText = "VPN permission denied"
         }
     }
 
-    fun startVpnWithConsent(start: () -> Unit) {
+    fun startVpnWithConsent() {
         val consent = VpnService.prepare(context)
         if (consent == null) {
-            start()
+            launchVpnService()
         } else {
-            pendingStart = start
+            pendingConnectAfterConsent = true
             consentLauncher.launch(consent)
         }
     }
@@ -258,6 +258,44 @@ private fun MirageScreen() {
             context.startService(stopIntent)
         } catch (_: Exception) {
             MirageApp.controller.disconnect()
+        }
+    }
+
+    val tunnelActive = state !is VpnState.Disconnected && state !is VpnState.Error
+
+    fun fetchServerPin() {
+        if (fetchingPin || validating || tunnelActive) return
+        val profile = currentFields()
+        if (profile.host.isBlank() || profile.port !in 1..65535) {
+            errorText = "Enter a valid server host and port before fetching its pin."
+            statusNotice = null
+            return
+        }
+        errorText = null
+        statusNotice = null
+        fetchingPin = true
+        scope.launch {
+            try {
+                val pin = withContext(Dispatchers.IO) {
+                    val useCamouflage = !profile.mode.equals("none", ignoreCase = true)
+                    MirageNative.nativeFetchPin(
+                        host = profile.host.trim(),
+                        port = profile.port,
+                        sni = profile.targetSni.trim(),
+                        timeoutSec = 10,
+                        protector = null,
+                        camouflageTargetSni = if (useCamouflage) profile.targetSni.trim() else "",
+                        camouflageSecret = if (useCamouflage) profile.secret else "",
+                    )
+                }
+                pendingPinTofu = pin
+            } catch (e: LinkageError) {
+                errorText = e.message ?: "native library failed to load"
+            } catch (e: Exception) {
+                errorText = e.message ?: "failed to fetch server pin"
+            } finally {
+                fetchingPin = false
+            }
         }
     }
 
@@ -302,14 +340,11 @@ private fun MirageScreen() {
                     return@launch
                 }
                 fields = profile
+                portDirty = false
+                pinsDirty = false
                 if (connectAfterSave) {
                     selectedTab = 0
-                    startVpnWithConsent {
-                        val intent = MirageVpnService.startIntent(
-                            context, MirageVpnService.PRIMARY_PROFILE_ID
-                        )
-                        context.startForegroundService(intent)
-                    }
+                    startVpnWithConsent()
                 } else {
                     statusNotice = "Configuration validated and saved securely."
                 }
@@ -317,6 +352,64 @@ private fun MirageScreen() {
                 validating = false
             }
         }
+    }
+
+    // TOFU server pin confirmation dialog
+    val pinToConfirm = pendingPinTofu
+    if (pinToConfirm != null) {
+        AlertDialog(
+            onDismissRequest = { pendingPinTofu = null },
+            containerColor = MirageColors.Card,
+            title = {
+                Text(
+                    "Trust Server Pin (TOFU)",
+                    color = MirageColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Verify this SHA-256 SPKI fingerprint against your Turbo server's output before trusting it:",
+                        color = MirageColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MirageColors.Surface,
+                        border = BorderStroke(1.dp, MirageColors.Border)
+                    ) {
+                        Text(
+                            text = pinToConfirm,
+                            color = MirageColors.Emerald,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val existing = pinsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        val updated = if (pinToConfirm in existing) existing else existing + pinToConfirm
+                        pinsText = updated.joinToString("\n")
+                        pinsDirty = true
+                        pendingPinTofu = null
+                        statusNotice = "Server pin added. Tap Save to persist."
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MirageColors.AccentBlue)
+                ) {
+                    Text("Trust & Add Pin", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPinTofu = null }) {
+                    Text("Cancel", color = MirageColors.TextSecondary)
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -391,10 +484,19 @@ private fun MirageScreen() {
                     errorText = errorText,
                     statusNotice = statusNotice,
                     validating = validating,
-                    connected = state !is VpnState.Disconnected,
+                    fetchingPin = fetchingPin,
+                    tunnelActive = tunnelActive,
                     onFieldsChange = { fields = it },
-                    onPortChange = { portText = it },
-                    onPinsChange = { pinsText = it },
+                    onPortChange = {
+                        portText = it
+                        portDirty = true
+                    },
+                    onPinsChange = {
+                        pinsText = it
+                        pinsDirty = true
+                    },
+                    onFetchPin = { fetchServerPin() },
+                    onDisconnect = { requestDisconnect() },
                     onSaveOnly = { saveAndMaybeConnect(connectAfterSave = false) },
                     onSaveAndConnect = { saveAndMaybeConnect(connectAfterSave = true) }
                 )
@@ -663,10 +765,13 @@ private fun ProfileTab(
     errorText: String?,
     statusNotice: String?,
     validating: Boolean,
-    connected: Boolean,
+    fetchingPin: Boolean,
+    tunnelActive: Boolean,
     onFieldsChange: (ProfileFields) -> Unit,
     onPortChange: (String) -> Unit,
     onPinsChange: (String) -> Unit,
+    onFetchPin: () -> Unit,
+    onDisconnect: () -> Unit,
     onSaveOnly: () -> Unit,
     onSaveAndConnect: () -> Unit,
 ) {
@@ -754,6 +859,19 @@ private fun ProfileTab(
                 shape = RoundedCornerShape(12.dp),
                 colors = mirageTextFieldColors()
             )
+            OutlinedButton(
+                onClick = onFetchPin,
+                enabled = !fetchingPin && !validating && !tunnelActive,
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MirageColors.AccentCyan.copy(alpha = 0.5f))
+            ) {
+                Text(
+                    text = if (fetchingPin) "Fetching Server Pin…" else "Fetch Server Pin (TOFU)",
+                    color = MirageColors.AccentCyan,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
 
         if (errorText != null) {
@@ -784,7 +902,7 @@ private fun ProfileTab(
         ) {
             OutlinedButton(
                 onClick = onSaveOnly,
-                enabled = !validating && !connected,
+                enabled = !validating && !tunnelActive,
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, MirageColors.Border)
@@ -793,7 +911,7 @@ private fun ProfileTab(
             }
             Button(
                 onClick = onSaveAndConnect,
-                enabled = !validating && !connected,
+                enabled = !validating && !tunnelActive,
                 modifier = Modifier.weight(1.4f).height(48.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -805,12 +923,22 @@ private fun ProfileTab(
             }
         }
 
-        if (connected) {
-            Text(
-                text = "Disconnect before saving profile edits.",
-                color = MirageColors.TextMuted,
-                fontSize = 12.sp
-            )
+        if (tunnelActive) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Disconnect or cancel active tunnel before saving edits.",
+                    color = MirageColors.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onDisconnect) {
+                    Text("Disconnect", color = MirageColors.Coral, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }

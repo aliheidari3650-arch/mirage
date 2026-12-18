@@ -7,6 +7,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="${VERSION:-0.1.0}"
+MARKETING_VER="${VERSION#v}"
+MARKETING_VER="${MARKETING_VER%%-*}"
 OUT_DIR="${OUT_DIR:-dist}"
 SIGN_ARGS="${SIGN_ARGS:-CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO}"
 
@@ -15,7 +17,7 @@ export IPHONEOS_DEPLOYMENT_TARGET=17.0
 echo "==> Building libturbo_ffi.a for iOS (aarch64-apple-ios)..."
 cargo rustc --locked -p turbo-ffi --target aarch64-apple-ios --release --crate-type staticlib
 
-echo "==> Building SwiftUI iOS Turbo.app..."
+echo "==> Building SwiftUI iOS Turbo.app (MARKETING_VERSION=$MARKETING_VER)..."
 DERIVED="$ROOT_DIR/target/xcode-ios"
 rm -rf "$DERIVED"
 xcodebuild \
@@ -25,6 +27,7 @@ xcodebuild \
     -sdk iphoneos \
     -arch arm64 \
     -derivedDataPath "$DERIVED" \
+    MARKETING_VERSION="$MARKETING_VER" \
     $SIGN_ARGS \
     build
 

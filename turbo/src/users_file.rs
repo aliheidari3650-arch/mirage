@@ -1,9 +1,9 @@
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
-    path::Path,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::{Duration, SystemTime},
 };
 
 use argon2::password_hash::SaltString;
@@ -11,8 +11,10 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ipnet::IpNet;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::server::address_pool::AddressPool;
@@ -23,7 +25,34 @@ use crate::{
     Result,
 };
 
+/// File identity fingerprint used to detect atomic replacements or edits of
+/// the users file without re-reading it on every authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    inode: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        inode,
+    })
+}
+
 pub struct UsersFileServerAuthenticator {
+    users_file_path: PathBuf,
+    last_stamp: Mutex<Option<FileStamp>>,
     user_database: UserDatabase,
     address_pool: Arc<AddressPool>,
 }
@@ -32,7 +61,7 @@ pub struct UsersFileServerAuthenticator {
 
 /// Represents a user database for authentication
 pub struct UserDatabase {
-    users: DashMap<String, User>,
+    users: RwLock<Arc<DashMap<String, User>>>,
 }
 
 /// Represents a user with authentication information
@@ -54,14 +83,41 @@ impl UsersFileServerAuthenticator {
         config: &ServerAuthenticationConfig,
         address_pool: Arc<AddressPool>,
     ) -> Result<Self> {
+        let stamp = file_stamp(&config.users_file);
         let users_file =
             load_users_file(&config.users_file).map_err(|_| AuthError::StoreUnavailable)?;
         let user_database = UserDatabase::new(users_file);
 
         Ok(Self {
+            users_file_path: config.users_file.clone(),
+            last_stamp: Mutex::new(stamp),
             user_database,
             address_pool,
         })
+    }
+
+    /// Atomically reloads the users file when its mtime, size, or inode changes
+    /// on disk so user additions, password rotations, suspensions, and deletions
+    /// take effect immediately without restarting the VPN core.
+    fn maybe_reload_users(&self) {
+        let current = file_stamp(&self.users_file_path);
+        let mut guard = self.last_stamp.lock().unwrap_or_else(|e| e.into_inner());
+        if current == *guard {
+            return;
+        }
+        match load_users_file(&self.users_file_path) {
+            Ok(fresh) => {
+                self.user_database.replace_all(fresh);
+                *guard = current;
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to live-reload users file {}: {} (retaining previous user snapshot)",
+                    self.users_file_path.display(),
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -73,11 +129,12 @@ impl ServerAuthenticator for UsersFileServerAuthenticator {
         skip_ip_allocation: bool,
         allow_v6_primary: bool,
     ) -> Result<(String, IpNet, Option<IpNet>)> {
-        // Wrap payload strings so even if deserialization fails, plaintext
-        // credentials inside the JSON value are scrubbed on drop.
+        self.maybe_reload_users();
+
+        // Deserialize by reference (no cloned JSON Value left unwiped), then
+        // zero all plaintext strings inside `authentication_payload`.
         let mut authentication_payload = authentication_payload;
-        let payload_res: std::result::Result<UsersFilePayload, _> =
-            serde_json::from_value(authentication_payload.clone());
+        let payload_res = UsersFilePayload::deserialize(&authentication_payload);
         scrub_json_strings(&mut authentication_payload);
         let mut payload = payload_res.map_err(|_| AuthError::InvalidPayload)?;
 
@@ -244,7 +301,15 @@ impl UserDatabase {
     /// ### Arguments
     /// - `users` - a map of users (username -> `User`)
     pub fn new(users: DashMap<String, User>) -> Self {
-        Self { users }
+        Self {
+            users: RwLock::new(Arc::new(users)),
+        }
+    }
+
+    /// Atomically replaces the in-memory user map with a freshly loaded snapshot.
+    pub fn replace_all(&self, users: DashMap<String, User>) {
+        let mut guard = self.users.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(users);
     }
 
     /// Authenticates the given user credentials.
@@ -263,7 +328,8 @@ impl UserDatabase {
         // path costs the same Argon2 work as a wrong password, and returns
         // the same error: neither timing nor the error reveals which
         // usernames exist.
-        let stored = self.users.get(username).map(|u| u.password_hash.clone());
+        let snapshot = Arc::clone(&self.users.read().unwrap_or_else(|e| e.into_inner()));
+        let stored = snapshot.get(username).map(|u| u.password_hash.clone());
 
         // Argon2 is deliberately expensive: keep it off the async workers, and
         // bound how many run at once (see `run_hash_job`).
@@ -836,5 +902,51 @@ mod tests {
         assert!(run_hash_job(&limiter, Duration::from_millis(50), || 7)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn users_file_authenticator_live_reloads_add_and_revoke() {
+        use argon2::password_hash::SaltString;
+        use argon2::{Argon2, PasswordHasher};
+        use rand_core::OsRng;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users");
+        std::fs::write(&path, "").unwrap();
+
+        let pool = Arc::new(AddressPool::new("10.55.0.1/24".parse().unwrap(), None));
+        let cfg = ServerAuthenticationConfig {
+            auth_type: crate::config::AuthType::UsersFile,
+            users_file: path.clone(),
+        };
+        let auth = UsersFileServerAuthenticator::new(&cfg, pool).unwrap();
+
+        let payload = serde_json::json!({
+            "username": "alice",
+            "password": "StrongPassword123!"
+        });
+        assert!(auth
+            .authenticate_user(payload.clone(), true, true)
+            .await
+            .is_err());
+
+        // Add alice on disk -> live reload must accept her without restarting.
+        let users: DashMap<String, User> = DashMap::new();
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"StrongPassword123!", &salt)
+            .unwrap()
+            .to_string();
+        users.insert("alice".into(), User::new("alice".into(), hash));
+        super::save_users_file(&path, users).unwrap();
+
+        assert!(auth
+            .authenticate_user(payload.clone(), true, true)
+            .await
+            .is_ok());
+
+        // Revoke alice on disk -> live reload must immediately reject her.
+        super::save_users_file(&path, DashMap::new()).unwrap();
+        assert!(auth.authenticate_user(payload, true, true).await.is_err());
     }
 }
