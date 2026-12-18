@@ -446,7 +446,7 @@ jobs:
           sha256sum * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt SHA256SUMS.txt
 
-      - uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v2
         name: Attest build provenance
         with:
           subject-path: release-assets/*
