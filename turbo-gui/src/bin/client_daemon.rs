@@ -820,7 +820,7 @@ fn load_client_config_safely(
                 config_path.display()
             )));
         }
-        let mut file = std::fs::File::open(config_path).map_err(|e| {
+        let file = std::fs::File::open(config_path).map_err(|e| {
             TurboError::config_error(format!(
                 "cannot open config file {}: {e}",
                 config_path.display()

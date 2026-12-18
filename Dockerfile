@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         cmake \
         clang \
+        git \
         llvm \
         libclang-dev \
         linux-libc-dev \
