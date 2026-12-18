@@ -338,7 +338,7 @@ class MirageVpnController(
                 maybeScheduleReconnect()
                 return@execute
             }
-            nativeExecutor.execute { applyAttempt(seq, profile, toml) }
+            nativeExecutor.execute { applyAttempt(seq, toml) }
         }
     }
 
@@ -355,7 +355,7 @@ class MirageVpnController(
         return if (resolved.isNullOrBlank()) null else profile.toToml(resolvedHost = resolved)
     }
 
-    private fun applyAttempt(seq: Long, profile: ProfileFields, toml: String) {
+    private fun applyAttempt(seq: Long, toml: String) {
         // Runs ONLY on the native executor. M6: a disconnect that raced the
         // resolution invalidates the attempt before any handle call.
         if (seq != attemptSeq.get() || !userIntentConnected) return
@@ -400,10 +400,11 @@ class MirageVpnController(
             maybeScheduleReconnect()
             return
         }
-        // Only transition Preparing -> Connecting; never overwrite Reconnecting,
+        // Transition Preparing/Reconnecting -> Connecting without overwriting
         // Connected, Error, or Disconnecting produced by a fast native callback.
         synchronized(lock) {
-            if (seq == attemptSeq.get() && _state.value is VpnState.Preparing) {
+            val cur = _state.value
+            if (seq == attemptSeq.get() && (cur is VpnState.Preparing || cur is VpnState.Reconnecting)) {
                 _state.value = VpnState.Connecting
             }
         }

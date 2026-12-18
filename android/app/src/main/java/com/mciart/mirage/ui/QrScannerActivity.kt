@@ -317,7 +317,6 @@ private fun CameraQrPreview(
     onCameraReady: (Camera) -> Unit,
     onQrDetected: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val reader = remember { buildQrReader() }
 
