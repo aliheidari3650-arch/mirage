@@ -12,15 +12,29 @@ pub(crate) struct DesktopDnsPlan {
 
 /// Selects resolvers whose address families the tunnel carries. If every
 /// configured resolver is excluded, installs public resolvers of the carried
-/// families instead. An empty configuration deliberately stays empty.
-#[cfg(not(target_os = "ios"))]
-#[cfg_attr(target_os = "android", allow(dead_code))] // Android uses plan_android_dns
+/// families instead. An empty configuration stays empty unless `full_tunnel` is
+/// enabled (via [`plan_desktop_dns_for_routes`]).
+#[cfg(all(test, not(target_os = "ios")))]
 pub(crate) fn plan_desktop_dns(
     carries_ipv4: bool,
     carries_ipv6: bool,
     configured: &[IpAddr],
 ) -> DesktopDnsPlan {
     plan_dns(carries_ipv4, carries_ipv6, configured, false)
+}
+
+/// Desktop resolver plan that activates carried-family fallback DNS resolvers
+/// whenever `full_tunnel` is true and `configured` is empty, ensuring OS DNS
+/// leak prevention (including Windows WFP lock and Linux `~.`) is always armed.
+#[cfg(not(target_os = "ios"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn plan_desktop_dns_for_routes(
+    carries_ipv4: bool,
+    carries_ipv6: bool,
+    configured: &[IpAddr],
+    full_tunnel: bool,
+) -> DesktopDnsPlan {
+    plan_dns(carries_ipv4, carries_ipv6, configured, full_tunnel)
 }
 
 /// Android variant of the resolver plan (owner decision Q5, Apple parity):
@@ -42,9 +56,9 @@ pub(crate) fn plan_android_dns(
 
 /// Shared family filter/fallback for the resolver plans.
 ///
-/// `fallback_when_empty` distinguishes the Android/Apple rule (always fall
-/// back when nothing is left) from the desktop rule (only when the user did
-/// configure resolvers, all of which were filtered out).
+/// `fallback_when_empty` distinguishes the Android/Apple/full-tunnel rule
+/// (always fall back when nothing is left) from the split-tunnel desktop rule
+/// (only when the user did configure resolvers, all of which were filtered out).
 #[cfg(not(target_os = "ios"))]
 fn plan_dns(
     carries_ipv4: bool,
@@ -95,7 +109,6 @@ mod linux;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use linux::{add_dns_servers, delete_dns_servers};
 
-#[cfg(target_os = "windows")]
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

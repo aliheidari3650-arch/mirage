@@ -117,8 +117,9 @@ TCP 和 QUIC 双协议均具备完整伪装能力，探测者只能看到合法�
 |------|------|------|
 | Windows | x86_64 | 桌面 GUI (Iced) + CLI (Wintun) |
 | Linux | x86_64, aarch64 | 桌面 GUI (Iced) + CLI |
-| macOS | aarch64（发布二进制）；x86_64 需自行编译（`build-apple.sh` + Xcode，无发布二进制） | **原生 SwiftUI GUI** + 桌面 GUI (Iced) + CLI |
-| iOS / iPadOS | aarch64 | **原生 SwiftUI GUI** (Network Extension) |
+| macOS | aarch64（发布 `.dmg` + `.tar.gz`）；x86_64 需自行编译 | **原生 SwiftUI GUI**（未签名，需自签）+ 桌面 GUI (Iced) + CLI |
+| iOS / iPadOS | arm64（发布未签名 `.ipa`，需用个人开发者团队重签） | **原生 SwiftUI GUI** (Network Extension) |
+| Android | arm64-v8a, armeabi-v7a（发布 `.apk`；未配置签名密钥时为 `debug-preview.apk`） | **Jetpack Compose GUI** + `libturbo_ffi.so` (`VpnService`) |
 | FreeBSD | x86_64, aarch64 | 实验性：非 Linux/macOS 的 Unix 目标没有原生路由后端（路由查询与添加会 fail-closed 报错中止，而非静默无操作），无 CI/发布构建 |
 
 ### 编译安装

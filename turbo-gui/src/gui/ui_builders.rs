@@ -670,7 +670,7 @@ impl TurboGui {
             };
 
             let routes_display = if config.network.routes.is_empty() {
-                "Full Tunnel (default)".to_string()
+                "None (no routes configured)".to_string()
             } else {
                 config
                     .network
@@ -682,7 +682,7 @@ impl TurboGui {
             };
 
             let dns_servers_display = if config.network.dns_servers.is_empty() {
-                "System / Auto".to_string()
+                "Auto (VPN fallback on full tunnel)".to_string()
             } else {
                 config
                     .network

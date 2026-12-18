@@ -1,124 +1,55 @@
-# Mirage for Android (dropped, unfinished skeleton)
+# Turbo VPN for Android
 
-> **STATUS: DROPPED.** The owner dropped the Android app. `android/` is an
-> unfinished, **unshipped and unsupported** stage 7B skeleton kept in the tree
-> for reference only. There is no CI job, no release artifact and no planned
-> follow-up stage (the UI editor and instrumented/emulator tests were never
-> built). Do not treat anything below as a roadmap or a product promise.
+Kotlin + Jetpack Compose (Material 3) Android client (`com.mciart.mirage`) driving the shared Rust core in `libturbo_ffi.so` through the JNI layer in `turbo-ffi/src/jni.rs`. Single-process `VpnService`, universal multi-ABI APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`), encrypted Android Keystore profile storage, and in-app TOFU server pin fetch.
 
-Historical stage 7B notes follow.
+## Toolchain
 
-Kotlin app (`com.mciart.mirage`, owner decision Q1) driving the shared Rust
-core in `libmirage_ffi.so` through the hand-written JNI layer in
-`mirage-ffi/src/jni.rs` (stage 7A). One `VpnService`, single process,
-Compose Material3 UI (owner Q2). Universal APK build configuration (never published; owner Q3/Q9); no keys in this repo.
+| Tool | Version |
+|---|---|
+| JDK | Temurin 17 |
+| Android SDK | `platforms;android-34`, `build-tools;34.0.0`, `compileSdk 34 / targetSdk 34 / minSdk 26` |
+| NDK | r26d (`26.3.11579264`) |
+| Gradle | Wrapper **8.7** (`gradle/wrapper/`) |
+| AGP / Kotlin | AGP 8.5.2, Kotlin 1.9.24, Compose BOM 2024.06.00 |
+| `cargo-ndk` | `--platform 26` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`) |
 
-The original design document was a scratch file and is not part of this repository.
+## Build discipline
 
-## Exact toolchain versions (this host)
-
-| Tool | Version | Location / source |
-|---|---|---|
-| JDK | Temurin 17.0.21.1+2 (`openjdk 17.0.21.1`) | `/opt/jdk-17` (Adoptium API) |
-| Android SDK | cmdline-tools `11076708_latest`; `platforms;android-34` (Pkg.Revision 3), `build-tools;34.0.0`, `platform-tools` 37.0.3 (adb 1.0.41) | `/opt/android-sdk` |
-| NDK | r26d, Pkg.Revision `26.3.11579264` (reused, not reinstalled into the SDK) | `/opt/android-ndk-r26d` |
-| Gradle | wrapper-committed **8.7** (`distributionSha256Sum=544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d`), generated with a local Gradle 8.7 distribution | `gradle/wrapper/` |
-| AGP | 8.5.2 | root `build.gradle.kts` |
-| Kotlin | 1.9.24, Compose BOM 2024.06.00, compose compiler ext 1.5.14 | `app/build.gradle.kts` |
-| compileSdk / targetSdk / minSdk | 34 / 34 / 26 | |
-| cargo-ndk | 4.1.2, `--platform 26` (`minSdk`) | `~/.cargo/bin/cargo-ndk` |
-| Rust | 1.100.1; targets `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | |
-
-`local.properties` (gitignored) points the build at this SDK/NDK:
-
-```
-sdk.dir=/opt/android-sdk
-ndk.dir=/opt/android-ndk-r26d
-```
-
-On another host, create `local.properties` with your own `sdk.dir`
-(or set `ANDROID_HOME`/`ANDROID_SDK_ROOT` and install
-`ndk;26.3.11579264` into the SDK instead of reusing `/opt/android-ndk-r26d`).
-
-## Compose spike record (owner Q2)
-
-**Decision: Jetpack Compose + Material3.** Spike criterion was host
-build time/RAM: `testDebugUnitTest` (which compiles the Compose UI) runs
-inside the binding caps below (`GRADLE_OPTS=-Xmx1g`, daemon capped,
-`--max-workers 2`) on this 8 GB host — measured first full
-`compileDebugKotlin`+tests ≈ 1–2 min cold, `assembleDebug` 1m44s,
-`assembleRelease` (R8) 2m16s, all with ≥3.3 GiB available RAM and no
-swap pressure. If a future host cannot compile Compose under these
-caps, fall back to Views — the controller/`TunnelBuilder` core is
-UI-toolkit independent.
-
-## Build discipline (binding)
-
-- `GRADLE_OPTS=-Xmx1g`; `org.gradle.jvmargs` and the Kotlin daemon are
-  capped at 1 GiB in `gradle.properties`.
-- Always `./gradlew --max-workers 2 …`; `cargo` builds use
-  `CARGO_BUILD_JOBS=2` and `CARGO_TARGET_DIR=target/android`.
-- Never run Gradle and cargo at the same time. Before each Gradle or
-  cargo build, check `free -m`: **available must be ≥ 3500 MB** (no swap),
-  otherwise wait/abort.
-- Stop the daemon when done: `./gradlew --stop`.
+- `GRADLE_OPTS=-Xmx1g`; `org.gradle.jvmargs` and the Kotlin daemon are capped at 1 GiB in `gradle.properties`.
+- Use `./gradlew --max-workers 2 …` and `CARGO_TARGET_DIR=target/android`.
 - Forbidden on Android: `--features jemalloc`.
 
 ## Rust → jniLibs pipeline
 
-`.so` files are build artifacts (gitignored,
-`android/app/src/main/jniLibs/**/*.so`), produced with cargo-ndk into a
-dedicated target dir so host desktop builds are not clobbered:
+`.so` files are build artifacts (gitignored under `android/app/src/main/jniLibs/**/*.so`), produced with `cargo-ndk`:
 
 ```sh
-export ANDROID_NDK_HOME=/opt/android-ndk-r26d
-export CARGO_TARGET_DIR=target/android CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2
+export CARGO_TARGET_DIR=target/android
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs \
-  build -p mirage-ffi --profile android-release --platform 26
-# (android-release: thin LTO + panic=unwind, workspace Cargo.toml §10.4)
+  build -p turbo-ffi --profile android-release --platform 26
+rm -f android/app/src/main/jniLibs/*/libtun_rs.so
 ```
 
-Note: cargo-ndk also copies the dependency cdylib `libtun_rs.so` into
-each ABI dir. `libmirage_ffi.so` does **not** link against it
-(`DT_NEEDED` = libdl/libm/libc only; tun-rs is statically linked), so
-delete `jniLibs/*/libtun_rs.so` after copying — the APK must contain
-only `lib/<abi>/libmirage_ffi.so`.
-
-Verify (7A gate): each ABI exports the 10
-`Java_com_mciart_mirage_MirageNative_*` symbols and no jemalloc symbols:
+Verify that each ABI exports all 10 `Java_com_mciart_mirage_MirageNative_*` symbols:
 
 ```sh
-nm -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libmirage_ffi.so | grep Java_
+nm -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libturbo_ffi.so | grep Java_
 ```
 
 ## Gradle builds
 
 ```sh
-export JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk GRADLE_OPTS=-Xmx1g
-free -m                                   # available >= 3500 MB, else wait
 cd android
 ./gradlew --max-workers 2 testDebugUnitTest
-./gradlew --max-workers 2 assembleDebug   # APK: app/build/outputs/apk/debug/
-./gradlew --max-workers 2 assembleRelease # R8 + proguard-rules.pro JNI keeps
+./gradlew --max-workers 2 assembleDebug    # APK: app/build/outputs/apk/debug/
+./gradlew --max-workers 2 assembleRelease  # R8 + proguard-rules.pro JNI keeps (requires signing credentials)
 ./gradlew --max-workers 2 lintDebug
 ./gradlew --stop
 ```
 
-The universal debug/release APK contains
-`lib/<abi>/libmirage_ffi.so` for `arm64-v8a`, `armeabi-v7a`, `x86_64`
-(no ABI splits, owner Q3).
+### Signing (no keys in repo)
 
-### Signing (owner Q9: signing-ready, no keys in repo)
-
-Release signing is read only from `ANDROID_KEYSTORE_PATH` /
-`ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`
-or a gitignored `keystore.properties` (template:
-`keystore.properties.example`). With neither configured,
-**`assembleRelease` fails fast** with a clear message
-(`verifyReleaseSigning`, design §10.5 / gate S-B1): a release APK is
-never signed with the public debug key. Debug builds keep the debug
-key. For a local R8 smoke build, create a throwaway keystore and pass
-it via the environment variables above. No CI release job exists for Android.
+Release signing is read only from `ANDROID_KEYSTORE_PATH` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` or a gitignored `keystore.properties` (template: `keystore.properties.example`). With neither configured, **`assembleRelease` fails fast** (`verifyReleaseSigning`) so a release APK is never signed with the public debug key. In GitHub Actions (`release.yaml`), when keystore secrets are configured a signed release APK is published; otherwise a clearly labeled debug preview APK (`*-android-debug-preview.apk`) is published.
 
 ## Owner decisions honoured in 7B
 

@@ -20,7 +20,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    DEVELOPMENT_TEAM: 99MSH62BM8
+    DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "Apple Development"
 
@@ -57,7 +57,7 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         CODE_SIGN_ENTITLEMENTS: TurboApp.entitlements
         PRODUCT_NAME: Turbo
-        MARKETING_VERSION: "1.0.0"
+        MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
@@ -96,7 +96,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: TurboTunnel
         CODE_SIGN_ENTITLEMENTS: TurboTunnel.entitlements
         PRODUCT_NAME: TurboTunnel
-        MARKETING_VERSION: "1.0.0"
+        MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true
         SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h

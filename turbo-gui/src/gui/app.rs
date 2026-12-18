@@ -398,12 +398,13 @@ impl TurboGui {
             path: config_path,
         };
 
-        let entry = ConfigEntry {
+        let mut entry = ConfigEntry {
             config,
             state: ConfigState::default(),
             parsed: None,
             parse_error: None,
         };
+        super::handlers::load_entry_config(&mut entry, false);
 
         Some(Ok((config_name, entry)))
     }

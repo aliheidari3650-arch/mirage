@@ -208,7 +208,8 @@ fn find_shadowing_route(network: &IpNet, ours: &RouteKey) -> Result<Option<Strin
         if entry_net.trunc() != target_net {
             continue;
         }
-        let entry_next_hop = sockaddr_to_ip(&entry.NextHop);
+        let entry_next_hop =
+            sockaddr_to_ip_with_family(&entry.NextHop, matches!(entry_net, IpNet::V6(_)));
         if entry.InterfaceIndex == ours.interface_index && entry_next_hop == Some(ours.next_hop) {
             continue; // the entry we just created
         }
@@ -439,7 +440,9 @@ fn remove_vpn_routes(
         if entry_net.trunc() != target_net {
             continue;
         }
-        let Some(entry_next_hop) = sockaddr_to_ip(&entry.NextHop) else {
+        let Some(entry_next_hop) =
+            sockaddr_to_ip_with_family(&entry.NextHop, matches!(entry_net, IpNet::V6(_)))
+        else {
             debug!("Skipping route {} with unreadable next hop", entry_net);
             continue;
         };

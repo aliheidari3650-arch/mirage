@@ -168,6 +168,10 @@ pub type TurboStatusCallback =
 pub type TurboTunnelConfigCallback =
     Option<unsafe extern "C" fn(config: *const TurboTunnelConfig, context: *mut c_void)>;
 
+/// Optional destructor invoked by Rust once every task and interface holding
+/// `context` has finished, eliminating callback-context UAF on shutdown.
+pub type TurboContextDropCallback = Option<unsafe extern "C" fn(context: *mut c_void)>;
+
 /// Helper to copy a Rust string into a fixed-size C char buffer, truncating at
 /// a UTF-8 character boundary and always NUL-terminating when `buf` is non-empty.
 pub(crate) fn copy_str_to_buf(s: &str, buf: &mut [c_char]) {

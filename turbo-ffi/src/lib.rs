@@ -90,40 +90,48 @@ pub unsafe extern "C" fn turbo_create(
         }
     };
 
-    // Parse config TOML string
-    let config_str = if config_toml.is_null() {
-        set_err(TurboError::new(1, "config_toml is NULL"));
-        return std::ptr::null_mut();
-    } else {
-        match CStr::from_ptr(config_toml).to_str() {
-            Ok(s) => s,
-            Err(_) => {
-                set_err(TurboError::new(2, "config_toml is not valid UTF-8"));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Parse config TOML string
+        let config_str = if config_toml.is_null() {
+            set_err(TurboError::new(1, "config_toml is NULL"));
+            return std::ptr::null_mut();
+        } else {
+            match CStr::from_ptr(config_toml).to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    set_err(TurboError::new(2, "config_toml is not valid UTF-8"));
+                    return std::ptr::null_mut();
+                }
+            }
+        };
+
+        // Parse the TOML config into ClientConfig
+        let config = match parse_config_from_toml(config_str) {
+            Ok(c) => c,
+            Err(e) => {
+                set_err(TurboError::new(3, &e));
                 return std::ptr::null_mut();
             }
-        }
-    };
+        };
 
-    // Parse the TOML config into ClientConfig
-    let config = match parse_config_from_toml(config_str) {
-        Ok(c) => c,
-        Err(e) => {
-            set_err(TurboError::new(3, &e));
-            return std::ptr::null_mut();
-        }
-    };
+        // Create the runtime
+        let rt = match runtime::TurboRuntime::new(config) {
+            Ok(rt) => rt,
+            Err(e) => {
+                set_err(TurboError::new(4, &e));
+                return std::ptr::null_mut();
+            }
+        };
 
-    // Create the runtime
-    let rt = match runtime::TurboRuntime::new(config) {
-        Ok(rt) => rt,
-        Err(e) => {
-            set_err(TurboError::new(4, &e));
-            return std::ptr::null_mut();
+        set_err(TurboError::ok());
+        Box::into_raw(Box::new(TurboHandle { inner: Some(rt) }))
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_err(TurboError::new(4, "internal panic in turbo_create"));
+            std::ptr::null_mut()
         }
-    };
-
-    set_err(TurboError::ok());
-    Box::into_raw(Box::new(TurboHandle { inner: Some(rt) }))
+    }
 }
 
 /// Maximum batch count accepted by `turbo_send_packets` to bound per-call allocation.
@@ -154,9 +162,43 @@ pub unsafe extern "C" fn turbo_start(
         }
         let handle = &*handle;
         if let Some(rt) = &handle.inner {
-            rt.start(write_cb, status_cb, tunnel_config_cb, context);
+            rt.start_with_drop(write_cb, status_cb, tunnel_config_cb, context, None);
         }
     }));
+}
+
+/// Starts the VPN connection asynchronously with a reference-counted context
+/// destructor (`drop_cb`) invoked strictly after every Tokio task and interface
+/// holding `context` has exited.
+///
+/// # Safety
+/// - `handle` must be a valid pointer from `turbo_create()`.
+/// - `drop_cb`, if non-null, will be called at most once with `context` once
+///   no further callbacks can execute against `context`.
+#[no_mangle]
+pub unsafe extern "C" fn turbo_start_with_drop(
+    handle: *mut TurboHandle,
+    write_cb: TurboPacketWriteCallback,
+    status_cb: TurboStatusCallback,
+    tunnel_config_cb: TurboTunnelConfigCallback,
+    context: *mut c_void,
+    drop_cb: TurboContextDropCallback,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            if let Some(cb) = drop_cb {
+                cb(context);
+            }
+            return;
+        }
+        let handle = &*handle;
+        if let Some(rt) = &handle.inner {
+            rt.start_with_drop(write_cb, status_cb, tunnel_config_cb, context, drop_cb);
+        } else if let Some(cb) = drop_cb {
+            cb(context);
+        }
+    }));
+    let _ = result;
 }
 
 /// Sends a packet from Swift into the Rust VPN tunnel.

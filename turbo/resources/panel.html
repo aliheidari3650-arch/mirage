@@ -318,7 +318,16 @@ document.getElementById('login-form').addEventListener('submit',async e=>{
 
 async function doLogout(){
   try{await api('/api/logout',{method:'POST',body:'{}'});}catch(_){}
-  csrfToken='';showLogin();toast('Signed out');
+  csrfToken='';
+  currentPin='';
+  currentDelivery={username:'',client_toml:'',uri:''};
+  document.getElementById('cfg-toml').value='';
+  document.getElementById('log-box').textContent='';
+  document.getElementById('dl-creds').textContent='';
+  document.getElementById('dl-uri').textContent='';
+  document.getElementById('dl-toml').value='';
+  document.getElementById('dl-qr').replaceChildren();
+  showLogin();toast('Signed out');
 }
 
 function tab(name){
@@ -357,32 +366,109 @@ async function loadUsers(){
   const list=document.getElementById('users-list');
   document.getElementById('nav-ucnt').textContent=data.users.length;
   document.getElementById('k-users').textContent=data.users.length;
+  list.replaceChildren();
   if(!data.users.length){
-    list.innerHTML='<div class="card" style="text-align:center;color:var(--ink3)">No users yet. Click "+ Create User" to generate your first client config.</div>';
+    const empty=document.createElement('div');
+    empty.className='card';
+    empty.style.textAlign='center';
+    empty.style.color='var(--ink3)';
+    empty.textContent='No users yet. Click "+ Create User" to generate your first client config.';
+    list.appendChild(empty);
     return;
   }
-  list.innerHTML=data.users.map(u=>`
-    <div class="user-row">
-      <div class="sp" style="gap:5px">
-        <div class="row" style="justify-content:flex-start;gap:8px">
-          <span class="dot ${u.enabled?'ok':'red'}"></span>
-          <strong class="mono">${esc(u.username)}</strong>
-          <span class="pill ${u.enabled?'ok':'err'}">${u.enabled?'Active':'Suspended'}</span>
-          ${u.quota_gb?`<span class="pill mono">${u.quota_gb} GB</span>`:'<span class="pill">Unlimited</span>'}
-          ${u.expires_at?`<span class="pill mono">${esc(u.expires_at)}</span>`:''}
-        </div>
-        ${u.note?`<div class="sub">${esc(u.note)}</div>`:''}
-      </div>
-      <div class="row" style="gap:6px">
-        <button onclick="rotateUserConfig('${escAttr(u.username)}')" class="btn btn-pri">QR / Link / .toml</button>
-        <button onclick="toggleUser('${escAttr(u.username)}')" class="btn btn-sec">${u.enabled?'Suspend':'Enable'}</button>
-        <button onclick="deleteUser('${escAttr(u.username)}')" class="btn btn-danger">Delete</button>
-      </div>
-    </div>`).join('');
+  for(const u of data.users){
+    const row=document.createElement('div');
+    row.className='user-row';
+
+    const left=document.createElement('div');
+    left.className='sp';
+    left.style.gap='5px';
+
+    const top=document.createElement('div');
+    top.className='row';
+    top.style.justifyContent='flex-start';
+    top.style.gap='8px';
+
+    const dot=document.createElement('span');
+    dot.className='dot '+(u.enabled?'ok':'red');
+    top.appendChild(dot);
+
+    const nameEl=document.createElement('strong');
+    nameEl.className='mono';
+    nameEl.textContent=u.username;
+    top.appendChild(nameEl);
+
+    const stPill=document.createElement('span');
+    stPill.className='pill '+(u.enabled?'ok':'err');
+    stPill.textContent=u.enabled?'Active':'Suspended';
+    top.appendChild(stPill);
+
+    const qPill=document.createElement('span');
+    qPill.className=u.quota_gb?'pill mono':'pill';
+    qPill.textContent=u.quota_gb?`${u.quota_gb} GB (note)`:'Unlimited';
+    top.appendChild(qPill);
+
+    if(u.expires_at){
+      const ePill=document.createElement('span');
+      ePill.className='pill mono';
+      ePill.textContent=u.expires_at;
+      top.appendChild(ePill);
+    }
+    left.appendChild(top);
+
+    if(u.note){
+      const noteEl=document.createElement('div');
+      noteEl.className='sub';
+      noteEl.textContent=u.note;
+      left.appendChild(noteEl);
+    }
+
+    const actions=document.createElement('div');
+    actions.className='row';
+    actions.style.gap='6px';
+
+    const btnRot=document.createElement('button');
+    btnRot.className='btn btn-pri';
+    btnRot.textContent='Reset Password & Export';
+    btnRot.addEventListener('click',()=>rotateUserConfig(u.username));
+    actions.appendChild(btnRot);
+
+    const btnTog=document.createElement('button');
+    btnTog.className='btn btn-sec';
+    btnTog.textContent=u.enabled?'Suspend':'Enable';
+    btnTog.addEventListener('click',()=>toggleUser(u.username));
+    actions.appendChild(btnTog);
+
+    const btnDel=document.createElement('button');
+    btnDel.className='btn btn-danger';
+    btnDel.textContent='Delete';
+    btnDel.addEventListener('click',()=>deleteUser(u.username));
+    actions.appendChild(btnDel);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
 }
 
-function openNewUser(){document.getElementById('nu-name').value='';document.getElementById('nu-pass').value='';document.getElementById('nu-note').value='';document.getElementById('m-new-user').classList.remove('hidden');}
-function closeModal(id){document.getElementById(id).classList.add('hidden');}
+function openNewUser(){
+  document.getElementById('nu-name').value='';
+  document.getElementById('nu-pass').value='';
+  document.getElementById('nu-quota').value='';
+  document.getElementById('nu-exp').value='';
+  document.getElementById('nu-note').value='';
+  document.getElementById('m-new-user').classList.remove('hidden');
+}
+function closeModal(id){
+  document.getElementById(id).classList.add('hidden');
+  if(id==='m-delivery'){
+    currentDelivery={username:'',client_toml:'',uri:''};
+    document.getElementById('dl-creds').textContent='';
+    document.getElementById('dl-uri').textContent='';
+    document.getElementById('dl-toml').value='';
+    document.getElementById('dl-qr').replaceChildren();
+  }
+}
 
 async function createUser(){
   try{
@@ -396,11 +482,12 @@ async function createUser(){
     closeModal('m-new-user');
     await loadUsers();
     showDelivery(res);
-    toast('User created & config ready');
+    toast('User created & active immediately');
   }catch(ex){toast('Error: '+ex.message);}
 }
 
 async function rotateUserConfig(username){
+  if(!confirm(`Reset password for "${username}"?\n\nExisting devices using the old password will be disconnected on next auth, and a fresh client.toml + QR code will be generated.`))return;
   try{
     const res=await api('/api/users/rotate-config',{method:'POST',body:JSON.stringify({username})});
     showDelivery(res);
@@ -414,15 +501,23 @@ function showDelivery(d){
   document.getElementById('dl-creds').textContent=`${d.username}  /  ${d.password}`;
   document.getElementById('dl-uri').textContent=d.uri;
   document.getElementById('dl-toml').value=d.client_toml;
-  document.getElementById('dl-qr').innerHTML=renderMiniQr(d.uri);
+  const qrBox=document.getElementById('dl-qr');
+  if(d.qr_svg){
+    const doc=new DOMParser().parseFromString(d.qr_svg,'image/svg+xml');
+    const svg=doc.documentElement;
+    if(svg&&svg.nodeName.toLowerCase()==='svg'){
+      qrBox.replaceChildren(document.importNode(svg,true));
+    }else{qrBox.textContent='QR unavailable';}
+  }else{qrBox.textContent='Use Download .toml';}
   document.getElementById('m-delivery').classList.remove('hidden');
 }
 
 function downloadToml(){
   const blob=new Blob([currentDelivery.client_toml],{type:'text/plain;charset=utf-8'});
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;
   a.download=`turbo-${currentDelivery.username}.toml`;a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(()=>URL.revokeObjectURL(url),1500);
 }
 
 async function toggleUser(username){
@@ -478,28 +573,19 @@ async function loadLogs(){
 }
 
 function copyPin(){copyText(currentPin,'Copied SPKI Pin');}
-function copyText(t,m){navigator.clipboard?.writeText(t).then(()=>toast(m)).catch(()=>toast('Copy failed'));}
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function escAttr(s){return esc(s).replace(/\\/g,'\\\\');}
-
-// Compact deterministic visual QR badge (encodes payload cleanly for quick inspection)
-function renderMiniQr(text){
-  const n=25;let h=2166136261;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);
-  const finder=(r,c)=>((r<7&&c<7)||(r<7&&c>=n-7)||(r>=n-7&&c<7));
-  const finderOn=(r,c)=>{const lr=r>=n-7?r-(n-7):r,lc=c>=n-7?c-(n-7):c;return lr===0||lr===6||lc===0||lc===6||(lr>=2&&lr<=4&&lc>=2&&lc<=4);};
-  let rects='';
-  for(let r=0;r<n;r++){for(let c=0;c<n;c++){
-    let on=false;
-    if(finder(r,c))on=finderOn(r,c);
-    else if(r===6||c===6)on=(r+c)%2===0;
-    else{h=Math.imul(h^(r*31+c*17+text.charCodeAt((r*n+c)%text.length)),16777619);on=(h&3)===0||(h&7)===3;}
-    if(on)rects+=`<rect x="${c+1}" y="${r+1}" width="1" height="1"/>`;
-  }}
-  return `<svg width="144" height="144" viewBox="0 0 ${n+2} ${n+2}" shape-rendering="crispEdges"><rect width="${n+2}" height="${n+2}" fill="#fff"/><g fill="#08080a">${rects}</g><rect x="12" y="12" width="3" height="3" fill="#d71921"/></svg>`;
+function copyText(t,m){
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(t).then(()=>toast(m)).catch(()=>toast('Copy failed'));
+  }else{
+    const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast(m);}catch(_){toast('Copy failed');}
+    document.body.removeChild(ta);
+  }
 }
 
 // Auto-check existing session on load
-api('/api/status').then(()=>{showApp();refreshAll();}).catch(()=>showLogin());
+refreshAll().then(()=>showApp()).catch(()=>showLogin());
 </script>
 </body>
 </html>

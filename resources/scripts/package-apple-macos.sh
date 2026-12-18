@@ -7,6 +7,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="${VERSION:-0.1.0}"
+MARKETING_VER="${VERSION#v}"
+MARKETING_VER="${MARKETING_VER%%-*}"
 OUT_DIR="${OUT_DIR:-dist}"
 SIGN_ARGS="${SIGN_ARGS:-CODE_SIGNING_ALLOWED=NO}"
 
@@ -16,7 +18,7 @@ echo "==> Building libturbo_ffi.a for macOS (arm64 + x86_64)..."
 cargo rustc --locked -p turbo-ffi --target aarch64-apple-darwin --release --crate-type staticlib
 cargo rustc --locked -p turbo-ffi --target x86_64-apple-darwin --release --crate-type staticlib
 
-echo "==> Building SwiftUI macOS Turbo.app..."
+echo "==> Building SwiftUI macOS Turbo.app (MARKETING_VERSION=$MARKETING_VER)..."
 DERIVED="$ROOT_DIR/target/xcode-macos"
 rm -rf "$DERIVED"
 xcodebuild \
@@ -25,6 +27,7 @@ xcodebuild \
     -configuration Release \
     -sdk macosx \
     -derivedDataPath "$DERIVED" \
+    MARKETING_VERSION="$MARKETING_VER" \
     $SIGN_ARGS \
     build
 

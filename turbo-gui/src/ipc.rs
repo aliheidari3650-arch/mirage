@@ -73,6 +73,12 @@ mod winsec {
     }
 
     fn to_io(e: windows::core::Error) -> io::Error {
+        let code = e.code().0 as u32;
+        // Preserve FACILITY_WIN32 error codes (e.g. ERROR_ACCESS_DENIED = 5 ->
+        // ErrorKind::PermissionDenied) so the Medium-to-High UAC check works.
+        if (code & 0xFFFF_0000) == 0x8007_0000 {
+            return io::Error::from_raw_os_error((code & 0xFFFF) as i32);
+        }
         io::Error::other(e)
     }
 
@@ -906,6 +912,82 @@ pub fn open_log_file_safely_for(path: &Path, log_owner_uid: Option<u32>) -> io::
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
+}
+
+/// Opens and reads a regular config file via `O_NOFOLLOW` directory walk and
+/// `openat`, eliminating TOCTOU races between path validation and parsing.
+///
+/// When `expected_owner_uid` is `Some(uid)`, strictly requires the config file
+/// to be owned by `uid` (never allowing root-owned files like `/etc/shadow`).
+#[cfg(unix)]
+pub fn read_config_file_safely_for(
+    path: &Path,
+    expected_owner_uid: Option<u32>,
+) -> io::Result<String> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+    let deny = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing config file {}: {why}", path.display()),
+        )
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| deny("path has no file name"))?;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| deny("path contains a NUL byte"))?;
+
+    let dir = open_dir_nofollow_walk(parent)?;
+    // SAFETY: dir and c_name are valid for the duration of the call.
+    let raw = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a freshly opened descriptor owned exclusively by `file`.
+    let file = unsafe { fs::File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(deny(
+            "must be a regular file (not a symlink or special file)",
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(deny("file has multiple hard links"));
+    }
+    if let Some(expected) = expected_owner_uid {
+        if meta.uid() != expected {
+            return Err(deny(&format!(
+                "owner uid {} does not match invoking user {expected}",
+                meta.uid()
+            )));
+        }
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(deny("config file exceeds 1 MiB limit"));
+    }
+
+    let mut content = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(deny("config file exceeds 1 MiB limit"));
+    }
+    Ok(content)
 }
 
 #[cfg(unix)]

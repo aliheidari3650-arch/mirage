@@ -15,6 +15,7 @@ use crate::error::{NetworkError, Result};
 use crate::transport::crypto::{FrameCipher, TAG_SIZE};
 use bytes::{BufMut, BytesMut};
 use rand::RngCore;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Frame type: Data packet
@@ -24,9 +25,12 @@ const FRAME_TYPE_PADDING: u8 = 0x01;
 /// Frame type: Heartbeat (keep-alive)
 const FRAME_TYPE_HEARTBEAT: u8 = 0x02;
 
-/// Maximum consecutive non-DATA frames (PADDING/HEARTBEAT) accepted before
-/// failing closed to prevent a peer from stalling `recv_packet` indefinitely.
-const MAX_CONSECUTIVE_NON_DATA_FRAMES: usize = 64;
+/// Sliding window for bounding consecutive non-DATA control frames
+/// (PADDING/HEARTBEAT). Slow legitimate heartbeats (every 5s) and obfuscation
+/// jitter (every 0.5-8s) stay far below this cap indefinitely, while a peer
+/// flooding control frames to stall `recv_packet` fails closed immediately.
+const NON_DATA_BURST_WINDOW: Duration = Duration::from_secs(2);
+const MAX_NON_DATA_PER_WINDOW: usize = 128;
 
 /// Encodes a compact frame header.
 /// Format: [1 byte type] [2 bytes length BE]
@@ -82,6 +86,8 @@ pub struct FramedReader<R> {
     reader: R,
     read_buffer: BytesMut,
     cipher: Option<FrameCipher>,
+    non_data_window_start: Option<Instant>,
+    non_data_in_window: usize,
 }
 
 impl<R: AsyncRead + Unpin> FramedReader<R> {
@@ -90,6 +96,8 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
             reader,
             read_buffer: BytesMut::with_capacity(2048),
             cipher: None,
+            non_data_window_start: None,
+            non_data_in_window: 0,
         }
     }
 
@@ -114,10 +122,40 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
         Ok(Some(plaintext))
     }
 
+    #[inline]
+    fn reset_non_data_burst(&mut self) {
+        self.non_data_window_start = None;
+        self.non_data_in_window = 0;
+    }
+
+    #[inline]
+    fn record_non_data_frame(&mut self) -> Result<()> {
+        let now = Instant::now();
+        match self.non_data_window_start {
+            Some(start) if now.saturating_duration_since(start) < NON_DATA_BURST_WINDOW => {
+                self.non_data_in_window += 1;
+                if self.non_data_in_window > MAX_NON_DATA_PER_WINDOW {
+                    return Err(NetworkError::PacketError {
+                        reason: format!(
+                            "Exceeded maximum non-DATA frames ({}) within {}s",
+                            MAX_NON_DATA_PER_WINDOW,
+                            NON_DATA_BURST_WINDOW.as_secs()
+                        ),
+                    }
+                    .into());
+                }
+            }
+            _ => {
+                self.non_data_window_start = Some(now);
+                self.non_data_in_window = 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Receives a data packet from the reader, skipping authenticated padding/heartbeat frames.
     /// If a cipher is set, all frames (DATA, PADDING, HEARTBEAT) are authenticated and decrypted.
     pub async fn recv_packet(&mut self) -> Result<BytesMut> {
-        let mut non_data_count = 0usize;
         loop {
             let type_byte = read_frame(&mut self.reader, &mut self.read_buffer).await?;
             match type_byte {
@@ -126,22 +164,14 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
                         self.read_buffer.clear();
                         self.read_buffer.extend_from_slice(&plaintext);
                     }
+                    self.reset_non_data_burst();
                     return Ok(self.read_buffer.split());
                 }
                 FRAME_TYPE_PADDING | FRAME_TYPE_HEARTBEAT => {
                     // Authenticate control frames when inner encryption is enabled so an
                     // active middlebox/CDN cannot drop, inject, or tamper with them.
                     let _ = self.decrypt_current_frame(type_byte)?;
-                    non_data_count += 1;
-                    if non_data_count > MAX_CONSECUTIVE_NON_DATA_FRAMES {
-                        return Err(NetworkError::PacketError {
-                            reason: format!(
-                                "Exceeded maximum consecutive non-DATA frames ({})",
-                                MAX_CONSECUTIVE_NON_DATA_FRAMES
-                            ),
-                        }
-                        .into());
-                    }
+                    self.record_non_data_frame()?;
                 }
                 other => {
                     return Err(NetworkError::PacketError {
@@ -164,7 +194,6 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
     where
         F: FnOnce(&[u8]),
     {
-        let mut non_data_count = 0usize;
         loop {
             let type_byte = read_frame(&mut self.reader, &mut self.read_buffer).await?;
             match type_byte {
@@ -174,20 +203,12 @@ impl<R: AsyncRead + Unpin> FramedReader<R> {
                     } else {
                         write_fn(&self.read_buffer);
                     }
+                    self.reset_non_data_burst();
                     return Ok(());
                 }
                 FRAME_TYPE_PADDING | FRAME_TYPE_HEARTBEAT => {
                     let _ = self.decrypt_current_frame(type_byte)?;
-                    non_data_count += 1;
-                    if non_data_count > MAX_CONSECUTIVE_NON_DATA_FRAMES {
-                        return Err(NetworkError::PacketError {
-                            reason: format!(
-                                "Exceeded maximum consecutive non-DATA frames ({})",
-                                MAX_CONSECUTIVE_NON_DATA_FRAMES
-                            ),
-                        }
-                        .into());
-                    }
+                    self.record_non_data_frame()?;
                 }
                 other => {
                     return Err(NetworkError::PacketError {
@@ -648,5 +669,41 @@ mod tests {
         // Gap of 1..=3 below the top tier: jumps to the next tier.
         assert_eq!(pad_target_len(1399), Some(4096));
         assert_eq!(pad_target_len(253), Some(512));
+    }
+
+    #[tokio::test]
+    async fn rapid_non_data_flood_fails_closed() {
+        let mut wire = Vec::new();
+        for _ in 0..=(MAX_NON_DATA_PER_WINDOW + 1) {
+            wire.extend_from_slice(&[FRAME_TYPE_HEARTBEAT, 0, 0]);
+        }
+        let mut reader = FramedReader::new(wire.as_slice());
+        let err = reader.recv_packet().await.unwrap_err();
+        assert!(
+            err.to_string().contains("Exceeded maximum non-DATA frames"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_non_data_frames_across_windows_do_not_disconnect() {
+        let mut wire = Vec::new();
+        // 80 consecutive heartbeats would have tripped the old static 64 cap,
+        // and when spread across window resets they must succeed cleanly.
+        for _ in 0..80 {
+            wire.extend_from_slice(&[FRAME_TYPE_HEARTBEAT, 0, 0]);
+        }
+        wire.extend_from_slice(&[FRAME_TYPE_DATA, 0, 4]);
+        wire.extend_from_slice(b"ping");
+
+        let mut reader = FramedReader::new(wire.as_slice());
+        // Simulate an expired window before the burst: still well below 128/2s.
+        reader.non_data_window_start =
+            Some(Instant::now() - NON_DATA_BURST_WINDOW - Duration::from_secs(1));
+        reader.non_data_in_window = MAX_NON_DATA_PER_WINDOW;
+
+        let pkt = reader.recv_packet().await.expect("must accept data packet");
+        assert_eq!(&pkt[..], b"ping");
+        assert_eq!(reader.non_data_in_window, 0);
     }
 }

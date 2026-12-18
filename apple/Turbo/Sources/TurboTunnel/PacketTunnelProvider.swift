@@ -114,6 +114,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let log = Logger(subsystem: "com.mciart.turbo.tunnel", category: "tunnel")
     private static let memLog = Logger(subsystem: "com.mciart.turbo.tunnel", category: "memory")
     private let stateLock = NSLock()
+    /// Dedicated non-Tokio serial queue for stopping and deallocating
+    /// `TurboBridge` so `turbo_destroy` never runs on a Tokio worker thread.
+    private let teardownQueue = DispatchQueue(label: "com.mciart.turbo.teardown")
     private var bridge: TurboBridge?
     /// Batched packet writer for downlink (Rust → TUN)
     private var writeBuffer: PacketWriteBuffer?
@@ -142,6 +145,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private var skipNextPathChange = false
     /// Guard against double network-change restarts
     private var networkChangeRestarting = false
+
+    private func teardownBridgeAsync(_ bridge: TurboBridge?, then done: (() -> Void)? = nil) {
+        guard let bridge else {
+            done?()
+            return
+        }
+        teardownQueue.async {
+            bridge.stop()
+            // `bridge` drops cleanly here on `teardownQueue` (never a Tokio thread).
+            done?()
+        }
+    }
 
     private func currentBridge() -> TurboBridge? {
         stateLock.lock()
@@ -253,7 +268,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.writeBuffer = nil
                 stateLock.unlock()
                 staleBuf?.flush()
-                staleBridge?.stop()
+                self.teardownBridgeAsync(staleBridge)
             }
             completionHandler(error)
         }
@@ -426,8 +441,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         bridge = nil
         stateLock.unlock()
         buf?.flush()
-        activeBridge?.stop()
-        completionHandler()
+        teardownBridgeAsync(activeBridge) {
+            completionHandler()
+        }
     }
 
     // MARK: - Network Change Detection

@@ -12,6 +12,19 @@ enum TurboConstants {
     /// Shared Keychain service identifier for encrypted tunnel TOML configs
     static let keychainService = "com.mciart.turbo.tunnels"
 
+    /// Resolved Keychain Access Group (`$(AppIdentifierPrefix)group.com.mciart.turbo`)
+    /// when signed with an Apple Development/Distribution team so the main app
+    /// and the Network Extension share Keychain items cleanly. Returns `nil` in
+    /// unsigned/simulator builds where `AppIdentifierPrefix` is unset.
+    static var keychainAccessGroup: String? {
+        guard let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String else {
+            return nil
+        }
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("$") else { return nil }
+        return trimmed + appGroupID
+    }
+
     /// UserDefaults suite shared between app and extension (metadata only; NO secrets)
     static var sharedDefaults: UserDefaults {
         UserDefaults(suiteName: appGroupID) ?? .standard
@@ -34,15 +47,18 @@ enum TurboConstants {
 /// iCloud/Finder backups or unencrypted App Group plist files.
 enum TurboKeychain {
     private static func baseQuery(for tunnelID: String) -> [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: TurboConstants.keychainService,
             kSecAttrAccount as String: tunnelID,
             kSecUseDataProtectionKeychain as String: true,
         ]
+        if let accessGroup = TurboConstants.keychainAccessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
     }
 
-    @discardableResult
     static func saveToml(_ toml: String, for tunnelID: String) -> Bool {
         guard let data = toml.data(using: .utf8) else { return false }
         var query = baseQuery(for: tunnelID)
@@ -56,7 +72,14 @@ enum TurboKeychain {
             for (k, v) in attributes {
                 query[k] = v
             }
-            return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+            let addStatus = SecItemAdd(query as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                NSLog("[TurboKeychain] SecItemAdd failed for %@: OSStatus=%d", tunnelID, addStatus)
+            }
+            return addStatus == errSecSuccess
+        }
+        if status != errSecSuccess {
+            NSLog("[TurboKeychain] SecItemUpdate failed for %@: OSStatus=%d", tunnelID, status)
         }
         return status == errSecSuccess
     }
@@ -69,6 +92,9 @@ enum TurboKeychain {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else {
+            if status != errSecItemNotFound {
+                NSLog("[TurboKeychain] SecItemCopyMatching failed for %@: OSStatus=%d", tunnelID, status)
+            }
             return nil
         }
         return String(data: data, encoding: .utf8)
@@ -76,6 +102,9 @@ enum TurboKeychain {
 
     static func deleteToml(for tunnelID: String) {
         let query = baseQuery(for: tunnelID)
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            NSLog("[TurboKeychain] SecItemDelete failed for %@: OSStatus=%d", tunnelID, status)
+        }
     }
 }

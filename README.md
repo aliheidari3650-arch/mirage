@@ -152,22 +152,24 @@ With `obfuscation.inner_encryption = true` and a shared `camouflage.inner_key` (
 
 ## Supported platforms and installation
 
-| Platform | Architecture | How |
+| Platform | Architecture | Release Packages & Apps |
 |---|---|---|
-| Linux | x86_64 (release packages); aarch64 builds from source | CLI (`turbo`) and desktop GUI (Iced) |
-| macOS | aarch64 (release binaries); x86_64 needs a self-build | Native SwiftUI app, desktop GUI, CLI |
-| Windows | x86_64 | Desktop GUI + CLI (Wintun) |
-| iPhone / iPad | aarch64 | Native SwiftUI app (Network Extension), **built from source with Xcode** |
+| Linux (Debian / Ubuntu / Fedora / RHEL) | x86_64 (release packages); aarch64 builds from source | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` — CLI (`turbo`), `turbo-ctl`, Web Panel, Desktop GUI (Iced) |
+| macOS | arm64 (Apple Silicon) + Universal SwiftUI | `turbo-<tag>-macos-arm64.dmg` (Iced GUI), `Mirage-<tag>-macos-swiftui.dmg` (native SwiftUI, unsigned without signing secrets), `.tar.gz` |
+| Windows | x86_64 | `turbo-<tag>-windows-x86_64-setup.exe` + `.zip` (Desktop GUI + CLI + Wintun) |
+| iPhone / iPad | arm64 | `Mirage-<tag>-ios-arm64.ipa` (native SwiftUI + Network Extension; unsigned in CI — re-sign with your own Apple Developer Team / Xcode / AltStore / SideStore) |
+| Android | arm64-v8a, armeabi-v7a | Universal `.apk` (`*-android-debug-preview.apk` when no release keystore secret is set; signed release `.apk`/`.aab` when keystore secrets are configured) |
 | FreeBSD | x86_64, aarch64 | **Experimental.** No native route backend on non-Linux/macOS Unix targets (route lookups and installs fail closed with an error rather than running unrouted), no CI or release builds |
-| Android | - | Frozen skeleton in `android/`, **not shipped** |
 
 ### Linux
 
-**From crates.io:**
+**One-command Server + Web Admin Panel installer:**
 
 ```bash
-cargo install turbo-vpn        # installs the `turbo` binary
+curl -fsSL https://raw.githubusercontent.com/aliheidari3650-arch/mirage/main/resources/scripts/install-server.sh | sudo bash
 ```
+
+**Release packages:** release builds attach `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), `.AppImage`, and `.tar.gz` for Linux x86_64 to each GitHub Release, alongside `SHA256SUMS.txt` and SLSA provenance attestations.
 
 **From source:**
 
@@ -178,11 +180,9 @@ cargo build --release
 cargo install --path turbo
 ```
 
-**Release packages:** release builds attach a `.tar.gz`, a `.deb` and an `.AppImage` for Linux x86_64 to the GitHub release (see the repository's Releases page; names look like `turbo-<tag>-linux-x86_64.deb`).
-
 ### macOS
 
-Release builds ship a `.dmg` (`turbo-<tag>-macos-arm64.dmg`, the desktop GUI `turbo-client-gui`) and a `.tar.gz` for Apple Silicon. For the native SwiftUI app, or for Intel Macs, build from source (next section).
+Release builds ship `turbo-<tag>-macos-arm64.dmg` (Iced desktop GUI + daemon), `Mirage-<tag>-macos-swiftui.dmg` (native SwiftUI app, unsigned when no Apple Developer signing secrets are configured), and `.tar.gz`.
 
 ### Windows
 
@@ -190,18 +190,22 @@ Release builds ship `turbo-<tag>-windows-x86_64-setup.exe` and a `.zip`. The tun
 
 ### iPhone, iPad and the native macOS app
 
-The native Apple app lives in `apple/Turbo` and is built from source. **There is no App Store release**, so you need Xcode and a signing team of your own.
+Release builds attach unsigned `Mirage-<tag>-ios-arm64.ipa` and `Mirage-<tag>-macos-swiftui.dmg` artifacts built on macOS CI. Because **there is no App Store release** and Apple requires code signing for Network Extensions, re-sign the `.ipa`/`.app` with your own Apple Developer team or build from source in Xcode:
 
 ```bash
 # 1. Build the Rust static libraries for all Apple platforms
 zsh resources/scripts/build-apple.sh          # release; add --debug for a debug build
 
-# 2. Open the project, pick a signing team, then Clean Build Folder and Run
+# 2. Open the project, pick your Signing Team, then Clean Build Folder and Run
 open apple/Turbo/Turbo.xcodeproj
 # Cmd+Shift+K (Clean Build Folder), then Cmd+R (Run)
 ```
 
-The app has two targets: **Turbo** (SwiftUI app: import/edit TOML configs, validate them, fetch or paste server pins, start/stop tunnels) and **TurboTunnel** (a Network Extension that runs the Rust core). More detail, including how single-family tunnels behave on Apple platforms, is in [apple/README.md](apple/README.md). The Swift side still needs verification on macOS CI.
+The app has two targets: **Turbo** (SwiftUI app: import/edit TOML configs, validate them, fetch or paste server pins, start/stop tunnels) and **TurboTunnel** (a Network Extension that runs the Rust core). More detail is in [apple/README.md](apple/README.md).
+
+### Android
+
+Release builds attach a universal Android APK built with Jetpack Compose + `libturbo_ffi.so` (`arm64-v8a` + `armeabi-v7a`). When repository keystore secrets are not configured, the CI attaches a clearly labeled debug preview APK (`*-android-debug-preview.apk`). See [android/README.md](android/README.md) for local and signed release builds.
 
 ### Docker
 

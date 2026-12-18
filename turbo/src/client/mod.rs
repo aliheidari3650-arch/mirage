@@ -604,11 +604,20 @@ impl TurboClient {
                 &self.config.network.dns_servers,
             );
             #[cfg(not(target_os = "android"))]
-            let plan = crate::network::dns::plan_desktop_dns(
-                carries_ipv4,
-                carries_ipv6,
-                &self.config.network.dns_servers,
-            );
+            let plan = {
+                let full_tunnel = self
+                    .config
+                    .network
+                    .routes
+                    .iter()
+                    .any(|r| r.prefix_len() == 0);
+                crate::network::dns::plan_desktop_dns_for_routes(
+                    carries_ipv4,
+                    carries_ipv6,
+                    &self.config.network.dns_servers,
+                    full_tunnel,
+                )
+            };
             if !plan.dropped.is_empty() {
                 warn!(
                     "Excluded DNS resolvers on address families not carried by the tunnel: {:?}; selected resolvers: {:?}",

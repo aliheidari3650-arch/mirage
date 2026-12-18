@@ -19,10 +19,15 @@ enum MiragePalette {
 struct ContentView: View {
     @Environment(TunnelStore.self) private var store
     @Environment(VPNManager.self) private var vpn
-    @State private var selectedTunnel: TunnelConfig?
+    @State private var selectedTunnelID: UUID?
     @State private var showImportDialog = false
     @State private var showError = false
     @State private var errorMessage = ""
+
+    private var selectedTunnel: TunnelConfig? {
+        guard let id = selectedTunnelID else { return nil }
+        return store.tunnels.first { $0.id == id }
+    }
 
     var body: some View {
         Group {
@@ -42,7 +47,7 @@ struct ContentView: View {
     private var macOSLayout: some View {
         NavigationSplitView {
             TunnelListView(
-                selectedTunnel: $selectedTunnel,
+                selectedTunnelID: $selectedTunnelID,
                 onImport: { showImportDialog = true }
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 255, max: 310)
@@ -76,16 +81,20 @@ struct ContentView: View {
             Group {
                 if store.tunnels.isEmpty {
                     emptyState
-                        .navigationTitle("Mirage")
+                        .navigationTitle("Turbo")
                 } else {
                     TunnelListView(
-                        selectedTunnel: $selectedTunnel,
+                        selectedTunnelID: $selectedTunnelID,
                         onImport: { showImportDialog = true }
                     )
                 }
             }
-            .navigationDestination(item: $selectedTunnel) { tunnel in
-                TunnelDetailView(tunnel: tunnel)
+            .navigationDestination(for: UUID.self) { tunnelID in
+                if let tunnel = store.tunnels.first(where: { $0.id == tunnelID }) {
+                    TunnelDetailView(tunnel: tunnel)
+                } else {
+                    emptyState
+                }
             }
         }
         .fileImporter(
@@ -174,7 +183,7 @@ struct ContentView: View {
             guard let url = urls.first else { return }
             do {
                 let tunnel = try store.importFromFile(url)
-                selectedTunnel = tunnel
+                selectedTunnelID = tunnel.id
                 let toml = tunnel.tomlContent
                 let validationError = await Task.detached(priority: .utility) {
                     TurboConfigBridge.validateConfig(toml)

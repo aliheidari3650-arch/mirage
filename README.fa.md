@@ -186,28 +186,30 @@ SNI می‌گوید «microsoft.com» ولی سرور **گواهی خودش** ر
 
 ## پلتفرم‌های پشتیبانی‌شده و نصب
 
-| پلتفرم | معماری | روش |
+| پلتفرم | معماری | بسته‌های انتشار و اپ‌ها |
 |---|---|---|
-| Linux | x86_64 (بسته‌های release)؛ aarch64 از سورس ساخته می‌شود | CLI (`turbo`) و رابط گرافیکی دسکتاپ (Iced) |
-| macOS | aarch64 (باینری‌های release)؛ x86_64 نیاز به build شخصی دارد | اپ بومی SwiftUI، رابط گرافیکی دسکتاپ، CLI |
-| Windows | x86_64 | رابط گرافیکی دسکتاپ + CLI (Wintun) |
-| iPhone / iPad | aarch64 | اپ بومی SwiftUI (Network Extension)، **با Xcode از سورس ساخته می‌شود** |
-| FreeBSD | x86_64, aarch64 | **آزمایشی.** در هدف‌های یونیکسی غیر از Linux/macOS هیچ بک‌اند بومی مسیر وجود ندارد (جست‌وجو و نصب مسیر به‌جای اجرای بی‌مسیر، به‌صورت fail-closed با خطا متوقف می‌شود)، بدون CI و بدون build انتشار |
-| Android | - | اسکلت منجمدشده در `android/`، **منتشر نمی‌شود** |
+| Linux (Debian / Ubuntu / Fedora / RHEL) | x86_64 (بسته‌های release)؛ aarch64 از سورس | `.deb`، `.rpm`، `.AppImage`، `.tar.gz` — CLI (`turbo`)، `turbo-ctl`، پنل وب و رابط گرافیکی دسکتاپ |
+| macOS | arm64 (Apple Silicon) + اپ SwiftUI | `turbo-<tag>-macos-arm64.dmg` (دسکتاپ Iced)، `Mirage-<tag>-macos-swiftui.dmg` (اپ بومی SwiftUI، بدون امضا در نبود کلید اپل)، `.tar.gz` |
+| Windows | x86_64 | `turbo-<tag>-windows-x86_64-setup.exe` و `.zip` (اپ دسکتاپ + CLI + Wintun) |
+| iPhone / iPad | arm64 | `Mirage-<tag>-ios-arm64.ipa` (اپ بومی SwiftUI + Network Extension؛ در CI بدون امضا — نیازمند امضای شخصی با Xcode / AltStore / SideStore) |
+| Android | arm64-v8a, armeabi-v7a | فایل `.apk` یونیورسال (`*-android-debug-preview.apk` در نبود keystore انتشار؛ نسخهٔ امضاشده در صورت تنظیم secrets) |
+| FreeBSD | x86_64, aarch64 | **آزمایشی.** بدون بک‌اند بومی مسیر (fail-closed) و بدون CI/بیلد انتشار |
 
 <a id="linux"></a>
 
 ### Linux
 
-**از crates.io:**
+**نصب تک‌خطی سرور + پنل مدیریت وب:**
 
 </div>
 
 ```bash
-cargo install turbo-vpn        # installs the `turbo` binary
+curl -fsSL https://raw.githubusercontent.com/aliheidari3650-arch/mirage/main/resources/scripts/install-server.sh | sudo bash
 ```
 
 <div dir="rtl">
+
+**بسته‌های release:** بیلدهای انتشار شامل `.deb` (دبیان/اوبونتو)، `.rpm` (فدورا/RHEL)، `.AppImage` و `.tar.gz` به‌همراه `SHA256SUMS.txt` و گواهی SLSA هستند.
 
 **از سورس:**
 
@@ -222,25 +224,23 @@ cargo install --path turbo
 
 <div dir="rtl">
 
-**بسته‌های release:** بیلدهای انتشار یک `.tar.gz`، یک `.deb` و یک `.AppImage` برای Linux x86_64 به release گیت‌هاب پیوست می‌کنند (صفحهٔ Releases مخزن را ببینید؛ نام‌ها شبیه `turbo-<tag>-linux-x86_64.deb` هستند).
-
 <a id="macos"></a>
 
 ### macOS
 
-بیلدهای انتشار یک `.dmg` (به نام `turbo-<tag>-macos-arm64.dmg`، همان رابط گرافیکی دسکتاپ `turbo-client-gui`) و یک `.tar.gz` برای Apple Silicon دارند. برای اپ بومی SwiftUI، یا برای مک‌های اینتلی، از سورس بسازید (بخش بعد).
+بیلدهای انتشار شامل `turbo-<tag>-macos-arm64.dmg` (اپ دسکتاپ)، `Mirage-<tag>-macos-swiftui.dmg` (اپ بومی SwiftUI) و `.tar.gz` برای Apple Silicon هستند.
 
 <a id="windows"></a>
 
 ### Windows
 
-بیلدهای انتشار شامل `turbo-<tag>-windows-x86_64-setup.exe` و یک `.zip` هستند. تونل از [Wintun](https://www.wintun.net/) استفاده می‌کند.
+بیلدهای انتشار شامل `turbo-<tag>-windows-x86_64-setup.exe` و `.zip` هستند. تونل از [Wintun](https://www.wintun.net/) استفاده می‌کند.
 
 <a id="iphone-ipad-and-the-native-macos-app"></a>
 
 ### iPhone، iPad و اپ بومی macOS
 
-اپ بومی اپل در `apple/Turbo` قرار دارد و از سورس ساخته می‌شود. **نسخهٔ App Store وجود ندارد**، پس به Xcode و یک signing team شخصی نیاز دارید.
+بیلدهای انتشار فایل‌های بدون امضای `Mirage-<tag>-ios-arm64.ipa` و `Mirage-<tag>-macos-swiftui.dmg` را پیوست می‌کنند. چون **نسخهٔ App Store وجود ندارد** و اپل برای Network Extension نیاز به امضای کد دارد، باید آن را با حساب توسعه‌دهندهٔ اپل خودتان امضا کنید یا از سورس در Xcode بسازید:
 
 </div>
 
@@ -248,14 +248,18 @@ cargo install --path turbo
 # 1. Build the Rust static libraries for all Apple platforms
 zsh resources/scripts/build-apple.sh          # release; add --debug for a debug build
 
-# 2. Open the project, pick a signing team, then Clean Build Folder and Run
+# 2. Open the project, pick your Signing Team, then Clean Build Folder and Run
 open apple/Turbo/Turbo.xcodeproj
 # Cmd+Shift+K (Clean Build Folder), then Cmd+R (Run)
 ```
 
 <div dir="rtl">
 
-این اپ دو target دارد: **Turbo** (اپ SwiftUI: درون‌ریزی/ویرایش پیکربندی‌های TOML، اعتبارسنجی آن‌ها، گرفتن یا چسباندن pin سرور، روشن/خاموش‌کردن تونل‌ها) و **TurboTunnel** (یک Network Extension که هستهٔ Rust را اجرا می‌کند). جزئیات بیشتر، از جمله رفتار تونل‌های تک‌خانواده روی پلتفرم‌های اپل، در [apple/README.md](apple/README.md) است. سمت Swift هنوز به راستی‌آزمایی روی CI مک نیاز دارد.
+این اپ دو target دارد: **Turbo** (اپ SwiftUI) و **TurboTunnel** (Network Extension با هستهٔ Rust). جزئیات بیشتر در [apple/README.md](apple/README.md) است.
+
+### Android
+
+بیلدهای انتشار فایل APK یونیورسال (`arm64-v8a` و `armeabi-v7a`) با Jetpack Compose و `libturbo_ffi.so` را پیوست می‌کنند (در نبود کلید keystore در secrets مخزن، نسخهٔ پیش‌نمایش با برچسب `*-android-debug-preview.apk` منتشر می‌شود). جزئیات بیشتر در [android/README.md](android/README.md) است.
 
 <a id="docker"></a>
 

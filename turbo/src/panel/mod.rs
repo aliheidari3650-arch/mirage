@@ -14,6 +14,8 @@
 //! - Zero shell invocation: `systemctl` and `journalctl` are invoked directly with
 //!   strictly validated fixed argument vectors.
 
+mod qr;
+
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -31,10 +33,11 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tracing::{error, info, warn};
+use tokio::sync::Semaphore;
+use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::config::{FromPath, ServerConfig};
+use crate::config::{user_safe_config_error, ConfigErrorOrigin, FromPath, ServerConfig};
 use crate::protocol::camouflage::spki_pin_from_pem;
 use crate::users_file::{load_users_file, save_users_file, User};
 use crate::{Result, TurboError};
@@ -42,6 +45,10 @@ use crate::{Result, TurboError};
 const PANEL_HTML: &str = include_str!("../../resources/panel.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_CONCURRENT_ARGON2: usize = 4;
+const ARGON2_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PASSWORD_BYTES: usize = 256;
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const MAX_SESSIONS: usize = 128;
 const MAX_LOGIN_FAILURES: u32 = 5;
@@ -109,6 +116,7 @@ struct PanelState {
     sessions: DashMap<String, SessionRecord>,
     login_failures: DashMap<IpAddr, (u32, Instant)>,
     file_lock: tokio::sync::Mutex<()>,
+    hash_limiter: Arc<Semaphore>,
 }
 
 // ─── Public CLI Entrypoints ──────────────────────────────────────────────────
@@ -313,7 +321,9 @@ where
         sessions: DashMap::new(),
         login_failures: DashMap::new(),
         file_lock: tokio::sync::Mutex::new(()),
+        hash_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
     });
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     tokio::pin!(shutdown);
     loop {
@@ -330,14 +340,21 @@ where
                         continue;
                     }
                 };
+                let Ok(conn_permit) = conn_limiter.clone().try_acquire_owned() else {
+                    debug!("Panel connection limit ({}) reached; dropping {}", MAX_CONCURRENT_CONNS, peer.ip());
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 let acceptor = tls_acceptor.clone();
                 tokio::spawn(async move {
+                    let _permit = conn_permit;
                     if let Some(acc) = acceptor {
-                        if let Ok(Ok(tls_stream)) =
-                            tokio::time::timeout(IO_TIMEOUT, tokio_boring::accept(&acc, tcp)).await
-                        {
-                            let _ = handle_connection(tls_stream, peer.ip(), state).await;
+                        match tokio::time::timeout(IO_TIMEOUT, tokio_boring::accept(&acc, tcp)).await {
+                            Ok(Ok(tls_stream)) => {
+                                let _ = handle_connection(tls_stream, peer.ip(), state).await;
+                            }
+                            Ok(Err(e)) => debug!("Panel TLS handshake failed from {}: {}", peer.ip(), e),
+                            Err(_) => debug!("Panel TLS handshake timed out from {}", peer.ip()),
                         }
                     } else {
                         let _ = handle_connection(tcp, peer.ip(), state).await;
@@ -346,6 +363,23 @@ where
             }
         }
     }
+}
+
+async fn run_panel_hash_job<T, F>(limiter: &Arc<Semaphore>, job: F) -> std::result::Result<T, ()>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = tokio::time::timeout(ARGON2_WAIT_TIMEOUT, limiter.clone().acquire_owned())
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| ())
 }
 
 fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<Arc<SslAcceptor>> {
@@ -360,6 +394,9 @@ fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<Arc<SslAccept
     builder
         .set_private_key_file(key_path, SslFiletype::PEM)
         .map_err(|e| TurboError::config_error(format!("Panel key error: {}", e)))?;
+    builder
+        .check_private_key()
+        .map_err(|e| TurboError::config_error(format!("Panel cert/key mismatch: {}", e)))?;
     Ok(Arc::new(builder.build()))
 }
 
@@ -698,27 +735,83 @@ struct LoginReq {
     password: String,
 }
 
-async fn handle_login(req: &HttpRequest, peer_ip: IpAddr, state: &Arc<PanelState>) -> HttpResponse {
-    // Check brute-force rate limit
-    let now = Instant::now();
-    if let Some(entry) = state.login_failures.get(&peer_ip) {
-        let (count, last) = *entry;
-        if count >= MAX_LOGIN_FAILURES && now.duration_since(last) < LOCKOUT_DURATION {
-            let mut resp = HttpResponse::err(
-                429,
-                "Too Many Requests",
-                "Too many failed login attempts. Try again later.",
-            );
-            resp.extra_headers
-                .push(("Retry-After".to_string(), "900".to_string()));
-            return resp;
+fn load_users_or_empty(path: &Path) -> Result<DashMap<String, User>> {
+    match load_users_file(path) {
+        Ok(map) => Ok(map),
+        Err(TurboError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DashMap::new())
         }
+        Err(e) => Err(e),
     }
+}
 
+fn validate_user_password(password: &str) -> std::result::Result<(), &'static str> {
+    if password.len() < 8 || password.len() > 128 {
+        return Err("User password must be 8..=128 bytes");
+    }
+    if password.chars().any(char::is_control) {
+        return Err("User password cannot contain control characters");
+    }
+    Ok(())
+}
+
+async fn handle_login(req: &HttpRequest, peer_ip: IpAddr, state: &Arc<PanelState>) -> HttpResponse {
     let payload: LoginReq = match serde_json::from_slice(&req.body) {
         Ok(p) => p,
         Err(_) => return HttpResponse::err(400, "Bad Request", "Invalid login payload"),
     };
+    if payload.password.len() > MAX_PASSWORD_BYTES || payload.username.len() > 128 {
+        return HttpResponse::err(400, "Bad Request", "Credentials exceed maximum length");
+    }
+
+    // Reserve an attempt BEFORE spawning Argon2id so concurrent bursts from the
+    // same IP cannot bypass MAX_LOGIN_FAILURES before the first hash completes.
+    let now = Instant::now();
+    if state.login_failures.len() >= MAX_RATE_LIMIT_IPS
+        && !state.login_failures.contains_key(&peer_ip)
+    {
+        state
+            .login_failures
+            .retain(|_, (_, ts)| now.duration_since(*ts) < LOCKOUT_DURATION);
+        if state.login_failures.len() >= MAX_RATE_LIMIT_IPS {
+            let mut resp = HttpResponse::err(
+                429,
+                "Too Many Requests",
+                "Authentication rate limit busy. Try again later.",
+            );
+            resp.extra_headers
+                .push(("Retry-After".to_string(), "60".to_string()));
+            return resp;
+        }
+    }
+
+    let mut locked_out = false;
+    state
+        .login_failures
+        .entry(peer_ip)
+        .and_modify(|(c, ts)| {
+            if now.duration_since(*ts) >= LOCKOUT_DURATION {
+                *c = 1;
+                *ts = now;
+            } else if *c >= MAX_LOGIN_FAILURES {
+                locked_out = true;
+            } else {
+                *c = c.saturating_add(1);
+                *ts = now;
+            }
+        })
+        .or_insert((1, now));
+
+    if locked_out {
+        let mut resp = HttpResponse::err(
+            429,
+            "Too Many Requests",
+            "Too many failed login attempts. Try again later.",
+        );
+        resp.extra_headers
+            .push(("Retry-After".to_string(), "900".to_string()));
+        return resp;
+    }
 
     let (expected_user, expected_hash, secret_path) = {
         let cfg = state.config.read().expect("panel config lock");
@@ -737,38 +830,37 @@ async fn handle_login(req: &HttpRequest, peer_ip: IpAddr, state: &Arc<PanelState
     };
     let password = Zeroizing::new(payload.password);
 
-    let pass_ok = tokio::task::spawn_blocking(move || verify_password(&password, &verify_target))
-        .await
-        .unwrap_or(false);
+    let pass_ok = match run_panel_hash_job(&state.hash_limiter, move || {
+        verify_password(&password, &verify_target)
+    })
+    .await
+    {
+        Ok(ok) => ok,
+        Err(()) => {
+            return HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Authentication service busy. Please retry.",
+            );
+        }
+    };
 
     if !(user_matches && pass_ok) {
-        if state.login_failures.len() >= MAX_RATE_LIMIT_IPS {
-            state
-                .login_failures
-                .retain(|_, (_, ts)| now.duration_since(*ts) < LOCKOUT_DURATION);
-        }
-        state
-            .login_failures
-            .entry(peer_ip)
-            .and_modify(|(c, ts)| {
-                if now.duration_since(*ts) >= LOCKOUT_DURATION {
-                    *c = 1;
-                } else {
-                    *c = c.saturating_add(1);
-                }
-                *ts = now;
-            })
-            .or_insert((1, now));
         return HttpResponse::err(401, "Unauthorized", "Invalid username or password");
     }
 
     state.login_failures.remove(&peer_ip);
 
-    // Prune expired sessions and cap table size
+    // Prune expired sessions and cap table size (evict earliest-expiring)
     state.sessions.retain(|_, v| v.expires_at > now);
     if state.sessions.len() >= MAX_SESSIONS {
-        if let Some(first_key) = state.sessions.iter().next().map(|e| e.key().clone()) {
-            state.sessions.remove(&first_key);
+        if let Some(oldest_key) = state
+            .sessions
+            .iter()
+            .min_by_key(|e| e.value().expires_at)
+            .map(|e| e.key().clone())
+        {
+            state.sessions.remove(&oldest_key);
         }
     }
 
@@ -896,10 +988,19 @@ async fn handle_list_users(state: &Arc<PanelState>) -> HttpResponse {
     let cfg = state.config.read().expect("panel config lock").clone();
     let srv = match ServerConfig::from_path(&cfg.server_config_path, "TURBO_") {
         Ok(s) => s,
-        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return HttpResponse::err(
+                500,
+                "Internal Server Error",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e)),
+            )
+        }
     };
 
-    let active_users = load_users_file(&srv.authentication.users_file).unwrap_or_default();
+    let active_users = match load_users_or_empty(&srv.authentication.users_file) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+    };
     let meta = load_users_meta(&cfg.users_meta_path);
 
     let mut names: Vec<String> = active_users.iter().map(|e| e.key().clone()).collect();
@@ -950,26 +1051,56 @@ async fn handle_create_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
     }
 
     let password = match req.password {
-        Some(p) if !p.is_empty() => Zeroizing::new(p),
+        Some(p) if !p.is_empty() => {
+            if let Err(msg) = validate_user_password(&p) {
+                return HttpResponse::err(400, "Bad Request", msg);
+            }
+            Zeroizing::new(p)
+        }
         _ => Zeroizing::new(generate_strong_password(20)),
     };
     let password_clone = password.clone();
     let password_hash =
-        match tokio::task::spawn_blocking(move || hash_password(&password_clone)).await {
+        match run_panel_hash_job(&state.hash_limiter, move || hash_password(&password_clone)).await
+        {
             Ok(Ok(h)) => h,
-            _ => return HttpResponse::err(500, "Internal Server Error", "Password hashing failed"),
+            Err(()) => {
+                return HttpResponse::err(
+                    503,
+                    "Service Unavailable",
+                    "Password hashing queue busy. Retry shortly.",
+                )
+            }
+            Ok(Err(_)) => {
+                return HttpResponse::err(500, "Internal Server Error", "Password hashing failed")
+            }
         };
 
     let _guard = state.file_lock.lock().await;
     let cfg = state.config.read().expect("panel config lock").clone();
     let srv = match ServerConfig::from_path(&cfg.server_config_path, "TURBO_") {
         Ok(s) => s,
-        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return HttpResponse::err(
+                500,
+                "Internal Server Error",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e)),
+            )
+        }
     };
 
-    let users_map = load_users_file(&srv.authentication.users_file).unwrap_or_default();
-    if users_map.contains_key(&req.username) {
-        return HttpResponse::err(409, "Conflict", "User already exists");
+    let users_map = match load_users_or_empty(&srv.authentication.users_file) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+    };
+    let mut meta = load_users_meta(&cfg.users_meta_path);
+    if users_map.contains_key(&req.username)
+        || meta
+            .users
+            .get(&req.username)
+            .is_some_and(|m| m.suspended_hash.is_some())
+    {
+        return HttpResponse::err(409, "Conflict", "User already exists (or is suspended)");
     }
     users_map.insert(
         req.username.clone(),
@@ -982,7 +1113,6 @@ async fn handle_create_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
         return HttpResponse::err(500, "Internal Server Error", e.to_string());
     }
 
-    let mut meta = load_users_meta(&cfg.users_meta_path);
     meta.users.insert(
         req.username.clone(),
         UserMeta {
@@ -994,7 +1124,9 @@ async fn handle_create_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
             suspended_hash: None,
         },
     );
-    let _ = save_users_meta(&cfg.users_meta_path, &meta);
+    if let Err(e) = save_users_meta(&cfg.users_meta_path, &meta) {
+        warn!("Failed to persist users metadata after create: {}", e);
+    }
 
     build_client_delivery_response(&cfg, &srv, &req.username, &password)
 }
@@ -1015,20 +1147,41 @@ async fn handle_rotate_user_config(body: &[u8], state: &Arc<PanelState>) -> Http
 
     let new_pass = Zeroizing::new(generate_strong_password(20));
     let pass_for_hash = new_pass.clone();
-    let password_hash =
-        match tokio::task::spawn_blocking(move || hash_password(&pass_for_hash)).await {
-            Ok(Ok(h)) => h,
-            _ => return HttpResponse::err(500, "Internal Server Error", "Password hashing failed"),
-        };
+    let password_hash = match run_panel_hash_job(&state.hash_limiter, move || {
+        hash_password(&pass_for_hash)
+    })
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Err(()) => {
+            return HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Password hashing queue busy. Retry shortly.",
+            )
+        }
+        Ok(Err(_)) => {
+            return HttpResponse::err(500, "Internal Server Error", "Password hashing failed")
+        }
+    };
 
     let _guard = state.file_lock.lock().await;
     let cfg = state.config.read().expect("panel config lock").clone();
     let srv = match ServerConfig::from_path(&cfg.server_config_path, "TURBO_") {
         Ok(s) => s,
-        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return HttpResponse::err(
+                500,
+                "Internal Server Error",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e)),
+            )
+        }
     };
 
-    let users_map = load_users_file(&srv.authentication.users_file).unwrap_or_default();
+    let users_map = match load_users_or_empty(&srv.authentication.users_file) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+    };
     if !users_map.contains_key(&req.username) {
         return HttpResponse::err(404, "Not Found", "Active user not found (enable first)");
     }
@@ -1056,14 +1209,24 @@ async fn handle_toggle_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
     let cfg = state.config.read().expect("panel config lock").clone();
     let srv = match ServerConfig::from_path(&cfg.server_config_path, "TURBO_") {
         Ok(s) => s,
-        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return HttpResponse::err(
+                500,
+                "Internal Server Error",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e)),
+            )
+        }
     };
 
-    let users_map = load_users_file(&srv.authentication.users_file).unwrap_or_default();
+    let users_map = match load_users_or_empty(&srv.authentication.users_file) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+    };
     let mut meta = load_users_meta(&cfg.users_meta_path);
 
     if let Some((_, active_user)) = users_map.remove(&req.username) {
-        // Suspend: park hash in meta and remove from active users file
+        // Suspend: park hash in meta FIRST so a metadata write failure never
+        // drops the user's parked hash, then remove from the live users file.
         let entry = meta.users.entry(req.username.clone()).or_insert(UserMeta {
             enabled: false,
             quota_gb: 0,
@@ -1074,8 +1237,14 @@ async fn handle_toggle_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
         });
         entry.enabled = false;
         entry.suspended_hash = Some(active_user.password_hash);
+        if let Err(e) = save_users_meta(&cfg.users_meta_path, &meta) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        if let Err(e) = save_users_file(&srv.authentication.users_file, users_map) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
     } else if let Some(entry) = meta.users.get_mut(&req.username) {
-        // Re-enable from parked hash
+        // Re-enable from parked hash: write users file first, then clear meta.
         if let Some(hash) = entry.suspended_hash.take() {
             users_map.insert(
                 req.username.clone(),
@@ -1085,17 +1254,18 @@ async fn handle_toggle_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
                 },
             );
             entry.enabled = true;
+            if let Err(e) = save_users_file(&srv.authentication.users_file, users_map) {
+                return HttpResponse::err(500, "Internal Server Error", e.to_string());
+            }
+            if let Err(e) = save_users_meta(&cfg.users_meta_path, &meta) {
+                return HttpResponse::err(500, "Internal Server Error", e.to_string());
+            }
         } else {
             return HttpResponse::err(404, "Not Found", "User not found");
         }
     } else {
         return HttpResponse::err(404, "Not Found", "User not found");
     }
-
-    if let Err(e) = save_users_file(&srv.authentication.users_file, users_map) {
-        return HttpResponse::err(500, "Internal Server Error", e.to_string());
-    }
-    let _ = save_users_meta(&cfg.users_meta_path, &meta);
 
     HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true }))
 }
@@ -1110,17 +1280,28 @@ async fn handle_delete_user(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
     let cfg = state.config.read().expect("panel config lock").clone();
     let srv = match ServerConfig::from_path(&cfg.server_config_path, "TURBO_") {
         Ok(s) => s,
-        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return HttpResponse::err(
+                500,
+                "Internal Server Error",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e)),
+            )
+        }
     };
 
-    let users_map = load_users_file(&srv.authentication.users_file).unwrap_or_default();
+    let users_map = match load_users_or_empty(&srv.authentication.users_file) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+    };
     users_map.remove(&req.username);
     if let Err(e) = save_users_file(&srv.authentication.users_file, users_map) {
         return HttpResponse::err(500, "Internal Server Error", e.to_string());
     }
     let mut meta = load_users_meta(&cfg.users_meta_path);
     meta.users.remove(&req.username);
-    let _ = save_users_meta(&cfg.users_meta_path, &meta);
+    if let Err(e) = save_users_meta(&cfg.users_meta_path, &meta) {
+        warn!("Failed to persist users metadata after delete: {}", e);
+    }
 
     HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true }))
 }
@@ -1161,7 +1342,10 @@ async fn handle_save_config(body: &[u8], state: &Arc<PanelState>) -> HttpRespons
         return HttpResponse::err(
             400,
             "Bad Request",
-            format!("Config validation failed: {}", e),
+            format!(
+                "Config validation failed: {}",
+                user_safe_config_error(&ConfigErrorOrigin::Loaded(e))
+            ),
         );
     }
 
@@ -1192,7 +1376,7 @@ async fn handle_reload_service(state: &Arc<PanelState>) -> HttpResponse {
 
     let res = tokio::task::spawn_blocking(move || {
         std::process::Command::new("systemctl")
-            .args(["restart", &service_name])
+            .args(["restart", "--", &service_name])
             .output()
     })
     .await;
@@ -1261,11 +1445,14 @@ async fn handle_change_admin_password(body: &[u8], state: &Arc<PanelState>) -> H
         Ok(r) => r,
         Err(_) => return HttpResponse::err(400, "Bad Request", "Invalid JSON"),
     };
-    if req.new_password.len() < 12 {
+    if req.current_password.len() > MAX_PASSWORD_BYTES
+        || req.new_password.len() < 12
+        || req.new_password.len() > 128
+    {
         return HttpResponse::err(
             400,
             "Bad Request",
-            "New admin password must be at least 12 characters",
+            "New admin password must be 12..=128 characters",
         );
     }
 
@@ -1278,7 +1465,7 @@ async fn handle_change_admin_password(body: &[u8], state: &Arc<PanelState>) -> H
     let cur_pw = Zeroizing::new(req.current_password);
     let new_pw = Zeroizing::new(req.new_password);
 
-    let verified = tokio::task::spawn_blocking(move || {
+    let verified = run_panel_hash_job(&state.hash_limiter, move || {
         if !verify_password(&cur_pw, &current_hash) {
             return Ok(None);
         }
@@ -1291,19 +1478,26 @@ async fn handle_change_admin_password(body: &[u8], state: &Arc<PanelState>) -> H
         Ok(Ok(None)) => {
             return HttpResponse::err(401, "Unauthorized", "Current password incorrect")
         }
-        _ => return HttpResponse::err(500, "Internal Server Error", "Password hashing failed"),
+        Err(()) => {
+            return HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Password hashing queue busy. Retry shortly.",
+            )
+        }
+        Ok(Err(_)) => {
+            return HttpResponse::err(500, "Internal Server Error", "Password hashing failed")
+        }
     };
 
     let _guard = state.file_lock.lock().await;
-    let updated_cfg = {
-        let mut cfg = state.config.write().expect("panel config lock");
-        cfg.admin_password_hash = new_hash;
-        cfg.clone()
-    };
-    if let Err(e) = save_panel_config(&state.config_path, &updated_cfg) {
+    let mut candidate = state.config.read().expect("panel config lock").clone();
+    candidate.admin_password_hash = new_hash;
+    if let Err(e) = save_panel_config(&state.config_path, &candidate) {
         error!("Failed to save rotated admin password: {}", e);
         return HttpResponse::err(500, "Internal Server Error", "Failed to persist config");
     }
+    *state.config.write().expect("panel config lock") = candidate;
 
     // Revoke all sessions so admin re-authenticates with the new password
     state.sessions.clear();
@@ -1313,14 +1507,12 @@ async fn handle_change_admin_password(body: &[u8], state: &Arc<PanelState>) -> H
 async fn handle_rotate_path(state: &Arc<PanelState>) -> HttpResponse {
     let _guard = state.file_lock.lock().await;
     let new_path = generate_secret_path();
-    let updated_cfg = {
-        let mut cfg = state.config.write().expect("panel config lock");
-        cfg.secret_path = new_path.clone();
-        cfg.clone()
-    };
-    if let Err(e) = save_panel_config(&state.config_path, &updated_cfg) {
+    let mut candidate = state.config.read().expect("panel config lock").clone();
+    candidate.secret_path = new_path.clone();
+    if let Err(e) = save_panel_config(&state.config_path, &candidate) {
         return HttpResponse::err(500, "Internal Server Error", e.to_string());
     }
+    *state.config.write().expect("panel config lock") = candidate;
     state.sessions.clear();
     HttpResponse::json(
         200,
@@ -1347,14 +1539,27 @@ fn build_client_delivery_response(
     if srv.quic_enabled {
         proto_list.push("udp");
     }
+    if srv.websocket.enabled {
+        proto_list.push("websocket");
+    }
+    if srv.grpc.enabled {
+        proto_list.push("grpc");
+    }
     proto_list.push("tcp");
     let protos_csv = proto_list.join(",");
 
-    let uri = format!(
-        "turbo://{}:{}@{}:{}?mode={}&sni={}&proto={}&pin={}#{}",
+    let host_uri = if panel_cfg.public_host.contains(':') && !panel_cfg.public_host.starts_with('[')
+    {
+        format!("[{}]", panel_cfg.public_host)
+    } else {
+        panel_cfg.public_host.clone()
+    };
+
+    let mut uri = format!(
+        "turbo://{}:{}@{}:{}?mode={}&sni={}&proto={}&pin={}",
         pct_encode(username),
         pct_encode(password),
-        panel_cfg.public_host,
+        host_uri,
         srv.bind_port,
         if srv.camouflage.is_turbo() {
             "turbo"
@@ -1364,8 +1569,27 @@ fn build_client_delivery_response(
         pct_encode(&srv.camouflage.target_sni),
         protos_csv,
         pct_encode(&pin),
-        pct_encode(username),
     );
+    if let Some(secret) = &srv.camouflage.secret {
+        uri.push_str("&secret=");
+        uri.push_str(&pct_encode(secret));
+    }
+    if let Some(inner_key) = &srv.camouflage.inner_key {
+        uri.push_str("&inner_key=");
+        uri.push_str(&pct_encode(inner_key));
+    }
+    if srv.websocket.enabled {
+        uri.push_str("&ws_path=");
+        uri.push_str(&pct_encode(&srv.websocket.path));
+    }
+    if srv.grpc.enabled {
+        uri.push_str("&grpc_path=");
+        uri.push_str(&pct_encode(&srv.grpc.path));
+    }
+    uri.push('#');
+    uri.push_str(&pct_encode(username));
+
+    let qr_svg = qr::encode_qr_svg(&uri);
 
     HttpResponse::json(
         200,
@@ -1374,14 +1598,18 @@ fn build_client_delivery_response(
             "username": username,
             "password": password,
             "uri": uri,
+            "qr_svg": qr_svg,
             "spki_pin": pin,
             "client_toml": client_toml,
         }),
     )
 }
 
+/// Escapes a string for inclusion inside a TOML basic string (`"..."`),
+/// including quotes, backslashes, newlines, tabs, and all control characters.
 fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let json = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    json[1..json.len() - 1].to_string()
 }
 
 /// Generates a complete, schema-valid `client.toml` pre-filled with the server's
@@ -1462,7 +1690,8 @@ tcp_nodelay = true\n",
     }
 
     out.push_str(&format!(
-        "\n[connection]\nmtu = {}\nouter_mtu = {}\ntimeout_s = 30\n\n\
+        "\n[network]\nroutes = [\"0.0.0.0/0\", \"::/0\"]\ndns_servers = [\"1.1.1.1\", \"8.8.8.8\"]\n\n\
+[connection]\nmtu = {}\nouter_mtu = {}\ntimeout_s = 30\n\n\
 [obfuscation]\nenabled = {}\npadding_probability = {}\ntls_record_padding = {}\ninner_encryption = {}\n\n\
 [log]\nlevel = \"info\"\n",
         srv.connection.mtu,
@@ -1793,6 +2022,7 @@ level = "info"
             sessions: DashMap::new(),
             login_failures: DashMap::new(),
             file_lock: tokio::sync::Mutex::new(()),
+            hash_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
         });
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
 

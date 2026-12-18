@@ -132,7 +132,29 @@ pub fn add_dns_servers(dns_servers: &[IpAddr], _interface_name: &str) -> Result<
         }
     }
 
+    flush_macos_dns_cache();
     Ok(())
+}
+
+/// Flushes the macOS DNS resolver cache so stale pre-VPN or VPN-only records
+/// are evicted immediately on connect/disconnect.
+fn flush_macos_dns_cache() {
+    let _ = run_command("/usr/bin/dscacheutil", ["-flushcache"]).and_then(|c| {
+        c.wait_with_output().map_err(|e| {
+            DnsError::PlatformError {
+                message: format!("dscacheutil failed: {e}"),
+            }
+            .into()
+        })
+    });
+    let _ = run_command("/usr/bin/killall", ["-HUP", "mDNSResponder"]).and_then(|c| {
+        c.wait_with_output().map_err(|e| {
+            DnsError::PlatformError {
+                message: format!("killall mDNSResponder failed: {e}"),
+            }
+            .into()
+        })
+    });
 }
 
 /// Restores original DNS servers for every modified network service and drains
@@ -196,6 +218,8 @@ pub fn delete_dns_servers() -> Result<()> {
             }
         }
     }
+
+    flush_macos_dns_cache();
 
     match first_error {
         Some(err) => Err(err),
